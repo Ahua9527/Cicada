@@ -41,7 +41,6 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bun run test:agent
 ## Related Docs
 
 1. [Command And Transport Contract](./COMMANDS.md)
-2. [Relay README](../../apps/relay/README.md)
-3. [Command Validation Architecture](../../docs/architecture/command-validation.md)
-4. [Validation Best Practices](../../docs/best-practices/validation.md)
-5. [Relay Deploy Runbook](../../docs/runbooks/relay-deploy.md)
+2. [Domain Boundaries & Trust Model](../../docs/architecture.md)
+3. [Relay README](../../apps/relay/README.md)
+4. [Relay Deploy Runbook](../../docs/runbooks/relay-deploy.md)

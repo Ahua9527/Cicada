@@ -11,12 +11,25 @@ public enum RelayURLBuilder {
         liveSessionId: String,
         identity: RelayIdentity
     ) -> URLRequest? {
-        guard let url = buildAgentWebSocketURL(config: config, liveSessionId: liveSessionId) else {
+        buildAgentWebSocketRequest(
+            config: config,
+            liveSessionId: liveSessionId,
+            identity: identity,
+            signer: { try identity.signBase64($0) }
+        )
+    }
+
+    static func buildAgentWebSocketRequest(
+        config: CicadaConfig,
+        liveSessionId: String,
+        identity: RelayIdentity,
+        signer: (Data) throws -> String
+    ) -> URLRequest? {
+        guard !containsForbiddenHeaderControlBytes(config.deviceId),
+              !containsForbiddenHeaderControlBytes(identity.signingPublicKeyBase64),
+              let url = buildAgentWebSocketURL(config: config, liveSessionId: liveSessionId) else {
             return nil
         }
-        var request = URLRequest(url: url)
-        request.setValue(config.deviceId, forHTTPHeaderField: "x-device-id")
-        request.setValue(identity.signingPublicKeyBase64, forHTTPHeaderField: "x-agent-identity-public-key")
         let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
         let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let transcript = RelayTranscript.agentRegistration(
@@ -26,12 +39,22 @@ public enum RelayURLBuilder {
             timestamp: timestamp,
             nonce: nonce
         )
-        if let signature = try? identity.signBase64(transcript) {
-            request.setValue(String(timestamp), forHTTPHeaderField: "x-agent-registration-timestamp")
-            request.setValue(nonce, forHTTPHeaderField: "x-agent-registration-nonce")
-            request.setValue(signature, forHTTPHeaderField: "x-agent-registration-signature")
+        guard let signature = try? signer(transcript),
+              !signature.isEmpty,
+              !containsForbiddenHeaderControlBytes(signature) else {
+            return nil
         }
+        var request = URLRequest(url: url)
+        request.setValue(config.deviceId, forHTTPHeaderField: "x-device-id")
+        request.setValue(identity.signingPublicKeyBase64, forHTTPHeaderField: "x-agent-identity-public-key")
+        request.setValue(String(timestamp), forHTTPHeaderField: "x-agent-registration-timestamp")
+        request.setValue(nonce, forHTTPHeaderField: "x-agent-registration-nonce")
+        request.setValue(signature, forHTTPHeaderField: "x-agent-registration-signature")
         return request
+    }
+
+    private static func containsForbiddenHeaderControlBytes(_ value: String) -> Bool {
+        value.utf8.contains { $0 < 0x20 || $0 == 0x7F }
     }
 
     private static func buildRelayURL(relayURL: String, target: String) -> URL? {

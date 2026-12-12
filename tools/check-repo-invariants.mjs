@@ -108,6 +108,15 @@ function parseCommandDescriptions(source) {
   return map;
 }
 
+function parseCommandCategories(source) {
+  const match = source.match(/export const COMMAND_CATEGORIES[\s\S]*?=\s*\{([\s\S]*?)\}\s*as const/);
+  if (!match) {
+    fail('command-contract', 'Could not parse COMMAND_CATEGORIES in packages/shared/src/constants/commands.ts');
+    return [];
+  }
+  return [...match[1].matchAll(/'([a-z0-9_]+)'/g)].map((m) => m[1]);
+}
+
 function parseSwiftRemoteCommands(source) {
   const enumMatch = source.match(/public enum RemoteCommand\s*:\s*String,\s*CaseIterable\s*\{([\s\S]*?)\}/);
   if (!enumMatch) {
@@ -172,6 +181,7 @@ const swiftModelsSrc = readFileSync(path.join(repoRoot, 'apps/agent/swift/Source
 const tsCommands = parseStringArray(tsCommandsSrc, 'COMMANDS');
 const tsHighRisk = parseStringArray(tsCommandsSrc, 'HIGH_RISK_COMMANDS');
 const tsDescs = parseCommandDescriptions(tsDescSrc);
+const tsCategories = parseCommandCategories(tsDescSrc);
 const swiftParsed = parseSwiftRemoteCommands(swiftModelsSrc);
 const mdParsed = parseCommandsMarkdownTable(commandsMd);
 
@@ -182,6 +192,14 @@ function assertListEqual(label, actual, expected) {
 }
 
 assertListEqual('COMMAND_DESCRIPTIONS keys', Object.keys(tsDescs), tsCommands);
+assertListEqual(
+  'COMMAND_CATEGORIES members (sorted)',
+  [...new Set(tsCategories)].sort(),
+  [...tsCommands].sort()
+);
+if (tsCategories.length !== new Set(tsCategories).size) {
+  fail('command-contract', 'COMMAND_CATEGORIES contains duplicate commands');
+}
 assertListEqual('command-contract.json commands', contractJson.commands, tsCommands);
 assertListEqual('command-contract.json high_risk_commands', contractJson.high_risk_commands, tsHighRisk);
 assertListEqual('COMMANDS.md table commands', mdParsed.commands, tsCommands);
@@ -198,10 +216,14 @@ for (const file of ciFiles) {
   }
 }
 
-// 6. Agent-facing docs link & referenced-path integrity
-const agentDocs = codeOnly ? [] : files.filter((f) => f === 'AGENTS.md' || f.startsWith('docs/agents/'));
-for (const file of agentDocs) {
+// 6. Markdown link integrity across all tracked docs & path integrity for agent docs
+const markdownDocs = codeOnly ? [] : files.filter((f) => f.endsWith('.md'));
+const agentDocSet = new Set(files.filter((f) => f === 'AGENTS.md' || f === 'docs/architecture.md' || f.startsWith('docs/agents/')));
+for (const file of markdownDocs) {
   const fullPath = path.join(repoRoot, file);
+  if (!existsSync(fullPath)) {
+    continue;
+  }
   const text = readFileSync(fullPath, 'utf8');
   const dir = path.dirname(fullPath);
 
@@ -215,13 +237,15 @@ for (const file of agentDocs) {
     }
   }
 
-  for (const m of text.matchAll(/`((?:docs|apps|packages|tools|scripts)\/[A-Za-z0-9._/-]+)`/g)) {
-    const ref = m[1].replace(/\/$/, '');
-    if (ref.includes('*') || ref.includes('<') || ref.includes(':')) {
-      continue;
-    }
-    if (!existsSync(path.join(repoRoot, ref))) {
-      fail('doc-path-integrity', `${file}: referenced path does not exist: ${m[1]}`);
+  if (agentDocSet.has(file)) {
+    for (const m of text.matchAll(/`((?:docs|apps|packages|tools|scripts)\/[A-Za-z0-9._/-]+)`/g)) {
+      const ref = m[1].replace(/\/$/, '');
+      if (ref.includes('*') || ref.includes('<') || ref.includes(':')) {
+        continue;
+      }
+      if (!existsSync(path.join(repoRoot, ref))) {
+        fail('doc-path-integrity', `${file}: referenced path does not exist: ${m[1]}`);
+      }
     }
   }
 }
@@ -235,5 +259,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  `repo invariants ok (${files.length} tracked files, ${tsCommands.length} commands synced across TS/JSON/MD/Swift, ${agentDocs.length} agent docs checked)`
+  `repo invariants ok (${files.length} tracked files, ${tsCommands.length} commands synced across TS/JSON/MD/Swift, ${markdownDocs.length} markdown docs checked)`
 );

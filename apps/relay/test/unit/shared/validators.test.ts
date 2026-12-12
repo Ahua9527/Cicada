@@ -1,7 +1,37 @@
+import { COMMANDS, HIGH_RISK_COMMANDS } from '@cicada/shared/protocol/commands';
+import { CommandValidator, isCommandSupported } from '@cicada/shared/validators/command.validator';
 import { NonceValidator } from '@cicada/shared/validators/nonce.validator';
 import { SessionValidator } from '@cicada/shared/validators/session.validator';
 
 describe('shared validators', () => {
+  describe('CommandValidator contract coverage', () => {
+    it('accepts every command in COMMANDS and keeps HIGH_RISK_COMMANDS as a subset', () => {
+      const validator = new CommandValidator();
+      const commandSet = new Set<string>(COMMANDS);
+
+      for (const command of COMMANDS) {
+        expect(isCommandSupported(command)).toBe(true);
+        expect(
+          validator.validate({
+            device_id: 'MAC_0123456789ABCDEF0123456789ABCDEF',
+            command,
+          })
+        ).toBe(true);
+      }
+
+      for (const highRisk of HIGH_RISK_COMMANDS) {
+        expect(commandSet.has(highRisk)).toBe(true);
+      }
+
+      expect(
+        validator.validate({
+          device_id: 'MAC_0123456789ABCDEF0123456789ABCDEF',
+          command: 'unknown_command_xyz' as (typeof COMMANDS)[number],
+        })
+      ).toBe(false);
+    });
+  });
+
   describe('NonceValidator', () => {
     beforeEach(() => jest.spyOn(Date, 'now').mockReturnValue(10_000));
 

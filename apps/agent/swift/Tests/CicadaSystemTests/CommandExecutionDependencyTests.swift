@@ -18,6 +18,8 @@ final class CommandExecutionDependencyTests: XCTestCase {
             "pm" + "set",
             "/usr/bin/" + "caffeinate",
             "kill" + "all",
+            "pb" + "paste",
+            "pb" + "copy",
             "commandExists(",
             "isProcessRunning(",
         ]
