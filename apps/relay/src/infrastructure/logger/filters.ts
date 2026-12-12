@@ -30,6 +30,12 @@ export class SensitiveDataFilter {
     'tokenHash',
     'grantToken',
     'cicada_sc',
+    'cicada_enroll',
+    'enrollment',
+    'enrollmentCode',
+    'enrollment_code',
+    'adminToken',
+    'admin_token',
     'apiKey',
     'apiSecret',
     'accessToken',
@@ -37,12 +43,24 @@ export class SensitiveDataFilter {
     'privateKey',
   ];
 
+  private static redactString(value: string): string {
+    return value
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, 'Bearer [FILTERED]')
+      .replace(/cicada_sc_(?![A-Za-z0-9_-]*\.\.\.)[A-Za-z0-9_-]+/g, 'cicada_sc_[FILTERED]')
+      .replace(/cicada_enroll_[A-Za-z0-9._-]+/g, 'cicada_enroll_[FILTERED]')
+      .replace(/\/relay\/(?!:liveSession\b)[^\s/?#]+/g, '/relay/:liveSession');
+  }
+
   /**
    * Filter sensitive information from an object
    */
   static filter<T>(obj: T): T {
     if (obj === null || obj === undefined) {
       return obj;
+    }
+
+    if (typeof obj === 'string') {
+      return this.redactString(obj) as T;
     }
 
     if (typeof obj !== 'object') {
@@ -62,6 +80,8 @@ export class SensitiveDataFilter {
 
       if (isSensitive) {
         filtered[key] = '[FILTERED]';
+      } else if (typeof value === 'string') {
+        filtered[key] = this.redactString(value);
       } else if (typeof value === 'object') {
         filtered[key] = this.filter(value);
       } else {

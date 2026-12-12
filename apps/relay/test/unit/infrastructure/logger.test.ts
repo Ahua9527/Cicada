@@ -251,6 +251,29 @@ describe('Logger Module', () => {
       expect(filtered[0].password).toBe('[FILTERED]');
       expect(filtered[1].password).toBe('[FILTERED]');
     });
+
+    it('should filter enrollment codes, admin tokens, and sensitive inline string patterns', () => {
+      const data = {
+        enrollmentCode: 'cicada_enroll_abc123',
+        admin_token: 'admin-secret',
+        url: 'wss://relay.example.com/relay/live-secret-session',
+        route: '/relay/:liveSession',
+        note: 'Header Bearer secretval token cicada_sc_full123 enroll cicada_enroll_xyz789',
+      };
+
+      const filtered = SensitiveDataFilter.filter(data);
+
+      expect(filtered.enrollmentCode).toBe('[FILTERED]');
+      expect(filtered.admin_token).toBe('[FILTERED]');
+      expect(filtered.url).toBe('wss://relay.example.com/relay/:liveSession');
+      expect(filtered.route).toBe('/relay/:liveSession');
+      expect(filtered.note).toContain('Bearer [FILTERED]');
+      expect(filtered.note).toContain('cicada_sc_[FILTERED]');
+      expect(filtered.note).toContain('cicada_enroll_[FILTERED]');
+      expect(filtered.note).not.toContain('secretval');
+      expect(filtered.note).not.toContain('full123');
+      expect(filtered.note).not.toContain('xyz789');
+    });
   });
 
   describe('getLogger', () => {

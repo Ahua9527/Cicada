@@ -6,7 +6,8 @@
   "scripts": {
     "build": "bun run build:relay && bun run build:agent",
     "test": "bun run test:relay && bun run test:agent",
-    "lint": "bun run lint:relay && bun run lint:agent",
+    "lint": "bun run check:invariants && bun run lint:relay && bun run lint:agent",
+    "check:invariants": "node tools/check-repo-invariants.mjs",
     "clean": "bun run --cwd apps/relay clean && rm -rf packages/shared/dist packages/shared/*.tsbuildinfo apps/relay/*.tsbuildinfo apps/relay/.wrangler apps/agent/swift/.build apps/agent/native/sentinel-app/.build",
     "build:relay": "bun run --cwd apps/relay build",
     "lint:relay": "bun run --cwd apps/relay lint",
