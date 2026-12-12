@@ -21,10 +21,16 @@ final class CicadaUIPublicAPITests: XCTestCase {
 
         _ = AlarmOverlayContent(reason: appModel.alarm.reason) {}
 
-        let notchDelegate = HostNotchDropDelegate()
-        _ = NotchPanel(delegate: notchDelegate)
-        _ = NotchPanel(delegate: notchDelegate, onShowMenu: {})
-        _ = NotchMenu(delegate: notchDelegate)
+        var recordedLanguages: [String] = []
+        let languageStore = InterfaceLanguageStore(interfaceLanguage: "auto") { newValue in
+            recordedLanguages.append(newValue)
+        }
+        languageStore.interfaceLanguage = "zh-Hans"
+        languageStore.interfaceLanguage = "en"
+        XCTAssertEqual(recordedLanguages, ["zh-Hans", "en"])
+        _ = EmptyView()
+            .environment(\.interfaceLanguageStore, languageStore)
+        XCTAssertEqual(SettingsTab.allCases, [.connection, .protection, .alerts, .recording])
 
         let requestCameraPermission: (() async -> CameraAuthorizationStatus)? = { .authorized }
         _ = EmptyView()
@@ -45,16 +51,4 @@ private final class HostAlarmDelegate: AlarmEngineDelegate {
     func alarmDidStop() async {
         stopCallCount += 1
     }
-}
-
-private final class HostNotchDropDelegate: ObservableObject, NotchDropDelegate {
-    func loadTray(providers _: [NSItemProvider]) {}
-    func clearTray() {}
-    func airDrop(providers _: [NSItemProvider]) {}
-    func airDrop(urls _: [URL]) {}
-    func openTrayPicker() {}
-    func close() {}
-    func showSettings() {}
-    func openGitHub() {}
-    func openSponsor() {}
 }

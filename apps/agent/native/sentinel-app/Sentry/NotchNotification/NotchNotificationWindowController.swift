@@ -1,0 +1,173 @@
+import Cocoa
+import Combine
+import SwiftUI
+
+final class NotchNotificationWindow: NSPanel {
+    override init(
+        contentRect: NSRect,
+        styleMask: NSWindow.StyleMask,
+        backing: NSWindow.BackingStoreType,
+        defer flag: Bool
+    ) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+            backing: backing,
+            defer: flag
+        )
+
+        isOpaque = false
+        alphaValue = 1
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
+        backgroundColor = .clear
+        isMovable = false
+        hasShadow = false
+        hidesOnDeactivate = false
+        level = .statusBar + 8
+        collectionBehavior = [
+            .fullScreenAuxiliary,
+            .stationary,
+            .canJoinAllSpaces,
+            .ignoresCycle,
+        ]
+        ignoresMouseEvents = true
+    }
+
+    override var canBecomeKey: Bool {
+        false
+    }
+
+    override var canBecomeMain: Bool {
+        false
+    }
+}
+
+@MainActor
+final class NotchNotificationWindowController: NSWindowController {
+    var vm: NotchNotificationViewModel?
+    weak var screen: NSScreen?
+
+    private var cancellables: Set<AnyCancellable> = []
+    private var shrinkWorkItem: DispatchWorkItem?
+
+    /// Wait for the closing spring animation to finish before shrinking and hiding the panel.
+    private static let shrinkDelay: TimeInterval = 0.7
+
+    nonisolated static func compactFrame(screenFrame: CGRect, notchRect: CGRect) -> CGRect {
+        let size = notchRect.size
+        return CGRect(
+            x: screenFrame.midX - size.width / 2,
+            y: screenFrame.maxY - size.height,
+            width: size.width,
+            height: size.height
+        )
+    }
+
+    nonisolated static func openedFrame(screenFrame: CGRect, openedSize: CGSize) -> CGRect {
+        let size = CGSize(width: openedSize.width + 100, height: 200)
+        return CGRect(
+            x: screenFrame.midX - size.width / 2,
+            y: screenFrame.maxY - size.height,
+            width: size.width,
+            height: size.height
+        )
+    }
+
+    init(window: NSWindow, screen: NSScreen) {
+        self.screen = screen
+        super.init(window: window)
+
+        let vm = NotchNotificationViewModel()
+        self.vm = vm
+
+        let hostingController = NSHostingController(rootView: NotchNotificationWindowView(vm: vm))
+        hostingController.sizingOptions = []
+        contentViewController = hostingController
+
+        let measuredNotch = screen.notchSize
+        let notchSize = measuredNotch == .zero ? CGSize(width: 150, height: 28) : measuredNotch
+        vm.deviceNotchRect = CGRect(
+            x: screen.frame.origin.x + (screen.frame.width - notchSize.width) / 2,
+            y: screen.frame.origin.y + screen.frame.height - notchSize.height,
+            width: notchSize.width,
+            height: notchSize.height
+        )
+        vm.screenRect = screen.frame
+
+        window.setFrame(
+            Self.compactFrame(screenFrame: screen.frame, notchRect: vm.deviceNotchRect),
+            display: false
+        )
+        window.ignoresMouseEvents = true
+        window.orderOut(nil)
+
+        vm.$status
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak vm] status in
+                guard let self, let vm, let window = self.window, let screen = self.screen else { return }
+                self.shrinkWorkItem?.cancel()
+                self.shrinkWorkItem = nil
+
+                switch status {
+                case .opened:
+                    let frame = Self.openedFrame(screenFrame: screen.frame, openedSize: vm.openedSize)
+                    if window.frame != frame {
+                        window.setFrame(frame, display: false)
+                    }
+                    window.ignoresMouseEvents = false
+                    window.orderFrontRegardless()
+                case .closed:
+                    let item = DispatchWorkItem { [weak self, weak vm] in
+                        guard let self,
+                              let vm,
+                              vm.status == .closed,
+                              let window = self.window,
+                              let screen = self.screen
+                        else {
+                            return
+                        }
+                        self.shrinkWorkItem = nil
+                        let frame = Self.compactFrame(screenFrame: screen.frame, notchRect: vm.deviceNotchRect)
+                        if window.frame != frame {
+                            window.setFrame(frame, display: false)
+                        }
+                        window.ignoresMouseEvents = true
+                        window.orderOut(nil)
+                    }
+                    self.shrinkWorkItem = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.shrinkDelay, execute: item)
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError()
+    }
+
+    convenience init(screen: NSScreen) {
+        let window = NotchNotificationWindow(
+            contentRect: screen.frame,
+            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+            backing: .buffered,
+            defer: false,
+            screen: screen
+        )
+        self.init(window: window, screen: screen)
+    }
+
+    func destroy() {
+        shrinkWorkItem?.cancel()
+        shrinkWorkItem = nil
+        cancellables.removeAll()
+        vm?.onDismiss = nil
+        vm = nil
+        window?.orderOut(nil)
+        window?.close()
+        contentViewController = nil
+        window = nil
+    }
+}

@@ -51,9 +51,9 @@ bun run protocol:check
 git diff --check
 ```
 
-## Vendored Sentry and NotchDrop
+## Vendored Sentry
 
-The production sources are integrated into the Xcode filesystem-synchronized `Sentry/` group. `ThirdParty/` contains provenance and licenses; it is not the source input and neither project is consumed through SPM.
+The production sources are integrated into the Xcode filesystem-synchronized `Sentry/` group. `ThirdParty/` contains provenance; it is not the source input and Sentry is not consumed through SPM.
 
 Validate the pinned source mapping locally:
 
@@ -61,23 +61,21 @@ Validate the pinned source mapping locally:
 bun run vendor:audit
 ```
 
-Generate exact diffs from the recorded upstream revisions before considering an update:
+Generate an exact diff from the recorded upstream revision before considering an update:
 
 ```bash
 bash apps/agent/scripts/audit-vendored.sh --diff sentry > /tmp/cicada-sentry-vendor.diff
-bash apps/agent/scripts/audit-vendored.sh --diff notchdrop > /tmp/cicada-notchdrop-vendor.diff
 ```
 
-The diff commands clone upstream repositories into a temporary directory, verify the recorded commit for each baseline, emit the source diff, and then remove the checkout. Review the relevant upstream commits and port selected changes manually. Preserve the local-change inventory in each `VENDOR.md`, the license files, bundle identity, Sentinel lifecycle, Cicada IPC, storage paths, tests, and packaging behavior.
+The diff command clones the upstream repository into a temporary directory, verifies the recorded commit baseline, emits the source diff, and then removes the checkout. Review the relevant upstream commits and port selected changes manually. Preserve the local-change inventory in `ThirdParty/Sentry/VENDOR.md`, the license file, bundle identity, Sentinel lifecycle, Cicada IPC, storage paths, tests, and packaging behavior.
 
 When accepting a new upstream baseline:
 
-1. Update only one vendor at a time.
-2. Generate and review the old-baseline diff before editing.
-3. Port selected upstream changes; never replace the integrated directory wholesale.
-4. Update the version or baseline commit and the local-change inventory in that vendor's `VENDOR.md`.
-5. Update the pinned revision in `audit-vendored.sh` so metadata and executable verification stay aligned.
-6. Run `bun run vendor:audit`, the complete validation matrix above, codesign verification, helper inspection, and DMG verification.
-7. Commit the source update, provenance update, and its tests together so the batch is independently revertible.
+1. Generate and review the old-baseline diff before editing.
+2. Port selected upstream changes; never replace the integrated directory wholesale.
+3. Update the baseline commit and the local-change inventory in `ThirdParty/Sentry/VENDOR.md`.
+4. Update the pinned revision in `audit-vendored.sh` so metadata and executable verification stay aligned.
+5. Run `bun run vendor:audit`, the complete validation matrix above, codesign verification, helper inspection, and DMG verification.
+6. Commit the source update, provenance update, and its tests together so the batch is independently revertible.
 
-Do not switch Sentry or NotchDrop to SPM and do not split the Native app into another repository as part of routine upstream maintenance.
+Do not switch Sentry to SPM and do not split the Native app into another repository as part of routine upstream maintenance.

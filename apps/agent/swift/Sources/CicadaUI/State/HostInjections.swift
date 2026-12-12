@@ -26,7 +26,7 @@ private struct FolderActionsKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// 维护页 `FolderGrid` 的按钮行为列表。宿主注入真实 NSWorkspace/NotchDrop 行为。
+    /// 维护页 `FolderGrid` 的按钮行为列表。宿主注入真实 NSWorkspace 行为。
     public var folderActions: [FolderAction] {
         get { self[FolderActionsKey.self] }
         set { self[FolderActionsKey.self] = newValue }
@@ -180,59 +180,33 @@ extension EnvironmentValues {
     }
 }
 
-// MARK: - NotchDrop Settings
+// MARK: - Interface Language
 
-/// NotchDrop 设置的宿主桥接模型：把引擎真实设置（NotchViewModel 的 hapticFeedback /
-/// selectedLanguage、TrayDrop 的 selectedFileStorageTime）投影为可观察值。
-///
-/// 宿主创建共享实例：初值从持久层/引擎读取；用户编辑经 `didSet → onChange` 写回引擎。
-/// 默认 `nil`：NotchDropCard 回退到本地 @AppStorage 占位（库独立可预览）。
 @MainActor
-public final class NotchDropSettingsStore: ObservableObject {
-    @Published public var hapticFeedback: Bool {
-        didSet { onChange(.haptic(hapticFeedback)) }
-    }
-
-    /// 保留天数：1 / 7 / 30 / 0（0 = 永不清理）。
-    @Published public var fileRetentionDays: Int {
-        didSet { onChange(.retention(fileRetentionDays)) }
-    }
-
-    /// 界面语言："auto" / "zh-Hans" / "en"。
+public final class InterfaceLanguageStore: ObservableObject {
     @Published public var interfaceLanguage: String {
-        didSet { onChange(.language(interfaceLanguage)) }
+        didSet { onChange(interfaceLanguage) }
     }
 
-    public enum Change {
-        case haptic(Bool)
-        case retention(Int)
-        case language(String)
-    }
-
-    private let onChange: (Change) -> Void
+    private let onChange: (String) -> Void
 
     public init(
-        hapticFeedback: Bool,
-        fileRetentionDays: Int,
         interfaceLanguage: String,
-        onChange: @escaping (Change) -> Void
+        onChange: @escaping (String) -> Void
     ) {
-        self.hapticFeedback = hapticFeedback
-        self.fileRetentionDays = fileRetentionDays
         self.interfaceLanguage = interfaceLanguage
         self.onChange = onChange
     }
 }
 
-private struct NotchDropSettingsStoreKey: EnvironmentKey {
-    static let defaultValue: NotchDropSettingsStore? = nil
+private struct InterfaceLanguageStoreKey: EnvironmentKey {
+    static let defaultValue: InterfaceLanguageStore? = nil
 }
 
 extension EnvironmentValues {
-    /// NotchDrop 设置桥。宿主注入 `NotchDropSettingsStore.shared`（见宿主 +Host 扩展）。
-    public var notchDropSettingsStore: NotchDropSettingsStore? {
-        get { self[NotchDropSettingsStoreKey.self] }
-        set { self[NotchDropSettingsStoreKey.self] = newValue }
+    public var interfaceLanguageStore: InterfaceLanguageStore? {
+        get { self[InterfaceLanguageStoreKey.self] }
+        set { self[InterfaceLanguageStoreKey.self] = newValue }
     }
 }
 
@@ -253,21 +227,5 @@ extension EnvironmentValues {
     public var openControlCenter: ((NavSection) -> Void)? {
         get { self[OpenControlCenterKey.self] }
         set { self[OpenControlCenterKey.self] = newValue }
-    }
-}
-
-// MARK: - NotchDrop Tray Content
-
-private struct TrayContentKey: EnvironmentKey {
-    /// 默认 `nil`：NotchPanel 显示库内空态拖放区（NotchSection .tray），库独立可预览。
-    static let defaultValue: (() -> AnyView)? = nil
-}
-
-extension EnvironmentValues {
-    /// 刘海暂存区内容注入。宿主注入观察 `TrayDrop.shared` 的视图（既有 `TrayView`），
-    /// 覆盖空态与已暂存文件列表（打开/拖拽/删除）；`nil` 时 NotchPanel 用库内空态拖放区。
-    public var trayContent: (() -> AnyView)? {
-        get { self[TrayContentKey.self] }
-        set { self[TrayContentKey.self] = newValue }
     }
 }

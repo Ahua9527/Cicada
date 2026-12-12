@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // 一次性接线、全程生效（与 3s 轮询是两条独立链路：1s 驱动 lock 状态机，3s 拉 IPC 快照）。
         ViewModel.shared.setTimerCallback { SentinelController.shared.handleTimerTick() }
         guard !isRunningTests else { return }
-        NotchDropCoordinator.shared.start(openInitialWindow: !LaunchAtLogin.wasLaunchedAtLogin)
+        NotchNotificationCoordinator.shared.start()
         SentinelIPCServer.shared.start()
         SentinelNotifierServer.shared.start()
         runStartupChecks()
@@ -69,7 +69,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         AppModel.shared.stopPolling()
         SentinelNotifierServer.shared.stop()
         SentinelIPCServer.shared.stop()
-        NotchDropCoordinator.shared.stop()
+        NotchNotificationCoordinator.shared.stop()
         SentryConfigurationManager.shared.disconnectFromSleepHold()
     }
 

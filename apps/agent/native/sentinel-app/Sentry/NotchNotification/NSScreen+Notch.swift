@@ -1,10 +1,3 @@
-//
-//  Ext+NSScreen.swift
-//  NotchDrop
-//
-//  Created by 秋星桥 on 2024/7/7.
-//
-
 import Cocoa
 
 extension NSScreen {
@@ -16,19 +9,22 @@ extension NSScreen {
         let rightPadding = auxiliaryTopRightArea?.width ?? 0
         guard leftPadding > 0, rightPadding > 0 else { return .zero }
         let notchWidth = fullWidth - leftPadding - rightPadding
+        guard notchWidth > 0 else { return .zero }
         return CGSize(width: notchWidth, height: notchHeight)
     }
 
-    var isBuildinDisplay: Bool {
+    var isBuiltInDisplay: Bool {
         let screenNumberKey = NSDeviceDescriptionKey(rawValue: "NSScreenNumber")
         guard let id = deviceDescription[screenNumberKey],
               let rid = (id as? NSNumber)?.uint32Value,
               CGDisplayIsBuiltin(rid) == 1
-        else { return false }
+        else {
+            return false
+        }
         return true
     }
 
-    static var buildin: NSScreen? {
-        screens.first { $0.isBuildinDisplay }
+    static var builtIn: NSScreen? {
+        screens.first { $0.isBuiltInDisplay }
     }
 }

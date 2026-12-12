@@ -154,11 +154,20 @@ final class DaemonControlTests: XCTestCase {
         )
         let keepAlive = try XCTUnwrap(plist["KeepAlive"] as? [String: Any])
         let programArguments = try XCTUnwrap(plist["ProgramArguments"] as? [String])
+        let environmentVariables = try XCTUnwrap(plist["EnvironmentVariables"] as? [String: String])
         XCTAssertEqual(keepAlive["Crashed"] as? Bool, true)
         XCTAssertFalse(plist["KeepAlive"] is Bool)
         XCTAssertEqual(
             programArguments,
             [fixture.paths.sentinelAppPath + "/Contents/MacOS/Cicada"]
+        )
+        XCTAssertEqual(
+            environmentVariables,
+            [
+                "CICADA_DAEMON_SOCKET": fixture.paths.daemonSocketPath,
+                "CICADA_NOTIFIER_SOCKET": fixture.paths.notifierSocketPath,
+                "CICADA_SENTINEL_SOCKET": fixture.paths.sentinelSocketPath,
+            ]
         )
     }
 
@@ -308,7 +317,6 @@ private final class SentinelAppManagerFixture {
             notifierSocketPath: runDir.appendingPathComponent("notifier.sock").path,
             sentinelSocketPath: runDir.appendingPathComponent("sentinel.sock").path,
             daemonSocketPath: runDir.appendingPathComponent("daemon.sock").path,
-            notchDropDirectoryPath: cicadaHome.appendingPathComponent("notchdrop", isDirectory: true).path,
             legacyNotifierLabel: "com.cicada.notifier.test",
             legacyNotifierPlistPath: launchAgentsDir.appendingPathComponent("com.cicada.notifier.test.plist").path,
             legacyNotifierBinaryPath: binDir.appendingPathComponent("cicada-notifier").path

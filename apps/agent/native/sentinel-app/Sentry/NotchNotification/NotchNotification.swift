@@ -1,13 +1,13 @@
 import SwiftUI
 
-enum NotchDropNotificationLevel: String, Codable, Equatable {
+enum NotchNotificationLevel: String, Codable, Equatable {
     case info
     case success
     case warning
     case error
 
-    static func from(rawValue: String) -> NotchDropNotificationLevel {
-        NotchDropNotificationLevel(rawValue: rawValue.lowercased()) ?? .info
+    static func from(rawValue: String) -> NotchNotificationLevel {
+        NotchNotificationLevel(rawValue: rawValue.lowercased()) ?? .info
     }
 
     var accent: Color {
@@ -24,8 +24,8 @@ enum NotchDropNotificationLevel: String, Codable, Equatable {
     }
 }
 
-struct NotchDropNotificationPayload: Equatable {
-    let level: NotchDropNotificationLevel
+struct NotchNotificationPayload: Equatable {
+    let level: NotchNotificationLevel
     let title: String
     let message: String?
     let durationMs: Int
@@ -33,17 +33,17 @@ struct NotchDropNotificationPayload: Equatable {
 
 @MainActor
 protocol SentinelNotificationRendering: AnyObject {
-    func render(_ payload: NotchDropNotificationPayload)
+    func render(_ payload: NotchNotificationPayload)
 }
 
 @MainActor
-protocol NotchDropPresenting: AnyObject {
-    func presentNotification(_ payload: NotchDropNotificationPayload, completion: @escaping () -> Void)
+protocol NotchNotificationPresenting: AnyObject {
+    func presentNotification(_ payload: NotchNotificationPayload, completion: @escaping () -> Void)
 }
 
-struct NotchDropNotificationView: View {
-    let payload: NotchDropNotificationPayload
-    let vm: NotchViewModel
+struct NotchNotificationCardView: View {
+    let payload: NotchNotificationPayload
+    let vm: NotchNotificationViewModel
 
     var body: some View {
         HStack(spacing: 14) {
@@ -55,6 +55,7 @@ struct NotchDropNotificationView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(payload.title)
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
                     .lineLimit(1)
 
                 if let message = payload.message, !message.isEmpty {

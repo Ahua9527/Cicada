@@ -47,7 +47,6 @@ struct SentinelAppRuntimePaths {
     let notifierSocketPath: String
     let sentinelSocketPath: String
     let daemonSocketPath: String
-    let notchDropDirectoryPath: String
     let legacyNotifierLabel: String
     let legacyNotifierPlistPath: String
     let legacyNotifierBinaryPath: String
@@ -64,7 +63,6 @@ struct SentinelAppRuntimePaths {
         notifierSocketPath: RuntimePaths.notifierSocketPath,
         sentinelSocketPath: RuntimePaths.sentinelSocketPath,
         daemonSocketPath: RuntimePaths.daemonSocketPath,
-        notchDropDirectoryPath: RuntimePaths.cicadaHome + "/notchdrop",
         legacyNotifierLabel: "com.cicada.notifier",
         legacyNotifierPlistPath: RuntimePaths.home + "/Library/LaunchAgents/com.cicada.notifier.plist",
         legacyNotifierBinaryPath: RuntimePaths.binDir + "/cicada-notifier"
@@ -300,8 +298,6 @@ public final class SentinelAppManager {
           <dict>
             <key>CICADA_DAEMON_SOCKET</key>
             <string>\(paths.daemonSocketPath)</string>
-            <key>CICADA_NOTCHDROP_DIR</key>
-            <string>\(paths.notchDropDirectoryPath)</string>
             <key>CICADA_NOTIFIER_SOCKET</key>
             <string>\(paths.notifierSocketPath)</string>
             <key>CICADA_SENTINEL_SOCKET</key>

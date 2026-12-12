@@ -195,14 +195,6 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
         )
     }
 
-    func openNotchDropFolder() {
-        NotchDropCoordinator.shared.openStorageDirectory()
-    }
-
-    func clearNotchDropTray() {
-        NotchDropCoordinator.shared.clearTray()
-    }
-
     func showSleepHoldStatus() {
         let status = statusSnapshot()
         let holdState = status.sleepHoldActive ? String(localized: "Holding") : String(localized: "Idle")

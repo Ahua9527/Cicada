@@ -12,7 +12,6 @@
 	<array>
 		<string>/.cicada/</string>
 		<string>/.cicada/run/</string>
-		<string>/.cicada/notchdrop/</string>
 	</array>
 	<key>com.apple.security.temporary-exception.sbpl</key>
 	<array>
