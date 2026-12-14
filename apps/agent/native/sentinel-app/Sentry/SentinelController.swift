@@ -15,6 +15,26 @@ struct SentinelStatusSnapshot: Codable, Equatable {
     let recordingEnabled: Bool
     let sleepHoldActive: Bool
     let sleepHoldSessionId: String
+    let privacyShieldActive: Bool?
+    let privacyShieldTheme: String?
+
+    init(
+        state: String,
+        activityHint: String,
+        recordingEnabled: Bool,
+        sleepHoldActive: Bool,
+        sleepHoldSessionId: String,
+        privacyShieldActive: Bool? = nil,
+        privacyShieldTheme: String? = nil
+    ) {
+        self.state = state
+        self.activityHint = activityHint
+        self.recordingEnabled = recordingEnabled
+        self.sleepHoldActive = sleepHoldActive
+        self.sleepHoldSessionId = sleepHoldSessionId
+        self.privacyShieldActive = privacyShieldActive
+        self.privacyShieldTheme = privacyShieldTheme
+    }
 }
 
 @MainActor
@@ -28,6 +48,8 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
     private var mainWindowOpener: (() -> Void)?
     private var isMacLockedProvider: () -> Bool? = DeviceCheck.isMacLocked
     private var sentryFactory: (() -> Sentry)?
+    /// 记录本轮哨兵启动后是否曾处于系统锁屏态：远程或手动在未锁屏时开启哨兵，不因定时轮询看到未锁屏而 1 秒内误停。
+    private var sawLockedDuringSession = false
 
     private init() {}
 
@@ -86,6 +108,7 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
 
         let sentry = makeSentry()
         self.sentry = sentry
+        sawLockedDuringSession = (isMacLockedProvider() == true)
         sentry.run()
         viewModel.status = .running
         return result(ok: true, code: nil, message: "Sentry started")
@@ -195,14 +218,6 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
         )
     }
 
-    func openNotchDropFolder() {
-        NotchDropCoordinator.shared.openStorageDirectory()
-    }
-
-    func clearNotchDropTray() {
-        NotchDropCoordinator.shared.clearTray()
-    }
-
     func showSleepHoldStatus() {
         let status = statusSnapshot()
         let holdState = status.sleepHoldActive ? String(localized: "Holding") : String(localized: "Idle")
@@ -225,12 +240,15 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
     func statusSnapshot() -> SentinelStatusSnapshot {
         let config = SentryConfigurationManager.shared
         let sleepHoldId = config.sleepHoldSessionIdentifier
+        let shield = AppModel.shared.privacyShield
         return SentinelStatusSnapshot(
             state: statusTitle,
             activityHint: activityHint,
             recordingEnabled: showsSavedClips,
             sleepHoldActive: config.hasSleepHoldSession,
-            sleepHoldSessionId: sleepHoldId
+            sleepHoldSessionId: sleepHoldId,
+            privacyShieldActive: shield.isEngaged,
+            privacyShieldTheme: shield.activeTheme.rawValue
         )
     }
 
@@ -244,7 +262,14 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
     private func completeIfUnlocked() {
         guard viewModel.status == .running else { return }
         guard sentry != nil else { return }
-        if isMacLockedProvider() ?? true { return }
+        let isLocked = isMacLockedProvider() ?? true
+        if isLocked {
+            sawLockedDuringSession = true
+            return
+        }
+        // 若为未锁屏状态下远程/手动布防，保持运行直到经历过锁屏后再解锁或显式 stop
+        guard sawLockedDuringSession else { return }
+        sawLockedDuringSession = false
         viewModel.status = .completed
         finishCurrentSession()
     }
@@ -252,7 +277,13 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
     private func stopAlarmIfUnlocked() {
         guard viewModel.status == .activityDetected else { return }
         guard sentry != nil else { return }
-        if isMacLockedProvider() ?? true { return }
+        let isLocked = isMacLockedProvider() ?? true
+        if isLocked {
+            sawLockedDuringSession = true
+            return
+        }
+        guard sawLockedDuringSession else { return }
+        sawLockedDuringSession = false
         viewModel.status = .completed
         finishCurrentSession()
     }

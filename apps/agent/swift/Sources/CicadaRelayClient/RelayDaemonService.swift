@@ -47,6 +47,8 @@ private struct DaemonRuntimeSnapshot: Codable {
     let mode: String
     let connectionState: String
     let updatedAt: Int64
+    let lastRttMs: Int?
+    let publicKeyFingerprint: String?
     let effectiveConfig: DaemonRuntimeEffectiveConfig
     let nativeCapabilities: NativeCapabilitySnapshot?
 }
@@ -56,17 +58,20 @@ public final class RelayDaemonService: NSObject {
     private let commandGateway: any CommandExecuting
     private let notifier: any NotifierSending
     private let identityStore: RelayIdentityStore
-    private let shortcutGrantStore: ShortcutGrantStore
+    private let clientGrantStore: ClientGrantStore
 
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
     private var identity: RelayIdentity?
     private var liveSessionId: String?
+    private var pendingEnrollmentCode: String?
     private var pingTimer: DispatchSourceTimer?
     private var healthTimer: DispatchSourceTimer?
     private var reconnectWorkItem: DispatchWorkItem?
     private var reconnectAttempts = 0
     private var lastPongAt = Date.distantPast
+    /// 最近一次 ping/pong 实测往返延迟（毫秒）。
+    public private(set) var lastRttMs: Int?
     /// 已发出但未收到 pong 的 ping 时刻；nil 表示无未完成心跳。
     private var awaitingPongSince: Date?
     private var isStopping = false
@@ -80,14 +85,24 @@ public final class RelayDaemonService: NSObject {
         commandGateway: any CommandExecuting,
         notifier: any NotifierSending,
         identityStore: RelayIdentityStore = RelayIdentityStore(),
-        shortcutGrantStore: ShortcutGrantStore = ShortcutGrantStore()
+        clientGrantStore: ClientGrantStore = ClientGrantStore(),
+        enrollmentCode: String? = ProcessInfo.processInfo.environment["CICADA_ENROLLMENT_CODE"]
     ) {
         self.config = config
         self.commandGateway = commandGateway
         self.notifier = notifier
         self.identityStore = identityStore
-        self.shortcutGrantStore = shortcutGrantStore
+        self.clientGrantStore = clientGrantStore
+        let trimmed = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.pendingEnrollmentCode = (trimmed?.isEmpty == false) ? trimmed : nil
         super.init()
+    }
+
+    public var publicKeyFingerprint: String? {
+        if let identity {
+            return identity.publicKeyFingerprint
+        }
+        return (try? identityStore.loadOrCreate(identityId: config.deviceId))?.publicKeyFingerprint
     }
 
     public var mode: String {
@@ -119,28 +134,28 @@ public final class RelayDaemonService: NSObject {
         transition(to: .stopped, reason: "service_stopped")
     }
 
-    public func createShortcutGrant(
+    public func createClientGrant(
         name: String,
         commands: [String],
-        ttlMs: Int64 = ShortcutGrantStore.defaultTtlMs
-    ) throws -> ShortcutGrantCreateResult {
-        let result = try shortcutGrantStore.create(
+        ttlMs: Int64 = ClientGrantStore.defaultTtlMs
+    ) throws -> ClientGrantCreateResult {
+        let result = try clientGrantStore.create(
             deviceId: config.deviceId,
             name: name,
             commands: commands,
             ttlMs: ttlMs
         )
-        sendShortcutGrantUpdate(state: "active", grant: result.grant)
+        sendGrantUpdate(state: "active", grant: result.grant)
         return result
     }
 
-    public func listShortcutGrants() throws -> [ShortcutGrant] {
-        try shortcutGrantStore.list()
+    public func listClientGrants() throws -> [ClientGrant] {
+        try clientGrantStore.list()
     }
 
-    public func revokeShortcutGrant(grantId: String) throws -> ShortcutGrant {
-        let grant = try shortcutGrantStore.revoke(grantId: grantId)
-        sendShortcutGrantUpdate(state: "revoked", grant: grant)
+    public func revokeClientGrant(grantId: String) throws -> ClientGrant {
+        let grant = try clientGrantStore.revoke(grantId: grantId)
+        sendGrantUpdate(state: "revoked", grant: grant)
         return grant
     }
 
@@ -168,7 +183,8 @@ public final class RelayDaemonService: NSObject {
         guard let request = RelayURLBuilder.buildAgentWebSocketRequest(
             config: config,
             liveSessionId: liveSessionId,
-            identity: identity
+            identity: identity,
+            enrollmentCode: pendingEnrollmentCode
         ) else {
             Logger.error("RelayDaemon", "invalid relayURL", data: ["relayURL": config.relayURL])
             scheduleReconnect(reason: "invalid_relay_url")
@@ -223,40 +239,45 @@ public final class RelayDaemonService: NSObject {
 
     private func processRawMessage(_ raw: String) {
         if RelayMessageCodec.isPong(raw) {
-            lastPongAt = Date()
+            let now = Date()
+            if let sentAt = awaitingPongSince {
+                lastRttMs = max(1, Int((now.timeIntervalSince(sentAt) * 1000.0).rounded()))
+            }
+            lastPongAt = now
             awaitingPongSince = nil
+            persistRuntimeSnapshot()
             return
         }
 
-        if let acknowledgement = RelayMessageCodec.shortcutGrantUpdateAcknowledgement(raw) {
+        if let acknowledgement = RelayMessageCodec.grantUpdateAcknowledgement(raw) {
             if !acknowledgement.accepted {
                 Logger.warn(
                     "RelayDaemon",
-                    "shortcut grant update rejected",
+                    "client grant update rejected",
                     data: ["code": acknowledgement.code]
                 )
             }
             return
         }
 
-        if processShortcutCommand(raw) {
+        if processControlCommand(raw) {
             return
         }
     }
 
-    private func processShortcutCommand(_ raw: String) -> Bool {
-        guard let incoming = RelayMessageCodec.shortcutCommand(raw) else { return false }
-        let authorization = shortcutGrantStore.authorize(
+    private func processControlCommand(_ raw: String) -> Bool {
+        guard let incoming = RelayMessageCodec.controlCommand(raw) else { return false }
+        let authorization = clientGrantStore.authorize(
             grantId: incoming.grantId,
             command: incoming.command
         )
         guard authorization.allowed else {
-            sendShortcutResult(
+            sendControlResult(
                 requestId: incoming.requestId,
                 command: incoming.command,
                 ok: false,
                 success: false,
-                message: authorization.error ?? "Shortcut grant rejected.",
+                message: authorization.error ?? "Client grant rejected.",
                 code: authorization.code,
                 error: authorization.error
             )
@@ -265,10 +286,10 @@ public final class RelayDaemonService: NSObject {
 
         let result = handleCommand(
             incoming.command,
-            commandId: incoming.requestId.isEmpty ? "shortcut" : incoming.requestId,
+            commandId: incoming.requestId.isEmpty ? "control" : incoming.requestId,
             params: incoming.params
         )
-        sendShortcutResult(
+        sendControlResult(
             requestId: incoming.requestId,
             command: incoming.command,
             ok: true,
@@ -304,7 +325,7 @@ public final class RelayDaemonService: NSObject {
         return result
     }
 
-    private func sendShortcutResult(
+    private func sendControlResult(
         requestId: String,
         command: String,
         ok: Bool,
@@ -314,7 +335,7 @@ public final class RelayDaemonService: NSObject {
         code: String? = nil,
         error: String? = nil
     ) {
-        guard let text = RelayMessageCodec.shortcutResult(
+        guard let text = RelayMessageCodec.controlResult(
             requestId: requestId,
             command: command,
             ok: ok,
@@ -347,12 +368,13 @@ public final class RelayDaemonService: NSObject {
 
     private func handleConnected() {
         reconnectAttempts = 0
+        pendingEnrollmentCode = nil
         lastPongAt = Date()
         awaitingPongSince = nil
         startPingLoop()
         startHealthLoop()
         transition(to: .connected, reason: "connected")
-        publishActiveShortcutGrants()
+        publishActiveClientGrants()
         Logger.info("RelayDaemon", "connected", data: ["deviceId": config.deviceId])
         if config.showNotifications {
             _ = notifier.notifyQuick(
@@ -365,12 +387,12 @@ public final class RelayDaemonService: NSObject {
         }
     }
 
-    private func publishActiveShortcutGrants() {
-        guard let grants = try? shortcutGrantStore.activeGrants() else {
+    private func publishActiveClientGrants() {
+        guard let grants = try? clientGrantStore.activeGrants() else {
             return
         }
         for grant in grants {
-            sendShortcutGrantUpdate(state: "active", grant: grant)
+            sendGrantUpdate(state: "active", grant: grant)
         }
     }
 
@@ -460,8 +482,8 @@ public final class RelayDaemonService: NSObject {
         sendRelayText(text)
     }
 
-    private func sendShortcutGrantUpdate(state: String, grant: ShortcutGrant) {
-        guard let text = RelayMessageCodec.shortcutGrantUpdate(
+    private func sendGrantUpdate(state: String, grant: ClientGrant) {
+        guard let text = RelayMessageCodec.grantUpdate(
             state: state,
             grant: grant,
             sentAt: Int64(Date().timeIntervalSince1970 * 1000)
@@ -521,6 +543,8 @@ public final class RelayDaemonService: NSObject {
             mode: mode,
             connectionState: connectionState.rawValue,
             updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
+            lastRttMs: lastRttMs,
+            publicKeyFingerprint: identity?.publicKeyFingerprint,
             effectiveConfig: DaemonRuntimeEffectiveConfig(
                 autoConnect: config.autoConnect,
                 showNotifications: config.showNotifications,

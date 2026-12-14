@@ -1,0 +1,1158 @@
+#if canImport(UIKit)
+import CicadaClientCore
+import UIKit
+
+public enum GalleryPalette {
+    /// 建筑感画廊底布：微暖柔灰，让纯白瓷质卡片真正浮起形成层次。
+    public static var canvas: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.043, green: 0.047, blue: 0.063, alpha: 1) // #0B0C10
+                : UIColor(red: 0.953, green: 0.957, blue: 0.965, alpha: 1) // #F3F4F6
+        }
+    }
+
+    /// 抬升态纯白瓷质卡片表面。
+    public static var elevatedCard: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.094, green: 0.102, blue: 0.125, alpha: 1) // #181A20
+                : UIColor.white                                           // #FFFFFF
+        }
+    }
+
+    public static var ceramicTile: UIColor { elevatedCard }
+
+    /// 凹槽轨道色（瓷白石英分段底槽、滑块底槽、次级按钮）。
+    public static var recessedTrack: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.114, green: 0.122, blue: 0.149, alpha: 1) // #1D1F26
+                : UIColor(red: 0.922, green: 0.930, blue: 0.945, alpha: 1) // #EBECEF
+        }
+    }
+
+    /// 分段器抬升瓷白石英滑块面。
+    public static var segmentThumb: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.188, green: 0.204, blue: 0.251, alpha: 1)
+                : UIColor.white
+        }
+    }
+
+    /// 极细轮廓线。
+    public static var hairline: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.085)
+                : UIColor.black.withAlphaComponent(0.055)
+        }
+    }
+
+    public static var inkPrimary: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.965, green: 0.970, blue: 0.980, alpha: 1)
+                : UIColor(red: 0.067, green: 0.071, blue: 0.086, alpha: 1) // #111216
+        }
+    }
+
+    public static var inkSecondary: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.56)
+                : UIColor(red: 0.36, green: 0.38, blue: 0.42, alpha: 1)
+        }
+    }
+
+    // MARK: - 蝉翼翡翠青品牌色系（Forest Jade）
+
+    public static var jadeDeep: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.047, green: 0.463, blue: 0.329, alpha: 1) // #0C7654
+                : UIColor(red: 0.039, green: 0.447, blue: 0.314, alpha: 1) // #0A7250
+        }
+    }
+
+    public static var jadeMid: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.082, green: 0.639, blue: 0.455, alpha: 1) // #15A374
+                : UIColor(red: 0.071, green: 0.604, blue: 0.427, alpha: 1) // #129A6D
+        }
+    }
+
+    public static var jadeBright: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.239, green: 0.863, blue: 0.655, alpha: 1) // #3DDCA7
+                : UIColor(red: 0.204, green: 0.788, blue: 0.592, alpha: 1) // #34C997
+        }
+    }
+
+    // MARK: - 哨兵熔岩琥珀（Sentry Amber-Ember）
+
+    public static let emberDeep = UIColor(red: 0.722, green: 0.231, blue: 0.043, alpha: 1)   // #B83B0B
+    public static let emberMid = UIColor(red: 0.918, green: 0.345, blue: 0.047, alpha: 1)    // #EA580C
+    public static let emberBright = UIColor(red: 0.984, green: 0.573, blue: 0.235, alpha: 1) // #FB923C
+
+    public static var obsidianPill: UIColor { jadeMid }
+    public static var obsidianPillText: UIColor { .white }
+
+    public static let emerald = UIColor(red: 0.071, green: 0.604, blue: 0.427, alpha: 1)
+    public static let amber = UIColor(red: 0.851, green: 0.467, blue: 0.024, alpha: 1)
+    public static let crimson = UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 1)
+}
+
+public enum GalleryStyle {
+    /// 为瓷质卡片施加柔和漫散射阴影与细腻边缘高光（选中态使用蝉翼翡翠青微亮边）。
+    public static func applyCardElevation(
+        _ view: UIView,
+        cornerRadius: CGFloat = 22,
+        emphasized: Bool = false
+    ) {
+        view.backgroundColor = GalleryPalette.elevatedCard
+        view.layer.cornerRadius = cornerRadius
+        view.layer.cornerCurve = .continuous
+        view.layer.borderWidth = emphasized ? 1.4 : (1 / UIScreen.main.scale)
+        view.layer.borderColor = emphasized
+            ? GalleryPalette.jadeMid.withAlphaComponent(0.45).cgColor
+            : GalleryPalette.hairline.cgColor
+        view.layer.shadowColor = (emphasized ? GalleryPalette.jadeDeep : UIColor.black).cgColor
+        view.layer.shadowOpacity = emphasized ? 0.14 : 0.055
+        view.layer.shadowRadius = emphasized ? 20 : 16
+        view.layer.shadowOffset = CGSize(width: 0, height: emphasized ? 8 : 6)
+        view.layer.masksToBounds = false
+    }
+
+    /// 为任意 UIControl / UIButton 附加统一弹性微交互按压动画与触感反馈。
+    public static func attachTactileFeedback(
+        to control: UIControl,
+        pressedScale: CGFloat = 0.955,
+        hapticStyle: UIImpactFeedbackGenerator.FeedbackStyle = .light
+    ) {
+        control.addAction(UIAction { [weak control] _ in
+            UIView.animate(withDuration: 0.11, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+                control?.transform = CGAffineTransform(scaleX: pressedScale, y: pressedScale)
+            }
+        }, for: [.touchDown, .touchDragEnter])
+
+        control.addAction(UIAction { [weak control] _ in
+            UIView.animate(
+                withDuration: 0.30,
+                delay: 0,
+                usingSpringWithDamping: 0.68,
+                initialSpringVelocity: 0.55,
+                options: [.allowUserInteraction, .beginFromCurrentState]
+            ) {
+                control?.transform = .identity
+            }
+        }, for: [.touchCancel, .touchDragExit, .touchUpOutside])
+
+        control.addAction(UIAction { [weak control] _ in
+            UIImpactFeedbackGenerator(style: hapticStyle).impactOccurred()
+            UIView.animate(
+                withDuration: 0.32,
+                delay: 0,
+                usingSpringWithDamping: 0.64,
+                initialSpringVelocity: 0.6,
+                options: [.allowUserInteraction, .beginFromCurrentState]
+            ) {
+                control?.transform = .identity
+            }
+        }, for: .touchUpInside)
+    }
+
+    /// 构造统一的「蝉翼翡翠青」主操作按钮（带阴影与弹性按压微交互）。
+    public static func makePrimaryJadeButton(
+        title: String,
+        symbol: String? = nil,
+        height: CGFloat = 50,
+        action: @escaping () -> Void
+    ) -> UIButton {
+        var config = UIButton.Configuration.filled()
+        var attr = AttributedString(title)
+        attr.font = .systemFont(ofSize: 15, weight: .semibold)
+        config.attributedTitle = attr
+        if let symbol {
+            config.image = UIImage(
+                systemName: symbol,
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+            )
+            config.imagePadding = 8
+        }
+        config.cornerStyle = .large
+        config.baseBackgroundColor = GalleryPalette.jadeMid
+        config.baseForegroundColor = .white
+
+        let button = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
+        button.heightAnchor.constraint(equalToConstant: height).isActive = true
+        button.layer.shadowColor = GalleryPalette.jadeDeep.cgColor
+        button.layer.shadowOpacity = 0.28
+        button.layer.shadowRadius = 12
+        button.layer.shadowOffset = CGSize(width: 0, height: 6)
+        attachTactileFeedback(to: button, pressedScale: 0.96, hapticStyle: .medium)
+        return button
+    }
+}
+
+// MARK: - 1. 瓷白石英液态玻璃分段胶囊（Porcelain-Quartz Segmented Capsule）
+
+public struct GallerySegmentItem {
+    public let title: String
+    public let symbolName: String
+
+    public init(title: String, symbolName: String) {
+        self.title = title
+        self.symbolName = symbolName
+    }
+}
+
+/// 瓷白石英液态玻璃胶囊分段器：
+/// - 干净内凹陶瓷底槽（零外围泥色光晕、零文字折射撕裂）
+/// - 内嵌式瓷白石英液态玻璃透镜 + 速度耦合弹性拉伸（滑选时轻盈横向拉宽 + 回弹定焦）
+public final class GallerySegmentedControl: UIControl, UIGestureRecognizerDelegate {
+    public private(set) var selectedSegmentIndex: Int = 0
+    public var onSelectionChanged: ((Int) -> Void)?
+
+    private let items: [GallerySegmentItem]
+    private let trackGlassView = UIVisualEffectView(effect: nil)
+    private let trackSheenLayer = CAGradientLayer()
+    private let thumbContainer = UIView()
+    private let thumbGlassView = UIVisualEffectView(effect: nil)
+    private let thumbSheenLayer = CAGradientLayer()
+    private let stackView = UIStackView()
+    private var buttons: [UIButton] = []
+    private let selectionFeedback = UISelectionFeedbackGenerator()
+    private let inset: CGFloat = 4
+    private var isDraggingThumb = false
+    private var dragPreviewIndex: Int = 0
+    private var dragGrabOffsetX: CGFloat = 0
+    private var lastPanX: CGFloat = 0
+    private lazy var panGesture: UIPanGestureRecognizer = {
+        let g = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        g.cancelsTouchesInView = true
+        g.delegate = self
+        return g
+    }()
+    private lazy var tapGesture: UITapGestureRecognizer = {
+        let g = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        g.cancelsTouchesInView = true
+        return g
+    }()
+
+    public init(items: [GallerySegmentItem], height: CGFloat = 52) {
+        self.items = items
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: height).isActive = true
+        configure()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configure() {
+        backgroundColor = .clear
+
+        // 干净内凹陶瓷底槽（取消外围大阴影以免产生脏色外晕）
+        trackGlassView.isUserInteractionEnabled = false
+        trackGlassView.clipsToBounds = true
+        trackGlassView.layer.cornerCurve = .continuous
+        trackGlassView.layer.borderWidth = 1 / UIScreen.main.scale
+        addSubview(trackGlassView)
+
+        trackSheenLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        trackSheenLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+        trackGlassView.contentView.layer.addSublayer(trackSheenLayer)
+
+        // 内嵌瓷白石英玻璃透镜滑块
+        thumbContainer.backgroundColor = .clear
+        thumbContainer.isUserInteractionEnabled = false
+        thumbContainer.layer.shadowColor = UIColor.black.cgColor
+        thumbContainer.layer.shadowOpacity = 0.11
+        thumbContainer.layer.shadowRadius = 9
+        thumbContainer.layer.shadowOffset = CGSize(width: 0, height: 3)
+        addSubview(thumbContainer)
+
+        thumbGlassView.isUserInteractionEnabled = false
+        thumbGlassView.clipsToBounds = true
+        thumbGlassView.layer.cornerCurve = .continuous
+        thumbGlassView.layer.borderWidth = 1 / UIScreen.main.scale
+        thumbContainer.addSubview(thumbGlassView)
+
+        thumbSheenLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        thumbSheenLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+        thumbGlassView.contentView.layer.addSublayer(thumbSheenLayer)
+
+        stackView.axis = .horizontal
+        stackView.distribution = .fillEqually
+        stackView.spacing = 4
+        stackView.isUserInteractionEnabled = false
+        stackView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stackView)
+
+        NSLayoutConstraint.activate([
+            stackView.topAnchor.constraint(equalTo: topAnchor, constant: inset),
+            stackView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+            stackView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
+            stackView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -inset),
+        ])
+
+        for (index, item) in items.enumerated() {
+            var config = UIButton.Configuration.plain()
+            var attr = AttributedString(item.title)
+            attr.font = .systemFont(ofSize: 13.5, weight: .semibold)
+            config.attributedTitle = attr
+            config.image = UIImage(
+                systemName: item.symbolName,
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+            )
+            config.imagePadding = 5
+            config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6)
+            config.titleLineBreakMode = .byTruncatingTail
+            config.background.backgroundColor = .clear
+
+            let button = UIButton(configuration: config)
+            button.tag = index
+            button.isUserInteractionEnabled = false
+            button.accessibilityLabel = item.title
+            button.configurationUpdateHandler = { btn in
+                var updated = btn.configuration ?? UIButton.Configuration.plain()
+                updated.background.backgroundColor = .clear
+                btn.configuration = updated
+            }
+            stackView.addArrangedSubview(button)
+            buttons.append(button)
+        }
+        accessibilityElements = buttons
+
+        addGestureRecognizer(tapGesture)
+        addGestureRecognizer(panGesture)
+        tapGesture.require(toFail: panGesture)
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: GallerySegmentedControl, _) in
+            self.applyGlassMaterials()
+            self.updateButtonColors(activeIndex: self.isDraggingThumb ? self.dragPreviewIndex : self.selectedSegmentIndex)
+        }
+
+        applyGlassMaterials()
+        updateAppearance(animated: false)
+    }
+
+    private func applyGlassMaterials() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+
+        if #available(iOS 26.0, *) {
+            let trackGlass = UIGlassEffect(style: .regular)
+            trackGlass.tintColor = isDark
+                ? UIColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 0.72)
+                : UIColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 0.78)
+            trackGlassView.effect = trackGlass
+
+            let thumbGlass = UIGlassEffect(style: .regular)
+            thumbGlass.isInteractive = true
+            thumbGlass.tintColor = isDark
+                ? UIColor(red: 0.21, green: 0.23, blue: 0.28, alpha: 0.90)
+                : UIColor.white.withAlphaComponent(0.95)
+            thumbGlassView.effect = thumbGlass
+        } else {
+            trackGlassView.effect = UIBlurEffect(style: isDark ? .systemThinMaterialDark : .systemUltraThinMaterialLight)
+            trackGlassView.contentView.backgroundColor = isDark
+                ? UIColor(red: 0.10, green: 0.11, blue: 0.14, alpha: 0.75)
+                : UIColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 0.80)
+
+            thumbGlassView.effect = UIBlurEffect(style: isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight)
+            thumbGlassView.contentView.backgroundColor = isDark
+                ? UIColor(red: 0.20, green: 0.22, blue: 0.26, alpha: 0.92)
+                : UIColor.white.withAlphaComponent(0.96)
+        }
+
+        trackGlassView.layer.borderColor = isDark
+            ? UIColor.white.withAlphaComponent(0.10).cgColor
+            : UIColor.black.withAlphaComponent(0.06).cgColor
+        trackSheenLayer.colors = isDark
+            ? [UIColor.black.withAlphaComponent(0.16).cgColor, UIColor.clear.cgColor]
+            : [UIColor.black.withAlphaComponent(0.035).cgColor, UIColor.clear.cgColor]
+
+        thumbGlassView.layer.borderColor = isDark
+            ? UIColor.white.withAlphaComponent(0.24).cgColor
+            : UIColor.white.cgColor
+        thumbSheenLayer.colors = isDark
+            ? [UIColor.white.withAlphaComponent(0.20).cgColor, UIColor.clear.cgColor]
+            : [UIColor.white.withAlphaComponent(0.85).cgColor, UIColor.clear.cgColor]
+
+        thumbContainer.layer.shadowOpacity = isDark ? 0.36 : 0.11
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        trackGlassView.frame = bounds
+        trackGlassView.layer.cornerRadius = bounds.height / 2
+        trackSheenLayer.frame = trackGlassView.bounds
+        if !isDraggingThumb {
+            positionThumb(for: selectedSegmentIndex, animated: false)
+        }
+    }
+
+    public func setSelectedIndex(_ index: Int, animated: Bool = true) {
+        guard index >= 0, index < items.count else { return }
+        selectedSegmentIndex = index
+        updateAppearance(animated: animated)
+    }
+
+    public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGesture {
+            let velocity = panGesture.velocity(in: self)
+            return abs(velocity.x) >= abs(velocity.y) * 0.6
+        }
+        return true
+    }
+
+    public func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
+    }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        guard !buttons.isEmpty, bounds.width > inset * 2 else { return }
+        let x = gesture.location(in: self).x
+        let index = segmentIndex(forX: x)
+        guard index != selectedSegmentIndex else { return }
+        selectionFeedback.selectionChanged()
+        selectedSegmentIndex = index
+        // 点选切档时叠加瞬时速度弹性拉伸，落位回弹定焦
+        UIView.animate(withDuration: 0.11, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+            self.thumbContainer.transform = CGAffineTransform(scaleX: 1.09, y: 0.96)
+        } completion: { _ in
+            UIView.animate(withDuration: 0.30, delay: 0, usingSpringWithDamping: 0.68, initialSpringVelocity: 0.5, options: [.allowUserInteraction]) {
+                self.thumbContainer.transform = .identity
+            }
+        }
+        updateAppearance(animated: true)
+        sendActions(for: .valueChanged)
+        onSelectionChanged?(selectedSegmentIndex)
+    }
+
+    private func segmentWidth() -> CGFloat {
+        let totalSpacing = CGFloat(max(0, buttons.count - 1)) * 4
+        return max(1, (bounds.width - inset * 2 - totalSpacing) / CGFloat(max(1, buttons.count)))
+    }
+
+    private func segmentIndex(forX x: CGFloat) -> Int {
+        let segW = segmentWidth()
+        let raw = Int(floor((x - inset) / (segW + 4)))
+        return min(max(raw, 0), max(0, buttons.count - 1))
+    }
+
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        guard !buttons.isEmpty, bounds.width > inset * 2 else { return }
+        let locationX = gesture.location(in: self).x
+        let segW = segmentWidth()
+        let minCenterX = inset + segW / 2
+        let maxCenterX = bounds.width - inset - segW / 2
+
+        switch gesture.state {
+        case .began:
+            isDraggingThumb = true
+            dragPreviewIndex = selectedSegmentIndex
+            lastPanX = locationX
+            let currentCenterX = thumbContainer.center.x
+            dragGrabOffsetX = abs(locationX - currentCenterX) <= segW * 0.65 ? (locationX - currentCenterX) : 0
+            selectionFeedback.prepare()
+            UIView.animate(withDuration: 0.16, delay: 0, usingSpringWithDamping: 0.72, initialSpringVelocity: 0.4) {
+                self.thumbContainer.transform = CGAffineTransform(scaleX: 1.06, y: 0.97)
+            }
+        case .changed:
+            let targetCenterX = min(max(locationX - dragGrabOffsetX, minCenterX), maxCenterX)
+            let speed = min(1.0, abs(locationX - lastPanX) / 16.0)
+            lastPanX = locationX
+            thumbContainer.center = CGPoint(x: targetCenterX, y: bounds.height / 2)
+            thumbContainer.transform = CGAffineTransform(scaleX: 1.05 + speed * 0.09, y: 0.97 - speed * 0.025)
+            let hoveredIndex = segmentIndex(forX: targetCenterX)
+            if hoveredIndex != dragPreviewIndex {
+                dragPreviewIndex = hoveredIndex
+                selectionFeedback.selectionChanged()
+                updateButtonColors(activeIndex: hoveredIndex)
+            }
+        case .ended, .cancelled, .failed:
+            isDraggingThumb = false
+            let finalCenterX = min(max(locationX - dragGrabOffsetX, minCenterX), maxCenterX)
+            let targetIndex = gesture.state == .ended ? segmentIndex(forX: finalCenterX) : selectedSegmentIndex
+            let changed = targetIndex != selectedSegmentIndex
+            selectedSegmentIndex = targetIndex
+            UIView.animate(
+                withDuration: 0.36,
+                delay: 0,
+                usingSpringWithDamping: 0.70,
+                initialSpringVelocity: 0.55,
+                options: [.allowUserInteraction, .beginFromCurrentState]
+            ) {
+                self.thumbContainer.transform = .identity
+            }
+            updateAppearance(animated: true)
+            if changed {
+                sendActions(for: .valueChanged)
+                onSelectionChanged?(selectedSegmentIndex)
+            }
+        default:
+            break
+        }
+    }
+
+    private func updateAppearance(animated: Bool) {
+        updateButtonColors(activeIndex: selectedSegmentIndex)
+        positionThumb(for: selectedSegmentIndex, animated: animated)
+    }
+
+    private func updateButtonColors(activeIndex: Int) {
+        for (index, button) in buttons.enumerated() {
+            let isSelected = index == activeIndex
+            var config = button.configuration ?? UIButton.Configuration.plain()
+            config.baseForegroundColor = isSelected ? GalleryPalette.inkPrimary : GalleryPalette.inkSecondary
+            config.background.backgroundColor = .clear
+            button.configuration = config
+            button.accessibilityTraits = isSelected ? [.button, .selected] : [.button]
+        }
+    }
+
+    private func applyThumbGeometry(_ frame: CGRect) {
+        let size = frame.size
+        thumbContainer.bounds = CGRect(origin: .zero, size: size)
+        thumbContainer.center = CGPoint(x: frame.midX, y: frame.midY)
+        thumbGlassView.frame = CGRect(origin: .zero, size: size)
+        let radius = size.height / 2
+        thumbGlassView.layer.cornerRadius = radius
+        thumbSheenLayer.frame = thumbGlassView.bounds
+        thumbContainer.layer.shadowPath = UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: radius).cgPath
+    }
+
+    private func positionThumb(for index: Int, animated: Bool) {
+        guard !buttons.isEmpty, bounds.width > inset * 2 else { return }
+        let totalSpacing = CGFloat(max(0, buttons.count - 1)) * 4
+        let segWidth = (bounds.width - inset * 2 - totalSpacing) / CGFloat(buttons.count)
+        let x = inset + CGFloat(index) * (segWidth + 4)
+        let targetFrame = CGRect(x: x, y: inset, width: segWidth, height: bounds.height - inset * 2)
+
+        if animated {
+            UIView.animate(
+                withDuration: 0.36,
+                delay: 0,
+                usingSpringWithDamping: 0.74,
+                initialSpringVelocity: 0.55,
+                options: [.allowUserInteraction, .beginFromCurrentState]
+            ) {
+                self.applyThumbGeometry(targetFrame)
+            }
+        } else {
+            applyThumbGeometry(targetFrame)
+        }
+    }
+}
+
+// MARK: - 2. 一体成型蝉翼翡翠青液态玻璃胶囊租约滑块（Monolithic Liquid Capsule Slider）
+
+/// 一体成型液态玻璃胶囊租约滑块（30m ~ 240m，15 分钟步进触感反馈）：
+/// - 取消传统凸起圆钮，整条为一体车削瓷白/黑曜石液态玻璃舱体
+/// - 左侧向右侧充盈的「蝉翼翡翠青」高光流液柱 + 前沿竖向触控拨杆 `|`
+/// - 左侧动态旋转表盘指针 + 轨道微刻度点 + 右侧 `4h` 像素级双层裁切反色
+public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
+    public var minimumMinutes: Int = 30
+    public var maximumMinutes: Int = 240
+    public var stepMinutes: Int = 15
+    public private(set) var minutes: Int = 120
+
+    public var onValueChanged: ((Int) -> Void)?
+    public var onValueCommitted: ((Int) -> Void)?
+
+    private let trackView = UIView()
+    private let trackGradientLayer = CAGradientLayer()
+    private var dotViews: [UIView] = []
+    private let fillContainer = UIView()
+    private let fillGradientLayer = CAGradientLayer()
+    private let fillSheenLayer = CAGradientLayer()
+    private let grabberBar = UIView()
+    private let clockContainer = UIView()
+    private let clockRingLayer = CAShapeLayer()
+    private let clockHourLayer = CAShapeLayer()
+    private let clockMinuteLayer = CAShapeLayer()
+    private let rightDarkLabel = UILabel()
+    private let rightWhiteLabel = UILabel()
+    private let rightWhiteMaskLayer = CALayer()
+    private let capsuleRimView = UIView()
+
+    private let haptic = UISelectionFeedbackGenerator()
+    private let commitHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private lazy var panGesture: UIPanGestureRecognizer = {
+        let g = UIPanGestureRecognizer(target: self, action: #selector(handleSliderPan(_:)))
+        g.cancelsTouchesInView = true
+        g.delegate = self
+        return g
+    }()
+    private lazy var tapGesture: UITapGestureRecognizer = {
+        let g = UITapGestureRecognizer(target: self, action: #selector(handleSliderTap(_:)))
+        return g
+    }()
+
+    private let capsuleHeight: CGFloat = 46
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: capsuleHeight).isActive = true
+        configure()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configure() {
+        isAccessibilityElement = true
+        accessibilityTraits = .adjustable
+        accessibilityLabel = "工作会话租约滑块"
+
+        trackView.isUserInteractionEnabled = false
+        trackView.clipsToBounds = true
+        trackView.layer.cornerRadius = capsuleHeight / 2
+        trackView.layer.cornerCurve = .continuous
+        addSubview(trackView)
+
+        trackGradientLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        trackGradientLayer.endPoint = CGPoint(x: 0.5, y: 1)
+        trackView.layer.addSublayer(trackGradientLayer)
+
+        for _ in 0 ..< 4 {
+            let dot = UIView()
+            dot.layer.cornerRadius = 2
+            dot.isUserInteractionEnabled = false
+            trackView.addSubview(dot)
+            dotViews.append(dot)
+        }
+
+        // 翡翠青充盈流液柱
+        fillContainer.isUserInteractionEnabled = false
+        fillContainer.clipsToBounds = true
+        fillContainer.layer.cornerCurve = .continuous
+        addSubview(fillContainer)
+
+        fillGradientLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        fillGradientLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        fillContainer.layer.addSublayer(fillGradientLayer)
+
+        fillSheenLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        fillSheenLayer.endPoint = CGPoint(x: 0.5, y: 0.72)
+        fillContainer.layer.addSublayer(fillSheenLayer)
+
+        // 液面前沿竖向微光拨杆 `|`
+        grabberBar.backgroundColor = UIColor.white.withAlphaComponent(0.86)
+        grabberBar.layer.cornerRadius = 1.5
+        grabberBar.layer.shadowColor = UIColor.white.cgColor
+        grabberBar.layer.shadowOpacity = 0.65
+        grabberBar.layer.shadowRadius = 4
+        grabberBar.layer.shadowOffset = .zero
+        grabberBar.isUserInteractionEnabled = false
+        fillContainer.addSubview(grabberBar)
+
+        // 左侧动态旋转表盘图标
+        clockContainer.isUserInteractionEnabled = false
+        addSubview(clockContainer)
+        for layer in [clockRingLayer, clockHourLayer, clockMinuteLayer] {
+            layer.fillColor = UIColor.clear.cgColor
+            layer.strokeColor = UIColor.white.cgColor
+            layer.lineCap = .round
+            clockContainer.layer.addSublayer(layer)
+        }
+        clockRingLayer.lineWidth = 1.5
+        clockHourLayer.lineWidth = 1.6
+        clockMinuteLayer.lineWidth = 1.35
+
+        // 右侧 4h 像素级反色标签对
+        for label in [rightDarkLabel, rightWhiteLabel] {
+            label.text = "4h"
+            label.font = .monospacedSystemFont(ofSize: 12.5, weight: .semibold)
+            label.textAlignment = .right
+            label.isUserInteractionEnabled = false
+            addSubview(label)
+        }
+        rightWhiteLabel.textColor = .white
+        rightWhiteMaskLayer.backgroundColor = UIColor.black.cgColor
+        rightWhiteLabel.layer.mask = rightWhiteMaskLayer
+
+        // 外壳玻璃精雕细边
+        capsuleRimView.isUserInteractionEnabled = false
+        capsuleRimView.backgroundColor = .clear
+        capsuleRimView.layer.cornerRadius = capsuleHeight / 2
+        capsuleRimView.layer.cornerCurve = .continuous
+        capsuleRimView.layer.borderWidth = 1
+        addSubview(capsuleRimView)
+
+        addGestureRecognizer(tapGesture)
+        addGestureRecognizer(panGesture)
+        tapGesture.require(toFail: panGesture)
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: GalleryLeaseSlider, _) in
+            self.applyThemeColors()
+        }
+        applyThemeColors()
+    }
+
+    private func applyThemeColors() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        trackGradientLayer.colors = isDark
+            ? [UIColor(red: 0.12, green: 0.13, blue: 0.17, alpha: 1).cgColor, UIColor(red: 0.09, green: 0.10, blue: 0.13, alpha: 1).cgColor]
+            : [UIColor(red: 0.925, green: 0.935, blue: 0.953, alpha: 1).cgColor, UIColor(red: 0.960, green: 0.968, blue: 0.980, alpha: 1).cgColor]
+
+        let dotColor = isDark ? UIColor.white.withAlphaComponent(0.18) : UIColor.black.withAlphaComponent(0.14)
+        dotViews.forEach { $0.backgroundColor = dotColor }
+
+        fillGradientLayer.colors = [
+            GalleryPalette.jadeDeep.resolvedColor(with: traitCollection).cgColor,
+            GalleryPalette.jadeMid.resolvedColor(with: traitCollection).cgColor,
+            GalleryPalette.jadeBright.resolvedColor(with: traitCollection).cgColor,
+        ]
+        fillSheenLayer.colors = [
+            UIColor.white.withAlphaComponent(0.32).cgColor,
+            UIColor.white.withAlphaComponent(0.0).cgColor,
+        ]
+        rightDarkLabel.textColor = isDark ? UIColor.white.withAlphaComponent(0.55) : UIColor(white: 0.42, alpha: 1)
+        capsuleRimView.layer.borderColor = (isDark ? UIColor.white.withAlphaComponent(0.14) : UIColor.black.withAlphaComponent(0.075)).cgColor
+    }
+
+    public func setMinutes(_ newMinutes: Int, animated: Bool = false) {
+        let clamped = min(max(newMinutes, minimumMinutes), maximumMinutes)
+        minutes = clamped
+        accessibilityValue = "\(clamped) 分钟"
+        layoutCapsule(animated: animated)
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        layoutCapsule(animated: false)
+    }
+
+    private func layoutCapsule(animated: Bool) {
+        guard bounds.width > capsuleHeight else { return }
+        let h = bounds.height
+        let inset: CGFloat = 2
+        let minFillW = h + 6
+        let frac = CGFloat(minutes - minimumMinutes) / CGFloat(max(1, maximumMinutes - minimumMinutes))
+        let fillW = minFillW + (bounds.width - inset * 2 - minFillW) * frac
+
+        let apply = {
+            self.trackView.frame = self.bounds
+            self.trackView.layer.cornerRadius = h / 2
+            self.trackGradientLayer.frame = self.trackView.bounds
+            self.capsuleRimView.frame = self.bounds
+            self.capsuleRimView.layer.cornerRadius = h / 2
+
+            let dotSpan = max(1, self.bounds.width - 104)
+            for (i, dot) in self.dotViews.enumerated() {
+                let u = CGFloat(i + 1) / CGFloat(self.dotViews.count + 1)
+                dot.frame = CGRect(x: 52 + dotSpan * u - 2, y: (h - 4) / 2, width: 4, height: 4)
+            }
+
+            let fillRect = CGRect(x: inset, y: inset, width: fillW, height: h - inset * 2)
+            self.fillContainer.frame = fillRect
+            self.fillContainer.layer.cornerRadius = fillRect.height / 2
+            self.fillGradientLayer.frame = self.fillContainer.bounds
+            self.fillSheenLayer.frame = self.fillContainer.bounds
+
+            let barH = fillRect.height * 0.40
+            self.grabberBar.frame = CGRect(x: fillRect.width - 13, y: (fillRect.height - barH) / 2, width: 3, height: barH)
+
+            self.clockContainer.frame = CGRect(x: 15, y: (h - 18) / 2, width: 18, height: 18)
+            self.updateClockHands(progress: frac)
+
+            let labelRect = CGRect(x: 0, y: 0, width: self.bounds.width - 16, height: h)
+            self.rightDarkLabel.frame = labelRect
+            self.rightWhiteLabel.frame = labelRect
+            self.rightWhiteMaskLayer.frame = CGRect(x: 0, y: 0, width: fillRect.maxX, height: h)
+        }
+
+        if animated {
+            UIView.animate(withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.78, initialSpringVelocity: 0.4) {
+                apply()
+            }
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            apply()
+            CATransaction.commit()
+        }
+    }
+
+    private func updateClockHands(progress: CGFloat) {
+        let c = CGPoint(x: 9, y: 9)
+        let r: CGFloat = 7.5
+        clockRingLayer.path = UIBezierPath(ovalIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)).cgPath
+
+        let hourAngle = -.pi / 2 + (0.5 + progress * 3.5) * (.pi / 6)
+        let hourPath = UIBezierPath()
+        hourPath.move(to: c)
+        hourPath.addLine(to: CGPoint(x: c.x + cos(hourAngle) * 3.8, y: c.y + sin(hourAngle) * 3.8))
+        clockHourLayer.path = hourPath.cgPath
+
+        let minAngle = -.pi / 2 + progress * .pi * 7.0
+        let minPath = UIBezierPath()
+        minPath.move(to: c)
+        minPath.addLine(to: CGPoint(x: c.x + cos(minAngle) * 5.6, y: c.y + sin(minAngle) * 5.6))
+        clockMinuteLayer.path = minPath.cgPath
+    }
+
+    public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGesture {
+            let v = panGesture.velocity(in: self)
+            return abs(v.x) >= abs(v.y) * 0.5
+        }
+        return true
+    }
+
+    public func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
+    }
+
+    @objc private func handleSliderTap(_ gesture: UITapGestureRecognizer) {
+        updateForLocationX(gesture.location(in: self).x)
+        commitHaptic.impactOccurred()
+        onValueCommitted?(minutes)
+    }
+
+    @objc private func handleSliderPan(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            haptic.prepare()
+            UIView.animate(withDuration: 0.16, delay: 0, usingSpringWithDamping: 0.74, initialSpringVelocity: 0.4) {
+                self.transform = CGAffineTransform(scaleX: 1.008, y: 0.972)
+            }
+            updateForLocationX(gesture.location(in: self).x)
+        case .changed:
+            updateForLocationX(gesture.location(in: self).x)
+        case .ended, .cancelled, .failed:
+            if gesture.state == .ended {
+                updateForLocationX(gesture.location(in: self).x)
+            }
+            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.68, initialSpringVelocity: 0.5) {
+                self.transform = .identity
+            }
+            if gesture.state == .ended {
+                commitHaptic.impactOccurred()
+                onValueCommitted?(minutes)
+            }
+        default:
+            break
+        }
+    }
+
+    private func updateForLocationX(_ locationX: CGFloat) {
+        let minFillW = bounds.height + 6
+        let usableWidth = max(1, bounds.width - minFillW)
+        let frac = min(max((locationX - minFillW * 0.5) / usableWidth, 0), 1)
+        let raw = Double(minimumMinutes) + Double(frac) * Double(maximumMinutes - minimumMinutes)
+        let snapped = Int((raw / Double(stepMinutes)).rounded()) * stepMinutes
+        let clamped = min(max(snapped, minimumMinutes), maximumMinutes)
+        if clamped != minutes {
+            minutes = clamped
+            accessibilityValue = "\(clamped) 分钟"
+            haptic.selectionChanged()
+            layoutCapsule(animated: false)
+            onValueChanged?(clamped)
+        }
+    }
+}
+
+// MARK: - 3. 蝉翼翡翠青液态玻璃流体开关（Forest Jade Liquid Glass Fluid Toggle）
+
+/// 吸收 WebGL2 Fluid Toggle 精髓的原生 UIKit 液态玻璃流体开关：
+/// - 56×30 内凹陶瓷轨道 + 9 条精密竖向刻度线（在翡翠青流液覆盖下自动反色为亮白）
+/// - 透明光学石英水滴球滑钮 + 切换/拖拽时触发横向流体拉伸（+22% W / -4% H）与落位回圆
+public final class CicadaFluidToggleView: UIControl, UIGestureRecognizerDelegate {
+    public private(set) var isOn: Bool = false
+    public var onValueChanged: ((Bool) -> Void)?
+
+    private let trackView = UIView()
+    private let trackGradient = CAGradientLayer()
+    private let activeFillView = UIView()
+    private let activeGradient = CAGradientLayer()
+    private let ticksLayer = CAShapeLayer()
+    private let activeTicksLayer = CAShapeLayer()
+    private let activeTicksMask = CALayer()
+    private let thumbView = UIView()
+    private let thumbGlassGradient = CAGradientLayer()
+    private let thumbDomeHighlight = CAGradientLayer()
+
+    private let impact = UIImpactFeedbackGenerator(style: .light)
+    private var progress: CGFloat = 0
+    private var isDragging = false
+    private let toggleWidth: CGFloat = 56
+    private let toggleHeight: CGFloat = 30
+
+    private lazy var tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+    private lazy var panGesture: UIPanGestureRecognizer = {
+        let g = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        g.delegate = self
+        return g
+    }()
+
+    public override var intrinsicContentSize: CGSize {
+        CGSize(width: toggleWidth, height: toggleHeight)
+    }
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: toggleWidth).isActive = true
+        heightAnchor.constraint(equalToConstant: toggleHeight).isActive = true
+        configure()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configure() {
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+
+        trackView.isUserInteractionEnabled = false
+        trackView.clipsToBounds = true
+        trackView.layer.cornerRadius = toggleHeight / 2
+        trackView.layer.cornerCurve = .continuous
+        trackView.layer.borderWidth = 1 / UIScreen.main.scale
+        addSubview(trackView)
+
+        trackGradient.startPoint = CGPoint(x: 0.5, y: 0)
+        trackGradient.endPoint = CGPoint(x: 0.5, y: 1)
+        trackView.layer.addSublayer(trackGradient)
+
+        activeFillView.isUserInteractionEnabled = false
+        activeFillView.clipsToBounds = true
+        activeFillView.layer.cornerRadius = toggleHeight / 2
+        activeFillView.layer.cornerCurve = .continuous
+        trackView.addSubview(activeFillView)
+
+        activeGradient.startPoint = CGPoint(x: 0, y: 0.5)
+        activeGradient.endPoint = CGPoint(x: 1, y: 0.5)
+        activeFillView.layer.addSublayer(activeGradient)
+
+        // 9 条精密竖向刻度线（双层反色）
+        ticksLayer.lineCap = .round
+        ticksLayer.lineWidth = 1.3
+        trackView.layer.addSublayer(ticksLayer)
+
+        activeTicksLayer.lineCap = .round
+        activeTicksLayer.lineWidth = 1.3
+        activeTicksLayer.strokeColor = UIColor.white.withAlphaComponent(0.55).cgColor
+        activeTicksMask.backgroundColor = UIColor.black.cgColor
+        activeTicksLayer.mask = activeTicksMask
+        trackView.layer.addSublayer(activeTicksLayer)
+
+        // 透明光学石英水滴球滑钮
+        thumbView.isUserInteractionEnabled = false
+        thumbView.layer.cornerCurve = .continuous
+        thumbView.layer.borderWidth = 1
+        thumbView.layer.shadowColor = UIColor.black.cgColor
+        thumbView.layer.shadowOpacity = 0.22
+        thumbView.layer.shadowRadius = 5
+        thumbView.layer.shadowOffset = CGSize(width: 0, height: 2)
+        addSubview(thumbView)
+
+        thumbGlassGradient.startPoint = CGPoint(x: 0.1, y: 0.0)
+        thumbGlassGradient.endPoint = CGPoint(x: 0.9, y: 1.0)
+        thumbGlassGradient.masksToBounds = true
+        thumbView.layer.addSublayer(thumbGlassGradient)
+
+        thumbDomeHighlight.type = .radial
+        thumbDomeHighlight.startPoint = CGPoint(x: 0.32, y: 0.26)
+        thumbDomeHighlight.endPoint = CGPoint(x: 0.95, y: 0.95)
+        thumbDomeHighlight.colors = [
+            UIColor.white.withAlphaComponent(0.95).cgColor,
+            UIColor.white.withAlphaComponent(0.0).cgColor,
+        ]
+        thumbDomeHighlight.masksToBounds = true
+        thumbView.layer.addSublayer(thumbDomeHighlight)
+
+        addGestureRecognizer(tapGesture)
+        addGestureRecognizer(panGesture)
+        tapGesture.require(toFail: panGesture)
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: CicadaFluidToggleView, _) in
+            self.applyTheme()
+        }
+        applyTheme()
+    }
+
+    private func applyTheme() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        trackGradient.colors = isDark
+            ? [UIColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 1).cgColor, UIColor(red: 0.16, green: 0.17, blue: 0.21, alpha: 1).cgColor]
+            : [UIColor(red: 0.89, green: 0.91, blue: 0.94, alpha: 1).cgColor, UIColor(red: 0.95, green: 0.96, blue: 0.98, alpha: 1).cgColor]
+        trackView.layer.borderColor = (isDark ? UIColor.white.withAlphaComponent(0.12) : UIColor.black.withAlphaComponent(0.08)).cgColor
+
+        activeGradient.colors = [
+            GalleryPalette.jadeDeep.resolvedColor(with: traitCollection).cgColor,
+            GalleryPalette.jadeMid.resolvedColor(with: traitCollection).cgColor,
+            GalleryPalette.jadeBright.resolvedColor(with: traitCollection).cgColor,
+        ]
+        ticksLayer.strokeColor = (isDark ? UIColor.white.withAlphaComponent(0.20) : UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.18)).cgColor
+
+        thumbGlassGradient.colors = [
+            UIColor.white.withAlphaComponent(0.94).cgColor,
+            UIColor(red: 0.93, green: 0.98, blue: 0.96, alpha: 0.80).cgColor,
+        ]
+        thumbView.layer.borderColor = UIColor.white.cgColor
+    }
+
+    public func setOn(_ on: Bool, animated: Bool) {
+        isOn = on
+        progress = on ? 1 : 0
+        accessibilityValue = on ? "已开启" : "已关闭"
+        if animated {
+            animateThumbTransition(to: progress)
+        } else {
+            layoutToggle(stretch: 0)
+        }
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        trackView.frame = bounds
+        trackGradient.frame = trackView.bounds
+        rebuildTicksPath()
+        layoutToggle(stretch: 0)
+    }
+
+    private func rebuildTicksPath() {
+        let path = UIBezierPath()
+        let count = 9
+        let startX = toggleHeight * 0.38
+        let endX = toggleWidth - toggleHeight * 0.38
+        let midY = toggleHeight * 0.5
+        for i in 0 ..< count {
+            let u = CGFloat(i) / CGFloat(count - 1)
+            let tx = startX + (endX - startX) * u
+            let halfH: CGFloat = (i % 2 == 0) ? 5.2 : 3.4
+            path.move(to: CGPoint(x: tx, y: midY - halfH))
+            path.addLine(to: CGPoint(x: tx, y: midY + halfH))
+        }
+        ticksLayer.path = path.cgPath
+        activeTicksLayer.path = path.cgPath
+    }
+
+    private func layoutToggle(stretch: CGFloat) {
+        let margin: CGFloat = 3
+        let baseD = toggleHeight - margin * 2
+        let travel = toggleWidth - margin * 2 - baseD
+        let centerX = margin + baseD * 0.5 + travel * progress
+        let w = baseD * (1.0 + min(0.24, stretch * 0.24))
+        let h = baseD * (1.0 - min(0.05, stretch * 0.045))
+
+        let fillW = toggleHeight + (toggleWidth - toggleHeight) * progress
+        activeFillView.frame = CGRect(x: 0, y: 0, width: fillW, height: toggleHeight)
+        activeFillView.alpha = min(1, progress * 1.5)
+        activeGradient.frame = CGRect(x: 0, y: 0, width: toggleWidth, height: toggleHeight)
+        activeTicksMask.frame = CGRect(x: 0, y: 0, width: fillW - 4, height: toggleHeight)
+
+        thumbView.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        thumbView.center = CGPoint(x: centerX, y: toggleHeight * 0.5)
+        thumbView.layer.cornerRadius = h * 0.5
+        thumbGlassGradient.frame = thumbView.bounds
+        thumbGlassGradient.cornerRadius = h * 0.5
+        thumbDomeHighlight.frame = thumbView.bounds
+        thumbDomeHighlight.cornerRadius = h * 0.5
+    }
+
+    private func animateThumbTransition(to target: CGFloat) {
+        // 中段弹性拉伸 + 到达后弹性回圆
+        UIView.animate(withDuration: 0.11, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+            self.progress = target
+            self.layoutToggle(stretch: 0.92)
+        } completion: { _ in
+            UIView.animate(withDuration: 0.30, delay: 0, usingSpringWithDamping: 0.62, initialSpringVelocity: 0.55, options: [.allowUserInteraction]) {
+                self.layoutToggle(stretch: 0)
+            }
+        }
+    }
+
+    public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGesture {
+            let v = panGesture.velocity(in: self)
+            return abs(v.x) >= abs(v.y) * 0.5
+        }
+        return true
+    }
+
+    @objc private func handleTap() {
+        let next = !isOn
+        isOn = next
+        accessibilityValue = next ? "已开启" : "已关闭"
+        impact.impactOccurred()
+        animateThumbTransition(to: next ? 1 : 0)
+        sendActions(for: .valueChanged)
+        onValueChanged?(next)
+    }
+
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        let margin: CGFloat = 3
+        let baseD = toggleHeight - margin * 2
+        let travel = max(1, toggleWidth - margin * 2 - baseD)
+        let x = gesture.location(in: self).x
+
+        switch gesture.state {
+        case .began:
+            isDragging = true
+            impact.prepare()
+        case .changed:
+            let nextProg = min(max((x - margin - baseD * 0.5) / travel, 0), 1)
+            let speed = min(1, abs(nextProg - progress) * 8)
+            progress = nextProg
+            layoutToggle(stretch: max(0.35, speed))
+        case .ended, .cancelled, .failed:
+            isDragging = false
+            let next = progress >= 0.5
+            let changed = next != isOn
+            isOn = next
+            accessibilityValue = next ? "已开启" : "已关闭"
+            if changed { impact.impactOccurred() }
+            UIView.animate(withDuration: 0.30, delay: 0, usingSpringWithDamping: 0.66, initialSpringVelocity: 0.5) {
+                self.progress = next ? 1 : 0
+                self.layoutToggle(stretch: 0)
+            }
+            if changed {
+                sendActions(for: .valueChanged)
+                onValueChanged?(next)
+            }
+        default:
+            break
+        }
+    }
+}
+
+public enum HardwareCutoutLoader {
+    public static func image(for formFactor: MacFormFactor) -> UIImage? {
+        if let url = Bundle.module.url(
+            forResource: formFactor.cutoutResourceName,
+            withExtension: "png",
+            subdirectory: "HardwareCutouts"
+        ), let image = UIImage(contentsOfFile: url.path) {
+            return image
+        }
+        if let url = Bundle.module.url(forResource: formFactor.cutoutResourceName, withExtension: "png"),
+           let image = UIImage(contentsOfFile: url.path) {
+            return image
+        }
+        return UIImage(systemName: formFactor.symbolName)
+    }
+}
+#endif

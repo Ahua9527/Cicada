@@ -1,8 +1,6 @@
-# Cicada Command And Shortcuts Contract
+# Cicada Command And Control Contract
 
-`packages/shared` owns the public Relay contract. Cicada no longer exposes a
-separate controller role. iOS control is Shortcuts HTTP API; the Mac agent keeps
-one WebSocket session open to Relay.
+`packages/shared` owns the public Relay and local control contract. Remote clients (iOS App, MCP Gateway, CLI) use the unified HTTP Control API (`POST /v1/control/command`, `POST /mcp`, and LAN `POST /v1/local/command`); the Mac agent keeps one outbound WebSocket session open to Relay.
 
 ## Current Commands
 
@@ -11,54 +9,35 @@ one WebSocket session open to Relay.
 | Command | Description | Risk |
 |---|---|---|
 | `lock` | 锁定屏幕 |  |
-| `bt_toggle` | 切换蓝牙状态 |  |
 | `ping` | 连接测试 |  |
-| `volume_mute` | 静音/取消静音 |  |
-| `sleep` | 系统休眠 | 高风险 |
 | `sleep_displays` | 显示器休眠 |  |
-| `caffeinate` | 保持唤醒 |  |
-| `decaffeinate` | 允许休眠 |  |
 | `status` | 获取设备状态 |  |
 | `sentry_start` | 启动哨兵 |  |
 | `sentry_stop` | 停止哨兵 | 高风险 |
 | `sentry_status` | 获取哨兵状态 |  |
 | `sentry_unlock` | 解除哨兵告警 | 高风险 |
-| `sentry_open` | 打开哨兵窗口 |  |
 | `wake` | 唤醒显示器 |  |
-| `restart` | 重启系统 | 高风险 |
-| `shutdown` | 关机 | 高风险 |
-| `bt_on` | 开启蓝牙 |  |
-| `bt_off` | 关闭蓝牙 |  |
-| `bt_status` | 获取蓝牙状态 |  |
-| `brightness_up` | 调高亮度 |  |
-| `brightness_down` | 调低亮度 |  |
-| `brightness_set` | 设置亮度 |  |
-| `screenshot` | 截屏 | 高风险 |
-| `mute` | 静音 |  |
-| `unmute` | 取消静音 |  |
-| `volume_up` | 调高音量 |  |
-| `volume_down` | 调低音量 |  |
-| `volume_set` | 设置音量 |  |
-| `app_open` | 打开应用 |  |
-| `app_close` | 关闭应用 | 高风险 |
-| `app_switch` | 切换到应用 |  |
-| `app_list` | 列出运行中应用 |  |
-| `daemon_exit` | 退出远程控制服务 | 高风险 |
+| `work_session_start` | 开启离开工作会话 |  |
+| `work_session_stop` | 结束离开工作会话 |  |
+| `privacy_shield_enable` | 启用隐私幕帘 |  |
+| `privacy_shield_disable` | 解除隐私幕帘 |  |
+| `test_run_start` | 启动受控无头测试 |  |
+| `test_run_status` | 查询无头测试状态 |  |
+| `test_run_logs` | 读取无头测试增量日志 |  |
+| `test_run_cancel` | 取消无头测试会话 |  |
 <!-- commands:end -->
 
 Commands marked 高风险 (high risk) are listed in `HIGH_RISK_COMMANDS` and in
-`high_risk_commands` of `protocol/command-contract.json`. `cicada shortcut create --commands all`
+`high_risk_commands` of `protocol/command-contract.json`. `cicada grant create --commands all`
 grants every command except these; name a high-risk command explicitly to grant it, for
-example `--commands all,shutdown`. Existing grants keep their stored command list.
+example `--commands all,sentry_stop`. Existing grants keep their stored command list.
 
 Mac agent command execution is native Swift/macOS API code. The command path
-does not require installed shell utilities or third-party binaries. Bluetooth
-power control uses a vendored source bridge based on the open-source
-`toy/blueutil` technique, compiled into Cicada instead of shelling out to a
-binary. No-sleep mode uses a native IOPM assertion and can additionally use the
-vendored `Lakr233/SleepHoldService` session model through Cicada's own
-`cicada-sleephold` helper for lid-close sleep prevention. Permission-sensitive
-commands fail closed with a clear error.
+does not require installed shell utilities or third-party binaries. No-sleep mode
+uses a native IOPM assertion and can additionally use the vendored
+`Lakr233/SleepHoldService` session model through Cicada's own `cicada-sleephold`
+helper for lid-close sleep prevention. Permission-sensitive commands fail closed
+with a clear error.
 
 Sentinel commands are routed through the Cicada daemon to the local Sentinel
 app IPC socket. `sentry_start` starts the migrated Sentry runtime, including
@@ -72,15 +51,14 @@ Daily use is intentionally small:
 ```bash
 cicada setup --relay-url https://relay.example.com
 cicada start
-cicada shortcut create
+cicada grant create
 cicada status
 cicada run ping
 ```
 
-`cicada shortcut create` creates the iOS Shortcuts capability token and prints
-the URL, Authorization header, and JSON body template needed by Shortcuts. The
-full token is shown only once. Troubleshooting commands live under
-`cicada advanced ...` and are not part of the normal user flow.
+`cicada grant create` creates a client capability token (for iOS, MCP, or automation) and prints
+the endpoint, Authorization header, and JSON body template. The full token is shown only once.
+Troubleshooting commands live under `cicada advanced ...` and are not part of the normal user flow.
 
 SleepHold helper management is intentionally advanced-only:
 
@@ -161,9 +139,9 @@ same bytes from the same fields.
 
 ## Agent WebSocket Messages
 
-Shared wire examples live in `packages/shared/protocol/fixtures/`: `shortcut_command.json`,
-`shortcut_result_success.json`, `shortcut_result_failure.json`, `shortcut_grant_update.json`,
-and `shortcut_grant_update_ack.json`. Relay integration tests and Swift `RelayMessageCodec`
+Shared wire examples live in `packages/shared/protocol/fixtures/`: `control_command.json`,
+`control_result_success.json`, `control_result_failure.json`, `grant_update.json`,
+and `grant_update_ack.json`. Relay integration tests and Swift `RelayMessageCodec`
 tests both read these files and check field names and values against the actual messages.
 Missing fixtures fail the tests; field renames must be coordinated across both languages.
 Request IDs and timestamps are normalized where generated dynamically. All token values are fake.
@@ -172,10 +150,10 @@ Visible Relay envelopes:
 
 ```json
 {"type":"hello","from":"agent","sent_at":1704067200000}
-{"type":"shortcut_grant_update","from":"agent","sent_at":1704067200000,"data":{"state":"active","grant":{"grantId":"grant-1","deviceId":"MAC_...","name":"iPhone","tokenHash":"base64url","tokenPreview":"cicada_sc_ab...1234","allowedCommands":["ping","status"],"expiresAt":1706659200000,"createdAt":1704067200000,"updatedAt":1704067200000}}}
-{"type":"shortcut_grant_update_ack","ok":true,"grantId":"grant-1","state":"active","sent_at":1704067200001}
-{"type":"shortcut_command","id":"req-1","sent_at":1704067200000,"data":{"requestId":"req-1","grantId":"grant-1","command":"ping"}}
-{"type":"shortcut_result","id":"req-1","from":"agent","sent_at":1704067200001,"data":{"requestId":"req-1","command":"ping","ok":true,"success":true,"message":"pong"}}
+{"type":"grant_update","from":"agent","sent_at":1704067200000,"data":{"state":"active","grant":{"grantId":"grant-1","deviceId":"MAC_...","name":"iPhone","tokenHash":"base64url","tokenPreview":"cicada_tk_ab...1234","allowedCommands":["ping","status"],"expiresAt":1706659200000,"createdAt":1704067200000,"updatedAt":1704067200000}}}
+{"type":"grant_update_ack","ok":true,"grantId":"grant-1","state":"active","sent_at":1704067200001}
+{"type":"control_command","id":"req-1","sent_at":1704067200000,"data":{"requestId":"req-1","grantId":"grant-1","command":"ping"}}
+{"type":"control_result","id":"req-1","from":"agent","sent_at":1704067200001,"data":{"requestId":"req-1","command":"ping","ok":true,"success":true,"message":"pong"}}
 {"type":"ping","id":"ping-1","sent_at":1704067200000}
 {"type":"pong","id":"ping-1","sent_at":1704067200001}
 {"type":"error","code":"agent_unavailable","error":"Agent is not connected.","sent_at":1704067200001}
@@ -190,11 +168,11 @@ Close codes:
 | `4002` | `AGENT_UNAVAILABLE` | Agent is unavailable |
 | `4004` | `AGENT_TEMPORARILY_UNAVAILABLE` | Reserved for temporary agent absence |
 
-## Shortcuts HTTP API
+## Unified Control HTTP API
 
 ```http
-POST /v1/shortcuts/command
-Authorization: Bearer cicada_sc_<token>
+POST /v1/control/command
+Authorization: Bearer cicada_tk_<token>
 Content-Type: application/json
 ```
 
@@ -209,7 +187,7 @@ Response:
 ```
 
 Failure codes include `invalid_token`, `grant_expired`, `grant_revoked`,
-`command_not_allowed`, `agent_unavailable`, and `command_timeout`.
+`command_not_allowed`, `agent_unavailable`, `request_deadline_exceeded`, and `command_timeout`.
 
 ## Authoritative Files
 
@@ -218,7 +196,7 @@ Failure codes include `invalid_token`, `grant_expired`, `grant_revoked`,
 3. `src/types/command.types.ts`
 4. `src/validators/command.validator.ts`
 5. `apps/agent/swift/Sources/CicadaCore/Models.swift`
-6. `apps/agent/swift/Sources/CicadaCore/ShortcutGrant.swift`
+6. `apps/agent/swift/Sources/CicadaCore/ClientGrant.swift`
 
 ## Validation
 

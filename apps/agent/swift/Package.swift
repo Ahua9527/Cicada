@@ -21,18 +21,13 @@ let package = Package(
         .target(name: "CicadaCore"),
         .target(name: "CicadaIPC", dependencies: ["CicadaCore"]),
         .target(
-            name: "CicadaBluetoothBridge",
-            publicHeadersPath: "include",
-            linkerSettings: [.linkedFramework("IOBluetooth")]
-        ),
-        .target(
             name: "CicadaSleepHoldCore",
             linkerSettings: [.linkedFramework("IOKit")]
         ),
         .target(
             name: "CicadaSystem",
-            dependencies: ["CicadaCore", "CicadaIPC", "CicadaBluetoothBridge", "CicadaSleepHoldCore"],
-            linkerSettings: [.linkedFramework("SystemConfiguration"), .linkedFramework("CoreBluetooth")]
+            dependencies: ["CicadaCore", "CicadaIPC", "CicadaSleepHoldCore"],
+            linkerSettings: [.linkedFramework("SystemConfiguration")]
         ),
         .target(name: "CicadaRelayClient", dependencies: ["CicadaCore", "CicadaIPC", "CicadaSystem"]),
         .target(

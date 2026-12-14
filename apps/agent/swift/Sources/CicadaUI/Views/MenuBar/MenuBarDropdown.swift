@@ -1,81 +1,144 @@
 import SwiftUI
 
-/// 菜单栏下拉内容:状态卡 + 4 个操作按钮 + Divider。
-///
-/// `public` 暴露:宿主 `App.swift` 的 `MenuBarExtra` content 直接引用。
-/// 三个导航按钮走 `\.openControlCenter` 注入(宿主 → `ControlCenterRouter.shared.open`,
-/// 单一 opener 链路,避免多 openWindow 来源造成重复窗口);注入为 nil 时回退为仅切
-/// `router.selection`(库独立预览)。退出按钮调可注入 `onQuit` 闭包:
-/// - CicadaUI 默认 `{ exit(0) }`(库独立预览/单测用,跳过 `applicationWillTerminate`)。
-/// - 宿主注入 `{ NSApp.terminate(nil) }`,走正常终止链路(`stopPolling`/servers.stop/...)。
+/// 280pt 画廊极简菜单栏下拉：本机硬件状态卡 + 一键拉起/拉开隐私幕帘 + 立即系统锁屏 + 配对码 + 打开控制仪 + 退出。
 public struct MenuBarDropdown: View {
     @EnvironmentObject var appModel: AppModel
     @EnvironmentObject var router: ControlCenterRouter
     @Environment(\.openControlCenter) private var openControlCenter
+    @Environment(\.colorScheme) private var colorScheme
 
-    /// 退出闭包。默认 `exit(0)` 保持库独立；宿主注入 `NSApp.terminate(nil)`。
     public var onQuit: () -> Void
 
     public init(onQuit: @escaping () -> Void = { exit(0) }) {
         self.onQuit = onQuit
     }
 
+    private var isDark: Bool { colorScheme == .dark }
+
     public var body: some View {
-        VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
-            MenuBarStatusCard(
-                state: appModel.sentinels.state,
-                detail: statusDetail
-            )
-            MenuBarButton(icon: "rectangle.split.2x1", title: String(localized: "打开控制中心", bundle: .module)) {
-                if let openControlCenter {
-                    openControlCenter(.overview)
-                } else {
-                    router.selection = .overview
+        VStack(alignment: .leading, spacing: 7) {
+            // 本机硬件状态微卡（自动匹配当前 Mac 型号）
+            HStack(spacing: 10) {
+                Image(MacHardwareProfile.current.assetName, bundle: .module)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 44, height: 44)
+                    .padding(3)
+                    .background(isDark ? Color(red: 0.10, green: 0.11, blue: 0.14) : Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(modeHeadline)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.cicadaTextPrimary)
+                    Text("\(appModel.localInstrument.formattedLeaseDuration) · \(statusDetail)")
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(.cicadaTextTertiary)
+                        .lineLimit(1)
                 }
+                Spacer()
+            }
+            .padding(10)
+            .background(Color.cicadaBgSurface2)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(.cicadaBorderSubtle, lineWidth: 1)
+            )
+
+            // 主操作：一键拉起 / 拉开 Privacy Shield（蝉翼翡翠青主按钮 + 微交互）
+            Button {
+                appModel.privacyShield.toggle()
+            } label: {
+                Text(appModel.privacyShield.isEngaged ? "拉开\(appModel.privacyShield.activeTheme.displayName)" : "拉上\(appModel.privacyShield.activeTheme.displayName)")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 36, cornerRadius: 12))
+
+            // 哨兵熔岩琥珀操作：立即系统锁屏（⌘⌃Q）
+            Button {
+                appModel.privacyShield.disengage()
+                appModel.privacyShield.onEscalateToSystemLock?()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("立即系统锁屏（⌘⌃Q）")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .background(CicadaPalette.emberMid.opacity(0.11))
+                .foregroundStyle(isDark ? CicadaPalette.emberBright : CicadaPalette.emberDeep)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(CicadaPalette.emberMid.opacity(0.22), lineWidth: 1)
+                )
+            }
+            .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.01))
+
+            MenuBarButton(icon: "qrcode", title: "显示本机配对码…") {
+                openSection(.maintenance)
+            }
+            MenuBarButton(icon: "rectangle.split.2x1", title: String(localized: "打开控制中心", bundle: .module)) {
+                openSection(.overview)
             }
             MenuBarButton(icon: "slider.horizontal.3", title: String(localized: "设置…", bundle: .module)) {
-                if let openControlCenter {
-                    openControlCenter(.settings)
-                } else {
-                    router.selection = .settings
-                }
+                openSection(.settings)
             }
-            MenuBarButton(icon: "wrench.and.screwdriver", title: String(localized: "维护…", bundle: .module)) {
-                if let openControlCenter {
-                    openControlCenter(.maintenance)
-                } else {
-                    router.selection = .maintenance
-                }
-            }
+
             Divider()
+
             MenuBarButton(icon: "arrow.right.square", title: String(localized: "退出 Cicada", bundle: .module), tint: .cicadaDanger) {
                 onQuit()
             }
         }
-        .padding(DesignMetrics.Spacing.s2)
+        .padding(10)
         .frame(width: 280)
-        // 用 `.task(id:)` 让 SwiftUI 管理 task 生命周期：
-        // onAppear 自动启动，onDisappear/disappear 自动取消，无需手动持有 Task。
         .task(id: "menubar-refresh") {
             await appModel.sentinels.refresh()
         }
     }
 
-    /// 详情文案随 Sentinel 真实状态派生：空闲/告警时若仍显示「监控活跃」，
-    /// 会让用户误以为 Mac 正在被守护。
+    private func openSection(_ section: NavSection) {
+        if let openControlCenter {
+            openControlCenter(section)
+        } else {
+            router.selection = section
+        }
+    }
+
+    private var modeHeadline: String {
+        if appModel.sentinels.state == .running || appModel.sentinels.state == .warning {
+            return appModel.sentinels.state.title
+        }
+        return appModel.privacyShield.isEngaged ? appModel.privacyShield.activeTheme.displayName : "常亮待命"
+    }
+
     private var statusDetail: String {
         switch appModel.sentinels.state {
         case .running:
-            return String(localized: "监控活跃", bundle: .module) + " · \(appModel.sentinels.activeTriggerCount) " + String(localized: "个触发器", bundle: .module)
+            return String(localized: "监控活跃", bundle: .module)
         case .warning:
             return appModel.sentinels.diagnostic?.message ?? String(localized: "检测到异常活动", bundle: .module)
         case .idle:
-            return String(localized: "未在监控", bundle: .module)
+            if appModel.privacyShield.isEngaged {
+                return "幕帘防窥中"
+            }
+            if appModel.localInstrument.isRelayConnected {
+                if let rtt = appModel.localInstrument.relayRttMs {
+                    return "Relay \(rtt)ms"
+                }
+                return "Relay 在线"
+            }
+            return appModel.localInstrument.bonjourEnabled ? "局域网待命" : "离线"
         }
     }
 }
 
-/// 菜单栏状态卡：左侧状态图标 + 右侧标题与详情。
 struct MenuBarStatusCard: View {
     let state: SentinelState
     let detail: String
@@ -103,7 +166,6 @@ struct MenuBarStatusCard: View {
     }
 }
 
-/// 菜单栏操作按钮：自定义 ButtonStyle，isPressed 切 accent 背景。
 struct MenuBarButton: View {
     let icon: String
     let title: String
@@ -114,23 +176,22 @@ struct MenuBarButton: View {
         Button(action: action) {
             HStack(spacing: DesignMetrics.Spacing.s3) {
                 Image(systemName: icon)
-                    .font(.body)
+                    .font(.system(size: 13))
                     .foregroundStyle(tint)
-                    .frame(width: 20)
+                    .frame(width: 18)
                 Text(title)
-                    .font(.subheadline)
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.cicadaTextPrimary)
                 Spacer()
             }
-            .padding(.horizontal, DesignMetrics.Spacing.s3)
-            .padding(.vertical, DesignMetrics.Spacing.s2)
-            .contentShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm))
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .contentShape(RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(MenuBarButtonStyle(tint: tint))
     }
 }
 
-/// MenuBarButton 的 ButtonStyle：hover/pressed 时切 tint 软背景。
 struct MenuBarButtonStyle: ButtonStyle {
     var tint: Color = .cicadaTextPrimary
 
@@ -147,7 +208,7 @@ private struct MenuBarButtonStyleBody: View {
     var body: some View {
         configuration.label
             .background(backgroundColor)
-            .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
             .animation(.easeOut(duration: 0.1), value: isHovered)
             .onHover { isHovered = $0 }
     }

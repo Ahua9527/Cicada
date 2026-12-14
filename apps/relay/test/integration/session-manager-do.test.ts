@@ -127,9 +127,9 @@ const transcript = (fields: string[]) =>
 const activeGrant = (overrides: Record<string, unknown> = {}) => ({
   grantId: 'grant-1',
   deviceId,
-  name: 'iPhone Shortcut',
+  name: 'iPhone Control',
   tokenHash: 'token-hash',
-  tokenPreview: 'cicada_sc_te...oken',
+  tokenPreview: 'cicada_tk_te...oken',
   allowedCommands: ['ping'],
   expiresAt: Date.now() + 60_000,
   createdAt: Date.now(),
@@ -263,13 +263,13 @@ describe('SessionManagerDO real entry points', () => {
     });
 
     it.each([
-      ['/shortcut/command', 'GET', 'POST'],
+      ['/control/command', 'GET', 'POST'],
       ['/registry/agent-online', 'GET', 'POST'],
       ['/registry/agent-offline', 'GET', 'POST'],
-      ['/registry/shortcut-grant-update', 'GET', 'POST'],
+      ['/registry/grant-update', 'GET', 'POST'],
       ['/registry/admin-reset-device', 'GET', 'POST'],
       ['/registry/admin-enrollment-code', 'GET', 'POST'],
-      ['/v1/shortcuts/command', 'GET', 'POST'],
+      ['/v1/control/command', 'GET', 'POST'],
       ['/registry/devices', 'POST', 'GET'],
     ])('rejects %s with %s', async (path, method, allowed) => {
       const response = await createRegistry().fetch(
@@ -552,9 +552,9 @@ describe('SessionManagerDO real entry points', () => {
     });
   });
 
-  describe('registry shortcut-grant-update', () => {
+  describe('registry control-grant-update', () => {
     const update = (registry: SessionManagerDO, body: Record<string, unknown>) =>
-      post(registry, '/registry/shortcut-grant-update', {
+      post(registry, '/registry/grant-update', {
         deviceId,
         sessionId: 'session-1',
         state: 'active',
@@ -567,7 +567,7 @@ describe('SessionManagerDO real entry points', () => {
 
       const missing = await update(registry, { grant: {} });
       expect(missing.status).toBe(400);
-      expect(await missing.json()).toMatchObject({ code: 'invalid_shortcut_grant_update' });
+      expect(await missing.json()).toMatchObject({ code: 'invalid_grant_update' });
 
       const offline = await update(registry, {});
       expect(offline.status).toBe(404);
@@ -579,7 +579,7 @@ describe('SessionManagerDO real entry points', () => {
 
       const expired = await update(registry, { grant: activeGrant({ expiresAt: Date.now() }) });
       expect(expired.status).toBe(400);
-      expect(await expired.json()).toMatchObject({ code: 'invalid_shortcut_grant_update' });
+      expect(await expired.json()).toMatchObject({ code: 'invalid_grant_update' });
     });
 
     it('replaces grants by id and records revocation', async () => {
@@ -594,7 +594,7 @@ describe('SessionManagerDO real entry points', () => {
         state: 'active',
       });
       await update(registry, { grant: activeGrant({ name: 'Renamed' }) });
-      expect(storedValues[registryKey][0].shortcutGrants).toEqual([
+      expect(storedValues[registryKey][0].clientGrants).toEqual([
         expect.objectContaining({ grantId: 'grant-1', name: 'Renamed' }),
       ]);
 
@@ -604,7 +604,7 @@ describe('SessionManagerDO real entry points', () => {
         grantId: 'grant-1',
         state: 'revoked',
       });
-      expect(storedValues[registryKey][0].shortcutGrants).toEqual([
+      expect(storedValues[registryKey][0].clientGrants).toEqual([
         expect.objectContaining({ grantId: 'grant-1', revokedAt: Date.now() }),
       ]);
     });
@@ -649,14 +649,14 @@ describe('SessionManagerDO real entry points', () => {
     });
   });
 
-  describe('registry Shortcuts command', () => {
-    const token = 'cicada_sc_real_token';
+  describe('registry Controls command', () => {
+    const token = 'cicada_tk_real_token';
     const tokenHash = createHash('sha256').update(token).digest('base64url');
     const command = (
       registry: SessionManagerDO,
       body: unknown,
       authorization = `Bearer ${token}`
-    ) => post(registry, '/v1/shortcuts/command', body, { Authorization: authorization });
+    ) => post(registry, '/v1/control/command', body, { Authorization: authorization });
 
     const registryWithGrant = (env = {} as Env, record: Record<string, unknown> = {}) =>
       createRegistry(
@@ -667,7 +667,7 @@ describe('SessionManagerDO real entry points', () => {
               connected: true,
               liveSessionId: 'session-1',
               lastSeen: Date.now(),
-              shortcutGrants: [activeGrant({ tokenHash, allowedCommands: ['ping', 'status'] })],
+              clientGrants: [activeGrant({ tokenHash, allowedCommands: ['ping', 'status'] })],
               ...record,
             },
           ],
@@ -688,12 +688,12 @@ describe('SessionManagerDO real entry points', () => {
 
       const invalidJson = await command(registry, '[]');
       expect(invalidJson.status).toBe(400);
-      expect(await invalidJson.json()).toMatchObject({ code: 'invalid_shortcut_command' });
+      expect(await invalidJson.json()).toMatchObject({ code: 'invalid_control_command' });
 
       const missingDevice = await command(registry, { command: 'ping', request_id: 'req-1' });
       expect(missingDevice.status).toBe(400);
       expect(await missingDevice.json()).toMatchObject({
-        code: 'invalid_shortcut_command',
+        code: 'invalid_control_command',
         request_id: 'req-1',
         command: 'ping',
       });
@@ -723,12 +723,12 @@ describe('SessionManagerDO real entry points', () => {
       await tick();
       const [dispatched] = agent.sent();
       expect(dispatched).toMatchObject({
-        type: 'shortcut_command',
+        type: 'control_command',
         data: { grantId: 'grant-1', command: 'status', params: { verbose: true } },
       });
       agent.emit('message', {
         data: JSON.stringify({
-          type: 'shortcut_result',
+          type: 'control_result',
           id: dispatched.id,
           data: {
             requestId: dispatched.id,
@@ -750,9 +750,9 @@ describe('SessionManagerDO real entry points', () => {
     });
   });
 
-  describe('room Shortcuts dispatch', () => {
+  describe('room Controls dispatch', () => {
     const dispatch = (room: SessionManagerDO, body: Record<string, unknown> = {}) =>
-      post(room, '/shortcut/command', {
+      post(room, '/control/command', {
         requestId: 'req-1',
         deviceId,
         grantId: 'grant-1',
@@ -776,7 +776,7 @@ describe('SessionManagerDO real entry points', () => {
       const missing = await dispatch(room, { grantId: '' });
       expect(missing.status).toBe(400);
       expect(await missing.json()).toMatchObject({
-        code: 'invalid_shortcut_command',
+        code: 'invalid_control_command',
         request_id: 'req-1',
       });
 
@@ -792,13 +792,13 @@ describe('SessionManagerDO real entry points', () => {
       const pending = dispatch(room);
       await tick();
       const [dispatched] = agent.sent();
-      agent.emit('message', { data: JSON.stringify({ type: 'shortcut_result', data: {} }) });
+      agent.emit('message', { data: JSON.stringify({ type: 'control_result', data: {} }) });
       agent.emit('message', {
-        data: JSON.stringify({ type: 'shortcut_result', id: 'shortcut-unknown', data: {} }),
+        data: JSON.stringify({ type: 'control_result', id: 'control-unknown', data: {} }),
       });
       agent.emit('message', {
         data: JSON.stringify({
-          type: 'shortcut_result',
+          type: 'control_result',
           id: dispatched.id,
           data: {
             ok: false,
@@ -831,7 +831,7 @@ describe('SessionManagerDO real entry points', () => {
     });
 
     it('times out when the agent never answers', async () => {
-      const { room } = await roomWithAgent({ shortcutCommandTimeoutMs: 1 });
+      const { room } = await roomWithAgent({ controlCommandTimeoutMs: 1 });
 
       expect((await dispatch(room)).status).toBe(504);
     });
@@ -1013,13 +1013,13 @@ describe('SessionManagerDO real entry points', () => {
       expect(await reused.json()).toMatchObject({ code: 'agent_enrollment_code_used' });
     });
 
-    describe('shortcut_grant_update', () => {
+    describe('grant_update', () => {
       const sendUpdate = async (agent: ReturnType<typeof createMockSocket>, data: unknown) => {
         agent.emit('message', {
-          data: JSON.stringify({ type: 'shortcut_grant_update', from: 'agent', data }),
+          data: JSON.stringify({ type: 'grant_update', from: 'agent', data }),
         });
         await tick();
-        return agent.sent().find(message => message.type === 'shortcut_grant_update_ack');
+        return agent.sent().find(message => message.type === 'grant_update_ack');
       };
 
       it('requires agent room metadata and a complete update', async () => {
@@ -1040,7 +1040,7 @@ describe('SessionManagerDO real entry points', () => {
         });
         expect(await sendUpdate(agent, { state: 'paused', grant: activeGrant() })).toMatchObject({
           ok: false,
-          code: 'invalid_shortcut_grant_update',
+          code: 'invalid_grant_update',
         });
       });
 
@@ -1073,7 +1073,7 @@ describe('SessionManagerDO real entry points', () => {
         };
         expect(await sendUpdate(agent, { state: 'active', grant: activeGrant() })).toMatchObject({
           ok: false,
-          code: 'shortcut_grant_update_sync_failed',
+          code: 'grant_update_sync_failed',
           error: 'registry down',
         });
       });

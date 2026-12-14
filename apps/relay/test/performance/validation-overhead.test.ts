@@ -50,7 +50,7 @@ describe('验证性能测试', () => {
     });
 
     it('验证不同命令的性能应该一致', () => {
-      const commands = ['lock', 'bt_toggle', 'ping', 'volume_mute', 'sleep'];
+      const commands = ['lock', 'wake', 'ping', 'sleep_displays', 'sleep_displays'];
       const durations: number[] = [];
 
       for (const cmd of commands) {

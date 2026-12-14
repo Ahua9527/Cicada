@@ -8,7 +8,7 @@ import {
   Timer,
   RelayTransportMessage,
   RELAY_CLOSE_CODES,
-  ShortcutGrantRecord,
+  ClientGrantRecord,
   Env,
 } from '../../../types';
 import { ErrorCode, constantTimeStringEqual, isValidDeviceId } from '@cicada/shared';
@@ -25,12 +25,12 @@ import {
 } from '../../cloudflare/worker-fetch-adapter';
 import {
   methodNotAllowed,
-  extractShortcutToken,
-  normalizeShortcutGrant,
-  parseShortcutCommandPayload,
+  extractCapabilityToken,
+  normalizeClientGrant,
+  parseControlCommandPayload,
   readJsonObject,
-  shortcutErrorResponse,
-  shortcutFailureStatus,
+  controlErrorResponse,
+  controlFailureStatus,
 } from './session-manager.logic';
 
 type DeviceRegistryRecord = {
@@ -38,7 +38,7 @@ type DeviceRegistryRecord = {
   connected: boolean;
   liveSessionId?: string;
   agentIdentityPublicKey?: string;
-  shortcutGrants?: ShortcutGrantRecord[];
+  clientGrants?: ClientGrantRecord[];
   connectedAt?: number;
   lastPing?: number;
   lastSeen: number;
@@ -74,7 +74,7 @@ const ENROLLMENT_CODE_FAILURES = {
 
 type EnrollmentCodeFailure = keyof typeof ENROLLMENT_CODE_FAILURES;
 
-type PendingShortcutCommand = {
+type PendingControlCommand = {
   resolve: (response: Response) => void;
   timer: Timer;
   clientRequestId: string;
@@ -86,7 +86,7 @@ export interface SessionManagerOptions {
   sessionTimeout?: number;
   cleanupInterval?: number;
   agentAbsenceGraceMs?: number;
-  shortcutCommandTimeoutMs?: number;
+  controlCommandTimeoutMs?: number;
 }
 
 export class SessionManagerDO {
@@ -97,7 +97,7 @@ export class SessionManagerDO {
   private relayRoomInfo: RelayRoomInfo | null = null;
   private agentAbsenceTimer: Timer | null = null;
   private agentAbsentSince: number | null = null;
-  private pendingShortcutCommands: Map<string, PendingShortcutCommand> = new Map();
+  private pendingControlCommands: Map<string, PendingControlCommand> = new Map();
   private usedRegistrationNonces: Map<string, number> = new Map();
   private options: Required<SessionManagerOptions>;
   private cleanupTimer: Timer | null = null;
@@ -113,8 +113,8 @@ export class SessionManagerDO {
       sessionTimeout: options.sessionTimeout ?? SESSION_CONSTANTS.TIMEOUT,
       cleanupInterval: options.cleanupInterval ?? SESSION_CONSTANTS.CLEANUP_INTERVAL,
       agentAbsenceGraceMs: options.agentAbsenceGraceMs ?? SESSION_CONSTANTS.AGENT_ABSENCE_GRACE_MS,
-      shortcutCommandTimeoutMs:
-        options.shortcutCommandTimeoutMs ?? SESSION_CONSTANTS.SHORTCUT_COMMAND_TIMEOUT_MS,
+      controlCommandTimeoutMs:
+        options.controlCommandTimeoutMs ?? SESSION_CONSTANTS.CONTROL_COMMAND_TIMEOUT_MS,
     };
 
     this.state.blockConcurrencyWhile(async () => {
@@ -310,7 +310,7 @@ export class SessionManagerDO {
       }
       this.relaySockets.delete('agent');
       if (this.relayRoomInfo?.deviceId) {
-        this.rejectPendingShortcutCommands(ErrorCode.AGENT_UNAVAILABLE, 'Agent disconnected.');
+        this.rejectPendingControlCommands(ErrorCode.AGENT_UNAVAILABLE, 'Agent disconnected.');
         this.scheduleAgentAbsenceTimeout(this.relayRoomInfo.deviceId, sessionId);
       }
     });
@@ -394,13 +394,13 @@ export class SessionManagerDO {
       return;
     }
 
-    if (message.type === 'shortcut_grant_update') {
-      this.state.waitUntil(this.applyShortcutGrantUpdate(message, ws));
+    if (message.type === 'grant_update') {
+      this.state.waitUntil(this.applyClientGrantUpdate(message, ws));
       return;
     }
 
-    if (message.type === 'shortcut_result') {
-      this.handleShortcutResult(message);
+    if (message.type === 'control_result') {
+      this.handleControlResult(message);
       return;
     }
   }
@@ -416,9 +416,9 @@ export class SessionManagerDO {
     );
   }
 
-  private async applyShortcutGrantUpdate(message: RelayTransportMessage, ws: WebSocket): Promise<void> {
+  private async applyClientGrantUpdate(message: RelayTransportMessage, ws: WebSocket): Promise<void> {
     if (!this.relayRoomInfo?.deviceId) {
-      this.sendShortcutGrantUpdateAck(ws, {
+      this.sendClientGrantUpdateAck(ws, {
         ok: false,
         code: 'agent_room_unavailable',
         error: 'Agent room metadata is unavailable.',
@@ -428,17 +428,17 @@ export class SessionManagerDO {
 
     const data = 'data' in message && typeof message.data === 'object' ? message.data : {};
     const state = data?.state === 'active' || data?.state === 'revoked' ? data.state : undefined;
-    const grant = typeof data?.grant === 'object' ? (data.grant as Partial<ShortcutGrantRecord>) : undefined;
+    const grant = typeof data?.grant === 'object' ? (data.grant as Partial<ClientGrantRecord>) : undefined;
     if (!state || !grant?.grantId) {
-      this.sendShortcutGrantUpdateAck(ws, {
+      this.sendClientGrantUpdateAck(ws, {
         ok: false,
-        code: 'invalid_shortcut_grant_update',
-        error: 'Shortcut grant update is missing required fields.',
+        code: 'invalid_grant_update',
+        error: 'Client grant update is missing required fields.',
       });
       return;
     }
 
-    const result = await this.syncRelayRegistryShortcutGrantUpdate({
+    const result = await this.syncRelayRegistryClientGrantUpdate({
       deviceId: this.relayRoomInfo.deviceId,
       sessionId: this.relayRoomInfo.sessionId,
       state,
@@ -446,22 +446,22 @@ export class SessionManagerDO {
       lastSeen: Date.now(),
     });
 
-    this.sendShortcutGrantUpdateAck(ws, result);
+    this.sendClientGrantUpdateAck(ws, result);
   }
 
-  private handleShortcutResult(message: RelayTransportMessage): void {
+  private handleControlResult(message: RelayTransportMessage): void {
     const data = 'data' in message && typeof message.data === 'object' ? message.data : {};
     const dispatchId = typeof data?.requestId === 'string' ? data.requestId : message.id;
     if (!dispatchId) {
       return;
     }
 
-    const pending = this.pendingShortcutCommands.get(dispatchId);
+    const pending = this.pendingControlCommands.get(dispatchId);
     if (!pending) {
       return;
     }
     clearTimeout(pending.timer);
-    this.pendingShortcutCommands.delete(dispatchId);
+    this.pendingControlCommands.delete(dispatchId);
 
     const ok = data?.ok === true;
     const latencyMs = Date.now() - pending.dispatchedAt;
@@ -471,7 +471,6 @@ export class SessionManagerDO {
         : typeof data?.data === 'object' && data.data !== null
           ? data.data
           : undefined;
-    // 设备往返时延（relay 发出到收到结果）合并进 data，供快捷指令展示 ping 值。
     const resultData = { ...(rawResultData as Record<string, unknown>), latency_ms: latencyMs };
     const body = {
       ok,
@@ -485,27 +484,27 @@ export class SessionManagerDO {
       error: typeof data?.error === 'string' ? data.error : undefined,
       timestamp: Date.now(),
     };
-    const status = ok ? 200 : shortcutFailureStatus(body.code);
+    const status = ok ? 200 : controlFailureStatus(body.code);
     pending.resolve(this.jsonResponse(body, { status }));
   }
 
-  private rejectPendingShortcutCommands(code: string, error: string): void {
-    for (const pending of this.pendingShortcutCommands.values()) {
+  private rejectPendingControlCommands(code: string, error: string): void {
+    for (const pending of this.pendingControlCommands.values()) {
       clearTimeout(pending.timer);
       pending.resolve(
-        this.shortcutError(
+        this.controlError(
           code,
           error,
-          shortcutFailureStatus(code),
+          controlFailureStatus(code),
           pending.clientRequestId,
           pending.command
         )
       );
     }
-    this.pendingShortcutCommands.clear();
+    this.pendingControlCommands.clear();
   }
 
-  private sendShortcutGrantUpdateAck(
+  private sendClientGrantUpdateAck(
     ws: WebSocket,
     payload: {
       ok: boolean;
@@ -517,7 +516,7 @@ export class SessionManagerDO {
   ): void {
     ws.send(
       JSON.stringify({
-        type: 'shortcut_grant_update_ack',
+        type: 'grant_update_ack',
         ok: payload.ok,
         grantId: payload.grantId,
         state: payload.state,
@@ -577,11 +576,11 @@ export class SessionManagerDO {
     }
   }
 
-  private async syncRelayRegistryShortcutGrantUpdate(payload: {
+  private async syncRelayRegistryClientGrantUpdate(payload: {
     deviceId: string;
     sessionId: string;
     state: 'active' | 'revoked';
-    grant: Partial<ShortcutGrantRecord>;
+    grant: Partial<ClientGrantRecord>;
     lastSeen: number;
   }): Promise<{
     ok: boolean;
@@ -605,7 +604,7 @@ export class SessionManagerDO {
         this.env.CICADA_SESSIONS.idFromName(SESSION_CONSTANTS.REGISTRY_DO_NAME)
       );
       const response = await registry.fetch(
-        toDurableObjectRequest(new Request('http://registry/registry/shortcut-grant-update', {
+        toDurableObjectRequest(new Request('http://registry/registry/grant-update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
@@ -629,8 +628,8 @@ export class SessionManagerDO {
     } catch (error) {
       return {
         ok: false,
-        error: error instanceof Error ? error.message : 'Failed to sync shortcut grant update',
-        code: 'shortcut_grant_update_sync_failed',
+        error: error instanceof Error ? error.message : 'Failed to sync client grant update',
+        code: 'grant_update_sync_failed',
       };
     }
   }
@@ -672,16 +671,16 @@ export class SessionManagerDO {
     }
   }
 
-  private async handleRoomShortcutCommand(request: Request): Promise<Response> {
+  private async handleRoomControlCommand(request: Request): Promise<Response> {
     if (request.method !== 'POST') {
       return methodNotAllowed(['POST']);
     }
 
     const payload = await readJsonObject(request);
     if (!payload) {
-      return this.shortcutError(
-        ErrorCode.INVALID_SHORTCUT_COMMAND,
-        'Shortcut command dispatch body must be a valid JSON object.',
+      return this.controlError(
+        ErrorCode.INVALID_CONTROL_COMMAND,
+        'Control command dispatch body must be a valid JSON object.',
         400
       );
     }
@@ -694,9 +693,9 @@ export class SessionManagerDO {
         ? (payload.params as Record<string, unknown>)
         : undefined;
     if (!clientRequestId || !command || !grantId) {
-      return this.shortcutError(
-        ErrorCode.INVALID_SHORTCUT_COMMAND,
-        'Shortcut command dispatch is missing required fields.',
+      return this.controlError(
+        ErrorCode.INVALID_CONTROL_COMMAND,
+        'Control command dispatch is missing required fields.',
         400,
         clientRequestId,
         command
@@ -708,9 +707,9 @@ export class SessionManagerDO {
       this.relayRoomInfo?.deviceId &&
       targetDeviceId !== this.relayRoomInfo.deviceId
     ) {
-      return this.shortcutError(
+      return this.controlError(
         ErrorCode.AGENT_UNAVAILABLE,
-        'Shortcut command target does not match this agent room.',
+        'Control command target does not match this agent room.',
         503,
         clientRequestId,
         command
@@ -719,7 +718,7 @@ export class SessionManagerDO {
 
     const agent = this.relaySockets.get('agent');
     if (!agent) {
-      return this.shortcutError(
+      return this.controlError(
         ErrorCode.AGENT_UNAVAILABLE,
         'Agent is not online.',
         503,
@@ -728,23 +727,22 @@ export class SessionManagerDO {
       );
     }
 
-    const dispatchId = this.createShortcutDispatchId();
+    const dispatchId = this.createControlDispatchId();
     return await new Promise<Response>(resolve => {
       const timer = setTimeout(() => {
-        this.pendingShortcutCommands.delete(dispatchId);
+        this.pendingControlCommands.delete(dispatchId);
         resolve(
-          this.shortcutError(
+          this.controlError(
             ErrorCode.COMMAND_TIMEOUT,
-            'Agent did not return a shortcut result before timeout.',
+            'Agent did not return a control result before timeout.',
             504,
             clientRequestId,
             command
           )
         );
-      }, this.options.shortcutCommandTimeoutMs);
-      // 同上：可选调用 unref，避免 Node 测试进程被挂起。
+      }, this.options.controlCommandTimeoutMs);
       (timer as { unref?: () => void }).unref?.();
-      this.pendingShortcutCommands.set(dispatchId, {
+      this.pendingControlCommands.set(dispatchId, {
         resolve,
         timer,
         clientRequestId,
@@ -755,7 +753,7 @@ export class SessionManagerDO {
       try {
         agent.send(
           JSON.stringify({
-            type: 'shortcut_command',
+            type: 'control_command',
             id: dispatchId,
             sent_at: Date.now(),
             data: {
@@ -768,11 +766,11 @@ export class SessionManagerDO {
         );
       } catch {
         clearTimeout(timer);
-        this.pendingShortcutCommands.delete(dispatchId);
+        this.pendingControlCommands.delete(dispatchId);
         resolve(
-          this.shortcutError(
+          this.controlError(
             ErrorCode.AGENT_UNAVAILABLE,
-            'Failed to send shortcut command to agent.',
+            'Failed to send control command to agent.',
             503,
             clientRequestId,
             command
@@ -1025,7 +1023,7 @@ export class SessionManagerDO {
     return this.jsonResponse({ ok: true, success: true });
   }
 
-  private async handleRegistryShortcutGrantUpdate(request: Request): Promise<Response> {
+  private async handleRegistryClientGrantUpdate(request: Request): Promise<Response> {
     if (request.method !== 'POST') {
       return methodNotAllowed(['POST']);
     }
@@ -1034,7 +1032,7 @@ export class SessionManagerDO {
       deviceId?: string;
       sessionId?: string;
       state?: 'active' | 'revoked';
-      grant?: Partial<ShortcutGrantRecord>;
+      grant?: Partial<ClientGrantRecord>;
       lastSeen?: number;
     };
 
@@ -1042,8 +1040,8 @@ export class SessionManagerDO {
       return this.jsonResponse(
         {
           ok: false,
-          error: 'Shortcut grant update is missing required fields.',
-          code: 'invalid_shortcut_grant_update',
+          error: 'Client grant update is missing required fields.',
+          code: 'invalid_grant_update',
         },
         { status: 400 }
       );
@@ -1055,14 +1053,14 @@ export class SessionManagerDO {
       return this.jsonResponse(
         {
           ok: false,
-          error: 'Shortcut grant target is not online.',
+          error: 'Client grant target is not online.',
           code: 'device_unavailable',
         },
         { status: 404 }
       );
     }
 
-    const grants = record.shortcutGrants ?? [];
+    const grants = record.clientGrants ?? [];
     if (payload.state === 'revoked') {
       const updated = grants.map(grant =>
         grant.grantId === payload.grant?.grantId
@@ -1071,7 +1069,7 @@ export class SessionManagerDO {
       );
       this.registryDevices.set(payload.deviceId, {
         ...record,
-        shortcutGrants: updated,
+        clientGrants: updated,
         lastPing: now,
         lastSeen: payload.lastSeen ?? now,
       });
@@ -1084,13 +1082,13 @@ export class SessionManagerDO {
       });
     }
 
-    const grant = normalizeShortcutGrant(payload.deviceId, payload.grant, now);
+    const grant = normalizeClientGrant(payload.deviceId, payload.grant, now);
     if (!grant) {
       return this.jsonResponse(
         {
           ok: false,
-          error: 'Shortcut grant update contains invalid grant metadata.',
-          code: 'invalid_shortcut_grant_update',
+          error: 'Client grant update contains invalid grant metadata.',
+          code: 'invalid_grant_update',
         },
         { status: 400 }
       );
@@ -1101,7 +1099,7 @@ export class SessionManagerDO {
       .concat(grant);
     this.registryDevices.set(payload.deviceId, {
       ...record,
-      shortcutGrants: nextGrants,
+      clientGrants: nextGrants,
       lastPing: now,
       lastSeen: payload.lastSeen ?? now,
     });
@@ -1115,37 +1113,37 @@ export class SessionManagerDO {
     });
   }
 
-  private async handleShortcutCommand(request: Request): Promise<Response> {
+  private async handleControlCommand(request: Request): Promise<Response> {
     if (request.method !== 'POST') {
       return methodNotAllowed(['POST']);
     }
 
-    const token = extractShortcutToken(request);
+    const token = extractCapabilityToken(request);
     if (!token) {
-      return this.shortcutError(
+      return this.controlError(
         ErrorCode.INVALID_TOKEN,
-        'Shortcut token is missing or malformed.',
+        'Capability token is missing or malformed.',
         401
       );
     }
 
     const payload = await readJsonObject(request);
     if (!payload) {
-      return this.shortcutError(
-        ErrorCode.INVALID_SHORTCUT_COMMAND,
-        'Shortcut command body must be a valid JSON object.',
+      return this.controlError(
+        ErrorCode.INVALID_CONTROL_COMMAND,
+        'Control command body must be a valid JSON object.',
         400
       );
     }
-    const { deviceId, command, requestId, params } = parseShortcutCommandPayload(
+    const { deviceId, command, requestId, params } = parseControlCommandPayload(
       payload,
-      `shortcut-${this.createRandomToken(12)}`
+      `ctrl-${this.createRandomToken(12)}`
     );
 
     if (!deviceId || !command) {
-      return this.shortcutError(
-        ErrorCode.INVALID_SHORTCUT_COMMAND,
-        'Shortcut command requires device_id and command.',
+      return this.controlError(
+        ErrorCode.INVALID_CONTROL_COMMAND,
+        'Control command requires device_id and command.',
         400,
         requestId,
         command
@@ -1154,50 +1152,49 @@ export class SessionManagerDO {
 
     const tokenHash = await this.sha256Base64Url(token);
     const record = this.registryDevices.get(deviceId);
-    // M9: 使用恒定时间字符串比较替代 ===，避免 tokenHash 比较的时序侧信道。
-    const grant = record?.shortcutGrants?.find(
+    const grant = record?.clientGrants?.find(
       candidate =>
         candidate.tokenHash.length === tokenHash.length &&
         constantTimeStringEqual(candidate.tokenHash, tokenHash)
     );
     if (!record || !grant) {
-      return this.shortcutError(
+      return this.controlError(
         ErrorCode.INVALID_TOKEN,
-        'Shortcut token is invalid.',
+        'Capability token is invalid.',
         401,
         requestId,
         command
       );
     }
     if (grant.revokedAt) {
-      return this.shortcutError(
+      return this.controlError(
         ErrorCode.GRANT_REVOKED,
-        'Shortcut grant has been revoked.',
+        'Client grant has been revoked.',
         403,
         requestId,
         command
       );
     }
     if (Date.now() >= grant.expiresAt) {
-      return this.shortcutError(
+      return this.controlError(
         ErrorCode.GRANT_EXPIRED,
-        'Shortcut grant has expired.',
+        'Client grant has expired.',
         403,
         requestId,
         command
       );
     }
     if (!grant.allowedCommands.includes(command)) {
-      return this.shortcutError(
+      return this.controlError(
         ErrorCode.COMMAND_NOT_ALLOWED,
-        'Shortcut grant does not allow this command.',
+        'Client grant does not allow this command.',
         403,
         requestId,
         command
       );
     }
     if (!record.connected || !record.liveSessionId) {
-      return this.shortcutError(
+      return this.controlError(
         ErrorCode.AGENT_UNAVAILABLE,
         'Agent is not online.',
         503,
@@ -1209,7 +1206,7 @@ export class SessionManagerDO {
       typeof this.env?.CICADA_SESSIONS?.idFromName !== 'function' ||
       typeof this.env?.CICADA_SESSIONS?.get !== 'function'
     ) {
-      return this.shortcutError(
+      return this.controlError(
         ErrorCode.AGENT_UNAVAILABLE,
         'Agent routing is unavailable.',
         503,
@@ -1222,7 +1219,7 @@ export class SessionManagerDO {
       this.env.CICADA_SESSIONS.idFromName(record.liveSessionId)
     );
     const response = await sessionRoom.fetch(
-      toDurableObjectRequest(new Request('http://session/shortcut/command', {
+      toDurableObjectRequest(new Request('http://session/control/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1242,31 +1239,29 @@ export class SessionManagerDO {
     return this.base64UrlEncode(new Uint8Array(digest));
   }
 
-  private shortcutError(
+  private controlError(
     code: string,
     error: string,
     status: number,
     requestId = '',
     command = ''
   ): Response {
-    return shortcutErrorResponse(code, error, status, Date.now(), requestId, command);
+    return controlErrorResponse(code, error, status, Date.now(), requestId, command);
   }
 
   private pruneUsedRegistrationNonces(now: number): void {
     for (const [nonce, expiresAt] of this.usedRegistrationNonces.entries()) {
-      // > 而非 >=：边界处（now == registrationTimestamp + SKEW）时间戳仍合法，
-      // 须保留到边界之后，否则捕获的签名注册能在该精确边界重放。
       if (now > expiresAt) {
         this.usedRegistrationNonces.delete(nonce);
       }
     }
   }
 
-  private createShortcutDispatchId(): string {
+  private createControlDispatchId(): string {
     let dispatchId = '';
     do {
-      dispatchId = `shortcut-${this.createRandomToken(12)}`;
-    } while (this.pendingShortcutCommands.has(dispatchId));
+      dispatchId = `ctrl-${this.createRandomToken(12)}`;
+    } while (this.pendingControlCommands.has(dispatchId));
     return dispatchId;
   }
 
@@ -1445,6 +1440,57 @@ export class SessionManagerDO {
     });
   }
 
+  private async handleRegistryMcpAuthorizedDevices(request: Request): Promise<Response> {
+    if (request.method !== 'POST') {
+      return methodNotAllowed(['POST']);
+    }
+
+    const token = extractCapabilityToken(request);
+    if (!token) {
+      return this.jsonResponse(
+        {
+          ok: false,
+          code: ErrorCode.INVALID_TOKEN,
+          error: 'Capability token is missing or malformed.',
+        },
+        { status: 401 }
+      );
+    }
+
+    const now = Date.now();
+    const tokenHash = await this.sha256Base64Url(token);
+    const authorized = Array.from(this.registryDevices.values())
+      .sort((left, right) => right.lastSeen - left.lastSeen)
+      .flatMap(device => {
+        const grant = device.clientGrants?.find(
+          candidate =>
+            !candidate.revokedAt &&
+            candidate.expiresAt > now &&
+            candidate.tokenHash.length === tokenHash.length &&
+            constantTimeStringEqual(candidate.tokenHash, tokenHash)
+        );
+        if (!grant) {
+          return [];
+        }
+        return [
+          {
+            device_id: device.deviceId,
+            connected: device.connected,
+            last_seen: device.lastPing ?? device.lastSeen,
+            grant_id: grant.grantId,
+            allowed_commands: grant.allowedCommands,
+            expires_at: grant.expiresAt,
+          },
+        ];
+      });
+
+    return this.jsonResponse({
+      ok: true,
+      devices: authorized,
+      total: authorized.length,
+    });
+  }
+
   private handleRegistryStatus(request: Request): Response {
     if (request.method !== 'GET') {
       return methodNotAllowed(['GET']);
@@ -1541,8 +1587,8 @@ export class SessionManagerDO {
     try {
       let response: Response;
       switch (url.pathname) {
-        case '/shortcut/command':
-          response = await this.handleRoomShortcutCommand(request);
+        case '/control/command':
+          response = await this.handleRoomControlCommand(request);
           break;
         case '/registry/agent-online':
           response = await this.handleRegistryAgentOnline(request, requestId);
@@ -1550,11 +1596,14 @@ export class SessionManagerDO {
         case '/registry/agent-offline':
           response = await this.handleRegistryAgentOffline(request);
           break;
-        case '/registry/shortcut-grant-update':
-          response = await this.handleRegistryShortcutGrantUpdate(request);
+        case '/registry/grant-update':
+          response = await this.handleRegistryClientGrantUpdate(request);
           break;
         case '/registry/devices':
           response = this.handleRegistryDevices(request);
+          break;
+        case '/registry/mcp/authorized-devices':
+          response = await this.handleRegistryMcpAuthorizedDevices(request);
           break;
         case '/registry/admin-reset-device':
           response = await this.handleRegistryAdminResetDevice(request);
@@ -1565,8 +1614,8 @@ export class SessionManagerDO {
         case '/registry/status':
           response = this.handleRegistryStatus(request);
           break;
-        case '/v1/shortcuts/command':
-          response = await this.handleShortcutCommand(request);
+        case '/v1/control/command':
+          response = await this.handleControlCommand(request);
           break;
         default:
           response = this.jsonResponse(

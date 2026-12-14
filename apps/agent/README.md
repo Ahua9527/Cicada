@@ -13,8 +13,8 @@ The Sentry source baseline is `Ahua9527/Sentry` at
 `7961a0365f39d1e72ba4e587c79f6ef147fd613e`; local Cicada adaptations are
 recorded in `native/sentinel-app/ThirdParty/Sentry/VENDOR.md`.
 
-Run `bun run vendor:audit` from the repository root to validate the Sentry and
-NotchDrop provenance, license, source mapping, and pinned upstream revisions.
+Run `bun run vendor:audit` from the repository root to validate the Sentry
+provenance, license, source mapping, and pinned upstream revision.
 The quarterly update workflow is documented in
 `docs/maintenance/dependency-and-vendor-updates.md`.
 
@@ -27,7 +27,6 @@ bun run test:agent
 local runtime. The delivered app root is `/Applications/Cicada.app`; its CLI,
 daemon, and SleepHold helper live under `Contents/Helpers`. Runtime control is
 exposed through the daemon/CLI commands `sentry_start`, `sentry_stop`,
-`sentry_status`, `sentry_unlock`, and `sentry_open`. The app also hosts the
-notifier socket at `~/.cicada/run/notifier.sock` and stores NotchDrop tray files
-under `~/.cicada/notchdrop`; `~/.cicada` is reserved for user data, logs,
-sockets, and cache.
+`sentry_status`, and `sentry_unlock`. The app also hosts the
+notifier socket at `~/.cicada/run/notifier.sock` for notch notification
+rendering; `~/.cicada` is reserved for user data, logs, sockets, and cache.

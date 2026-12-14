@@ -41,16 +41,14 @@ enum CicadaSentinelPaths {
             .path
     }
 
-    static func notchDropDirectory(
+    static func cicadaHomeDirectory(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = RuntimePaths.home
     ) -> URL {
-        if let configured = environment["CICADA_NOTCHDROP_DIR"],
-           !configured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return URL(fileURLWithPath: configured, isDirectory: true)
-        }
-        return URL(fileURLWithPath: cicadaHome(environment: environment, homeDirectory: homeDirectory), isDirectory: true)
-            .appendingPathComponent("notchdrop", isDirectory: true)
+        URL(
+            fileURLWithPath: cicadaHome(environment: environment, homeDirectory: homeDirectory),
+            isDirectory: true
+        )
     }
 
     private static func runPath(

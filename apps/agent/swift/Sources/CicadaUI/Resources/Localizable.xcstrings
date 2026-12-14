@@ -531,86 +531,6 @@
         }
       }
     },
-    "触觉反馈": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Haptic Feedback"
-          }
-        }
-      }
-    },
-    "拖放文件到刘海时播放触觉反馈": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Play haptic feedback when dropping files"
-          }
-        }
-      }
-    },
-    "文件保留时长": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "File Retention"
-          }
-        }
-      }
-    },
-    "刘海暂存的文件保留天数": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Days to keep files in the notch"
-          }
-        }
-      }
-    },
-    "1 天": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 Day"
-          }
-        }
-      }
-    },
-    "7 天": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "7 Days"
-          }
-        }
-      }
-    },
-    "30 天": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "30 Days"
-          }
-        }
-      }
-    },
-    "永不清理": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Never"
-          }
-        }
-      }
-    },
     "界面语言": {
       "localizations": {
         "en": {
@@ -911,86 +831,6 @@
         }
       }
     },
-    "赞助": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sponsor"
-          }
-        }
-      }
-    },
-    "清空": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Clear"
-          }
-        }
-      }
-    },
-    "清空 NotchDrop 托盘": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Clear NotchDrop tray"
-          }
-        }
-      }
-    },
-    "清空 NotchDrop 托盘？": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Clear NotchDrop tray?"
-          }
-        }
-      }
-    },
-    "按住两秒可清空托盘。通过键盘或 VoiceOver 激活后，需在确认窗口中再次确认。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hold for two seconds to clear the tray. When using the keyboard or VoiceOver, confirm again in the dialog."
-          }
-        }
-      }
-    },
-    "此操作会永久删除托盘中的所有文件，且无法撤销。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This permanently deletes all files in the tray and cannot be undone."
-          }
-        }
-      }
-    },
-    "拖放以 AirDrop": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Drop to AirDrop"
-          }
-        }
-      }
-    },
-    "拖放文件到此处暂存一周": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Drop files here to keep for a week"
-          }
-        }
-      }
-    },
     "Cicada 警戒已触发": {
       "localizations": {
         "en": {
@@ -1241,12 +1081,18 @@
         }
       }
     },
-    "连接、防护、告警、录像与 NotchDrop": {
+    "连接、防护、告警与录像": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Connection, protection, alerts, recording, and NotchDrop."
+            "value": "Connection, protection, alerts, and recording."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接、防护、告警与录像"
           }
         }
       }
@@ -1317,16 +1163,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Help"
-          }
-        }
-      }
-    },
-    "菜单": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Menu"
           }
         }
       }
@@ -1487,6 +1323,86 @@
           "stringUnit": {
             "state": "translated",
             "value": "Copy Command"
+          }
+        }
+      }
+    },
+    "确认执行此操作？": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm this action?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认执行此操作？"
+          }
+        }
+      }
+    },
+    "此操作不可撤销。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This action cannot be undone."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此操作不可撤销。"
+          }
+        }
+      }
+    },
+    "确认": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认"
+          }
+        }
+      }
+    },
+    "确认执行敏感操作": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm destructive action"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认执行敏感操作"
+          }
+        }
+      }
+    },
+    "按住两秒可执行此操作。通过键盘或 VoiceOver 激活后，需在确认窗口中再次确认。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold for two seconds to perform this action. When activated via keyboard or VoiceOver, confirm again in the dialog."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住两秒可执行此操作。通过键盘或 VoiceOver 激活后，需在确认窗口中再次确认。"
           }
         }
       }

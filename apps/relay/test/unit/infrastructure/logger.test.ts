@@ -204,8 +204,8 @@ describe('Logger Module', () => {
         api_key: 'key123',
         nonce: 'nonce123',
         pairingCode: 'AB23CD45',
-        authorization: 'Bearer cicada_sc_secret',
-        shortcutToken: 'cicada_sc_secret',
+        authorization: 'Bearer cicada_tk_secret',
+        grantToken: 'cicada_tk_secret',
         tokenHash: 'hash123',
         payload: { ciphertext: 'secret-ciphertext' },
         email: 'user@example.com',
@@ -219,7 +219,7 @@ describe('Logger Module', () => {
       expect(filtered.nonce).toBe('[FILTERED]');
       expect(filtered.pairingCode).toBe('[FILTERED]');
       expect(filtered.authorization).toBe('[FILTERED]');
-      expect(filtered.shortcutToken).toBe('[FILTERED]');
+      expect(filtered.grantToken).toBe('[FILTERED]');
       expect(filtered.tokenHash).toBe('[FILTERED]');
       expect(filtered.payload).toBe('[FILTERED]');
       expect(filtered.email).toBe('user@example.com');
@@ -250,6 +250,29 @@ describe('Logger Module', () => {
 
       expect(filtered[0].password).toBe('[FILTERED]');
       expect(filtered[1].password).toBe('[FILTERED]');
+    });
+
+    it('should filter enrollment codes, admin tokens, and sensitive inline string patterns', () => {
+      const data = {
+        enrollmentCode: 'cicada_enroll_abc123',
+        admin_token: 'admin-secret',
+        url: 'wss://relay.example.com/relay/live-secret-session',
+        route: '/relay/:liveSession',
+        note: 'Header Bearer secretval token cicada_tk_full123 enroll cicada_enroll_xyz789',
+      };
+
+      const filtered = SensitiveDataFilter.filter(data);
+
+      expect(filtered.enrollmentCode).toBe('[FILTERED]');
+      expect(filtered.admin_token).toBe('[FILTERED]');
+      expect(filtered.url).toBe('wss://relay.example.com/relay/:liveSession');
+      expect(filtered.route).toBe('/relay/:liveSession');
+      expect(filtered.note).toContain('Bearer [FILTERED]');
+      expect(filtered.note).toContain('cicada_tk_[FILTERED]');
+      expect(filtered.note).toContain('cicada_enroll_[FILTERED]');
+      expect(filtered.note).not.toContain('secretval');
+      expect(filtered.note).not.toContain('full123');
+      expect(filtered.note).not.toContain('xyz789');
     });
   });
 

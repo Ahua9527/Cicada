@@ -373,7 +373,7 @@ describe('API Integration Tests', () => {
     });
 
     it('should handle OPTIONS preflight requests', async () => {
-      const request = new Request('http://localhost/v1/shortcuts/command', {
+      const request = new Request('http://localhost/v1/control/command', {
         method: 'OPTIONS',
         headers: {
           Origin: 'https://example.com',
@@ -412,7 +412,7 @@ describe('API Integration Tests', () => {
       // Create a large JSON body that exceeds the limit
       const largeData = { data: 'x'.repeat(20 * 1024) }; // 20KB+ JSON
       const largeBody = JSON.stringify(largeData);
-      const request = new Request('http://localhost/v1/shortcuts/command', {
+      const request = new Request('http://localhost/v1/control/command', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -450,7 +450,7 @@ describe('API Integration Tests', () => {
         body: stream,
         duplex: 'half' as const,
       };
-      return new Request('http://localhost/v1/shortcuts/command', init);
+      return new Request('http://localhost/v1/control/command', init);
     };
 
     it('rejects an oversized body with no content-length', async () => {

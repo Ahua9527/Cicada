@@ -22,7 +22,3 @@ export async function handleWebSocketRoute(context: MiddlewareContext): Promise<
     return createPublicServerErrorResponse(context.requestId);
   }
 }
-
-export async function handleShortcutCommandRoute(context: MiddlewareContext): Promise<Response> {
-  return SessionController.sendShortcutCommand(context);
-}

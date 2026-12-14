@@ -1,4 +1,3 @@
-import AppKit
 import Darwin
 import Foundation
 import CicadaCore
@@ -6,56 +5,45 @@ import CicadaIPC
 
 public final class MacOSCommandGateway {
     private let lockController: any NativeLockControlling
-    private let bluetoothController: any NativeBluetoothControlling
-    private let audioController: any NativeAudioControlling
     private let powerController: any NativePowerControlling
     private let displayController: any NativeDisplayControlling
     private let sleepHoldLeaseController: any SleepHoldLeasing
     private let sentinelControlClient: any SentinelControlClienting
-    private let appController: any NativeAppControlling
-    private let sentinelAppOpener: () -> Result<Void, NativeCommandError>
-    private let sentinelOpenRetryAttempts: Int
-    private let sentinelOpenRetryDelayMicros: useconds_t
+    private let headlessTestRunner: any HeadlessTestRunning
+    private let localPolicyStore: LocalPolicyStore
+    public let workSessionManager: WorkSessionManager
 
     public convenience init() {
-        let powerController = NativePowerController()
         self.init(
             lockController: NativeLockController(),
-            bluetoothController: NativeBluetoothController(),
-            audioController: NativeAudioController(),
-            powerController: powerController,
+            powerController: NativePowerController(),
             displayController: NativeDisplayController(),
             sleepHoldLeaseController: SleepHoldLeaseController(),
-            sentinelControlClient: UdsSentinelControlClient(),
-            appController: NativeAppController(),
-            sentinelAppOpener: MacOSCommandGateway.openInstalledSentinelApp
+            sentinelControlClient: UdsSentinelControlClient(autoStart: true),
+            headlessTestRunner: HeadlessTestRunner(),
+            localPolicyStore: LocalPolicyStore(),
+            workSessionManager: WorkSessionManager()
         )
     }
 
     init(
         lockController: any NativeLockControlling,
-        bluetoothController: any NativeBluetoothControlling,
-        audioController: any NativeAudioControlling,
         powerController: any NativePowerControlling,
         displayController: any NativeDisplayControlling,
         sleepHoldLeaseController: any SleepHoldLeasing,
         sentinelControlClient: any SentinelControlClienting = UdsSentinelControlClient(),
-        appController: any NativeAppControlling = NativeAppController(),
-        sentinelAppOpener: @escaping () -> Result<Void, NativeCommandError> = MacOSCommandGateway.openInstalledSentinelApp,
-        sentinelOpenRetryAttempts: Int = 20,
-        sentinelOpenRetryDelayMicros: useconds_t = 100_000
+        headlessTestRunner: any HeadlessTestRunning = HeadlessTestRunner(),
+        localPolicyStore: LocalPolicyStore = LocalPolicyStore(),
+        workSessionManager: WorkSessionManager = WorkSessionManager()
     ) {
         self.lockController = lockController
-        self.bluetoothController = bluetoothController
-        self.audioController = audioController
         self.powerController = powerController
         self.displayController = displayController
         self.sleepHoldLeaseController = sleepHoldLeaseController
         self.sentinelControlClient = sentinelControlClient
-        self.appController = appController
-        self.sentinelAppOpener = sentinelAppOpener
-        self.sentinelOpenRetryAttempts = max(1, sentinelOpenRetryAttempts)
-        self.sentinelOpenRetryDelayMicros = sentinelOpenRetryDelayMicros
+        self.headlessTestRunner = headlessTestRunner
+        self.localPolicyStore = localPolicyStore
+        self.workSessionManager = workSessionManager
     }
 
     public func execute(command rawCommand: String) -> CommandExecutionResult {
@@ -70,20 +58,12 @@ public final class MacOSCommandGateway {
         switch command {
         case .lock:
             return lockScreen()
-        case .btToggle:
-            return toggleBluetooth()
         case .ping:
             return CommandExecutionResult(success: true, message: "pong")
-        case .volumeMute:
-            return toggleMute()
-        case .sleep:
-            return sleep()
         case .sleepDisplays:
             return sleepDisplays()
-        case .caffeinate:
-            return startCaffeinate()
-        case .decaffeinate:
-            return stopCaffeinate()
+        case .wake:
+            return wakeDisplays()
         case .status:
             return systemStatus()
         case .sentryStart:
@@ -94,77 +74,41 @@ public final class MacOSCommandGateway {
             return executeSentinelAction(.status)
         case .sentryUnlock:
             return executeSentinelAction(.unlock)
-        case .sentryOpen:
-            return openSentinel()
-        case .wake:
-            return wakeDisplays()
-        case .restart:
-            return restartSystem()
-        case .shutdown:
-            return shutdownSystem()
-        case .btOn:
-            return setBluetooth(true)
-        case .btOff:
-            return setBluetooth(false)
-        case .btStatus:
-            return bluetoothStatus()
-        case .brightnessUp:
-            return adjustBrightness(by: 0.1)
-        case .brightnessDown:
-            return adjustBrightness(by: -0.1)
-        case .brightnessSet:
-            return setBrightness(params: params)
-        case .screenshot:
-            return captureScreen()
-        case .mute:
-            return setMuted(true)
-        case .unmute:
-            return setMuted(false)
-        case .volumeUp:
-            return adjustVolume(by: 0.1)
-        case .volumeDown:
-            return adjustVolume(by: -0.1)
-        case .volumeSet:
-            return setVolume(params: params)
-        case .appOpen:
-            return appAction(params: params, action: appController.openApplication, verb: "打开")
-        case .appClose:
-            return appAction(params: params, action: appController.closeApplication, verb: "关闭")
-        case .appSwitch:
-            return appAction(params: params, action: appController.switchToApplication, verb: "切换到")
-        case .appList:
-            return listApplications()
-        case .daemonExit:
-            return daemonExit()
+        case .workSessionStart:
+            return startWorkSession(params: params)
+        case .workSessionStop:
+            return stopWorkSession(params: params)
+        case .privacyShieldEnable:
+            return enablePrivacyShield(params: params)
+        case .privacyShieldDisable:
+            return disablePrivacyShield()
+        case .testRunStart:
+            return startTestRun(params: params)
+        case .testRunStatus:
+            return testRunStatus(params: params)
+        case .testRunLogs:
+            return testRunLogs(params: params)
+        case .testRunCancel:
+            return cancelTestRun(params: params)
         }
     }
 
-    private func daemonExit() -> CommandExecutionResult {
-        // 一次性关闭：先解除两层防休眠，再延迟退出（给 relay 回包留窗口）。
-        // KeepAlive=1 的 job 直接 exit 会被 launchd 复活；先 disable 再 exit
-        // 就不会复活（已实测）。重新 cicada start / 打开 Cicada 可正常恢复，
-        // 恢复后 daemon 启动时自动重新防休眠，无需手动操作。
-        _ = powerController.stopNoSleepAssertion()
-        _ = sleepHoldLeaseController.stop()
-        let label = RuntimePaths.daemonLabel
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
-            // 连同 GUI App 一起退出（用户语义里的「退出蝉」是整个应用，不只是 daemon）。
-            // 原生优雅退出而非外呼进程管理命令：命令层禁止调用外部二进制
-            // （守卫见 CommandExecutionDependencyTests），terminate 让 App 走正常清理流程。
-            _ = self.appController.closeApplication(named: "Cicada")
-            // bootout 把 job 从 launchd 移除，进程随 job 一起被回收——无复活可能。
-            // 回收有数秒延迟（实测），属预期。disable+exit 方案已证伪：
-            // KeepAlive=1 时 clean exit 即使 disabled 也会复活。
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            process.arguments = ["bootout", "gui/\(getuid())/\(label)"]
-            try? process.run()
-            process.waitUntilExit()
+    private func lockScreen() -> CommandExecutionResult {
+        switch lockController.lockScreen() {
+        case .success:
+            return CommandExecutionResult(success: true, message: "屏幕已锁定")
+        case let .failure(error):
+            return CommandExecutionResult(success: false, message: error.message)
         }
-        return CommandExecutionResult(
-            success: true,
-            message: "蝉正在退出：防休眠已解除，重新打开 Cicada 即自动恢复"
-        )
+    }
+
+    private func sleepDisplays() -> CommandExecutionResult {
+        switch displayController.sleepDisplays() {
+        case .success:
+            return CommandExecutionResult(success: true, message: "显示器已休眠")
+        case let .failure(error):
+            return CommandExecutionResult(success: false, message: error.message)
+        }
     }
 
     private func wakeDisplays() -> CommandExecutionResult {
@@ -176,301 +120,57 @@ public final class MacOSCommandGateway {
         }
     }
 
-    private func restartSystem() -> CommandExecutionResult {
-        switch powerController.restartSystem() {
-        case .success:
-            return CommandExecutionResult(success: true, message: "系统重启命令已执行")
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func shutdownSystem() -> CommandExecutionResult {
-        switch powerController.shutdownSystem() {
-        case .success:
-            return CommandExecutionResult(success: true, message: "系统关机命令已执行")
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func setBluetooth(_ enabled: Bool) -> CommandExecutionResult {
-        switch bluetoothController.setPowerState(enabled) {
-        case .success:
-            return CommandExecutionResult(success: true, message: "蓝牙已\(enabled ? "开启" : "关闭")")
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func bluetoothStatus() -> CommandExecutionResult {
-        switch bluetoothController.powerState() {
-        case let .success(isEnabled):
-            return CommandExecutionResult(
-                success: true,
-                message: "蓝牙\(isEnabled ? "开启" : "关闭")",
-                data: ["bluetooth": isEnabled ? "on" : "off"]
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func adjustBrightness(by delta: Float) -> CommandExecutionResult {
-        switch displayController.adjustBrightness(by: delta) {
-        case let .success(level):
-            return CommandExecutionResult(
-                success: true,
-                message: "亮度 \(Int((level * 100).rounded()))%",
-                data: ["brightness": String(level)]
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func setBrightness(params: [String: Any]) -> CommandExecutionResult {
-        guard let level = Self.levelParam(params) else {
-            return CommandExecutionResult(success: false, message: "brightness_set 需要 params.level（0-1）")
-        }
-        switch displayController.setBrightness(level) {
-        case let .success(applied):
-            return CommandExecutionResult(
-                success: true,
-                message: "亮度已设为 \(Int((applied * 100).rounded()))%",
-                data: ["brightness": String(applied)]
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    /// 截图内联回传的 base64 字符数上限。relay 的 WebSocket 单帧上限 1MiB，
-    /// 留足 JSON 包装与字段余量。
-    static let screenshotInlineMaxBase64Bytes = 900_000
-
-    /// 读截图文件并转成内联 JPEG base64；超过上限逐级降质量重压。
-    /// 文件不可读/无法编码时返回 nil，调用方退化为只回路径。
-    static func inlineScreenshotBase64(
-        path: String,
-        maxBase64Bytes: Int = screenshotInlineMaxBase64Bytes
-    ) -> String? {
-        guard let image = NSImage(contentsOfFile: path),
-              let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff)
-        else { return nil }
-        for quality in [0.6, 0.45, 0.3, 0.2] {
-            guard let jpeg = bitmap.representation(
-                using: .jpeg,
-                properties: [.compressionFactor: quality]
-            ) else { continue }
-            let encoded = jpeg.base64EncodedString()
-            if encoded.utf8.count <= maxBase64Bytes {
-                return encoded
-            }
-        }
-        return nil
-    }
-
-    private func captureScreen() -> CommandExecutionResult {
-        switch displayController.captureScreen(to: RuntimePaths.cicadaHome + "/screenshots") {
-        case let .success(path):
-            var data = ["path": path]
-            // 内联 JPEG base64 回传：快捷指令可直接解码存相册；超限自动降质量。
-            if let inline = Self.inlineScreenshotBase64(path: path) {
-                data["image_base64"] = inline
-                data["mime"] = "image/jpeg"
-            }
-            return CommandExecutionResult(
-                success: true,
-                message: "截屏已保存: \(path)",
-                data: data
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func setMuted(_ muted: Bool) -> CommandExecutionResult {
-        switch audioController.setMuted(muted) {
-        case .success:
-            return CommandExecutionResult(success: true, message: muted ? "静音已开启" : "静音已关闭")
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func adjustVolume(by delta: Float) -> CommandExecutionResult {
-        switch audioController.adjustVolume(by: delta) {
-        case let .success(level):
-            return CommandExecutionResult(
-                success: true,
-                message: "音量 \(Int((level * 100).rounded()))%",
-                data: ["volume": String(level)]
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func setVolume(params: [String: Any]) -> CommandExecutionResult {
-        guard let level = Self.levelParam(params) else {
-            return CommandExecutionResult(success: false, message: "volume_set 需要 params.level（0-1）")
-        }
-        switch audioController.setVolume(level) {
-        case let .success(applied):
-            return CommandExecutionResult(
-                success: true,
-                message: "音量已设为 \(Int((applied * 100).rounded()))%",
-                data: ["volume": String(applied)]
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func appAction(
-        params: [String: Any],
-        action: (String) -> Result<Void, NativeCommandError>,
-        verb: String
-    ) -> CommandExecutionResult {
-        guard let name = Self.nameParam(params) else {
-            return CommandExecutionResult(success: false, message: "需要 params.name（应用名或 bundle id）")
-        }
-        switch action(name) {
-        case .success:
-            return CommandExecutionResult(success: true, message: "已\(verb) \(name)")
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func listApplications() -> CommandExecutionResult {
-        let apps = appController.listRunningApplications()
-        return CommandExecutionResult(
-            success: true,
-            message: "运行中应用 \(apps.count) 个: \(apps.joined(separator: ", "))",
-            data: ["apps": apps.joined(separator: ","), "count": String(apps.count)]
-        )
-    }
-
-    /// 兼容数字/字符串两种 JSON 形式的 level 参数
-    private static func levelParam(_ params: [String: Any]) -> Float? {
-        if let value = params["level"] as? NSNumber { return value.floatValue }
-        if let value = params["level"] as? String { return Float(value) }
-        return nil
-    }
-
-    private static func nameParam(_ params: [String: Any]) -> String? {
-        guard let raw = params["name"] as? String else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private func lockScreen() -> CommandExecutionResult {
-        switch lockController.lockScreen() {
-        case .success:
-            return CommandExecutionResult(success: true, message: "锁屏命令已执行")
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func toggleBluetooth() -> CommandExecutionResult {
-        let current = bluetoothController.powerState()
-        guard case let .success(isEnabled) = current else {
-            if case let .failure(error) = current {
-                return CommandExecutionResult(success: false, message: error.message)
-            }
-            return CommandExecutionResult(success: false, message: "读取蓝牙状态失败")
-        }
-
-        let target = !isEnabled
-        switch bluetoothController.setPowerState(target) {
-        case .success:
-            return CommandExecutionResult(success: true, message: "蓝牙已\(target ? "开启" : "关闭")")
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func toggleMute() -> CommandExecutionResult {
-        let native = audioController.toggleSystemMute()
-        switch native {
-        case let .success(isMuted):
-            return CommandExecutionResult(success: true, message: isMuted ? "静音已开启" : "静音已关闭")
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func sleep() -> CommandExecutionResult {
-        let native = powerController.sleepNow()
-        switch native {
-        case .success:
-            return CommandExecutionResult(success: true, message: "系统休眠命令已执行")
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func sleepDisplays() -> CommandExecutionResult {
-        switch displayController.sleepDisplays() {
-        case .success:
-            return CommandExecutionResult(success: true, message: "显示器休眠命令已执行")
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func startCaffeinate() -> CommandExecutionResult {
+    private func startNoSleepHold() -> CommandExecutionResult {
         switch powerController.startNoSleepAssertion() {
         case let .success(state):
-            let nativeMessage = state == "already_running" ? "防休眠已在运行" : "防休眠已启动"
+            var data: [String: String] = ["no_sleep_state": state]
             switch sleepHoldLeaseController.start() {
-            case .success:
-                return CommandExecutionResult(
-                    success: true,
-                    message: "\(nativeMessage)，合盖防睡眠已启动",
-                    data: ["sleep_hold": "active"]
-                )
+            case let .success(leaseState):
+                data["sleep_hold_state"] = leaseState.status
+                if let sessionId = leaseState.sessionId {
+                    data["sleep_hold_session_id"] = sessionId
+                }
+                let message = state == "already_running"
+                    ? "原生防休眠已在运行，合盖不休眠保护已激活"
+                    : "已开启原生防休眠与合盖不休眠保护"
+                return CommandExecutionResult(success: true, message: message, data: data)
             case let .failure(error):
-                return CommandExecutionResult(
-                    success: true,
-                    message: "\(nativeMessage)，合盖防睡眠未启用: \(error.message)",
-                    data: [
-                        "sleep_hold": "unavailable",
-                        "sleep_hold_error": error.message,
-                    ]
-                )
+                data["sleep_hold_state"] = "unavailable"
+                data["sleep_hold_error"] = error.message
+                let message = state == "already_running"
+                    ? "原生防休眠已在运行（合盖防休眠未激活：\(error.message)）"
+                    : "已开启原生防休眠（合盖防休眠未激活：\(error.message)）"
+                return CommandExecutionResult(success: true, message: message, data: data)
             }
         case let .failure(error):
             return CommandExecutionResult(success: false, message: error.message)
         }
     }
 
-    private func stopCaffeinate() -> CommandExecutionResult {
-        switch powerController.stopNoSleepAssertion() {
-        case let .success(state):
-            let nativeMessage = state == "not_running" ? "防休眠未运行" : "防休眠已停止"
-            switch sleepHoldLeaseController.stop() {
-            case .success:
-                return CommandExecutionResult(
-                    success: true,
-                    message: "\(nativeMessage)，合盖防睡眠已停止",
-                    data: ["sleep_hold": "stopped"]
-                )
-            case let .failure(error):
-                return CommandExecutionResult(
-                    success: true,
-                    message: "\(nativeMessage)，合盖防睡眠停止失败: \(error.message)",
-                    data: [
-                        "sleep_hold": "error",
-                        "sleep_hold_error": error.message,
-                    ]
-                )
+    private func stopNoSleepHold() -> CommandExecutionResult {
+        let powerResult = powerController.stopNoSleepAssertion()
+        let sleepHoldResult = sleepHoldLeaseController.stop()
+
+        switch (powerResult, sleepHoldResult) {
+        case let (.success(state), .success(leaseState)):
+            var data: [String: String] = [
+                "no_sleep_state": state,
+                "sleep_hold_state": leaseState.status,
+            ]
+            if let sessionId = leaseState.sessionId {
+                data["sleep_hold_session_id"] = sessionId
             }
-        case let .failure(error):
+            let message = (state == "not_running" && leaseState.status == "not_running")
+                ? "原生防休眠未在运行"
+                : "已恢复正常休眠"
+            return CommandExecutionResult(success: true, message: message, data: data)
+        case let (.success(state), .failure(error)):
+            return CommandExecutionResult(
+                success: false,
+                message: "已释放原生防休眠，但合盖防休眠释放失败: \(error.message)",
+                data: ["no_sleep_state": state, "sleep_hold_state": "error"]
+            )
+        case let (.failure(error), _):
             return CommandExecutionResult(success: false, message: error.message)
         }
     }
@@ -478,78 +178,294 @@ public final class MacOSCommandGateway {
     private func systemStatus() -> CommandExecutionResult {
         let uptime = formatDuration(ProcessInfo.processInfo.systemUptime)
         let battery = batteryInfo()
-        let bluetooth = bluetoothInfo()
-        let message = "系统已运行 \(uptime)，电量 \(battery)，蓝牙\(bluetooth)"
+        let message = "系统已运行 \(uptime)，电量 \(battery)"
+
+        var data: [String: String] = [
+            "uptime": uptime,
+            "battery": battery,
+            "lid_guard_active": (powerController.noSleepAssertionActive || sleepHoldLeaseController.isActive) ? "true" : "false",
+        ]
+
+        if let ws = workSessionManager.currentSnapshot() {
+            data["work_session_id"] = ws.sessionId
+            data["lease_minutes"] = String(ws.leaseMinutes)
+            data["lease_remaining_sec"] = String(ws.remainingSeconds)
+        } else {
+            data["lease_remaining_sec"] = "0"
+        }
+
+        var awayMode = "awake"
+        if let sentinelResp = try? sentinelControlClient.request(SentinelControlRequest(action: .status)),
+           let snap = sentinelResp.status
+        {
+            let lowerState = snap.state.lowercased()
+            let sentryState: String
+            if lowerState.contains("alarm") || lowerState.contains("warning") || lowerState.contains("告警") {
+                sentryState = "warning"
+                awayMode = "system_lock"
+            } else if lowerState.contains("running") || lowerState.contains("monitor") || lowerState.contains("守护") || lowerState.contains("布防") {
+                sentryState = "running"
+                awayMode = "system_lock"
+            } else {
+                sentryState = "idle"
+            }
+            data["sentry_state"] = sentryState
+            if let shieldActive = snap.privacyShieldActive {
+                data["shield_active"] = shieldActive ? "true" : "false"
+                if shieldActive, awayMode == "awake" {
+                    awayMode = "privacy_shield"
+                }
+            }
+            if let theme = snap.privacyShieldTheme, !theme.isEmpty {
+                data["shield_theme"] = theme
+            }
+        } else {
+            data["sentry_state"] = "idle"
+            data["shield_active"] = "false"
+        }
+        data["away_mode"] = awayMode
+
+        if let latestTest = headlessTestRunner.latestSession() {
+            data["active_test_session_id"] = latestTest.testSessionId
+            data["active_test_state"] = latestTest.state.rawValue
+            data["active_test_profile"] = latestTest.profile.rawValue
+        }
 
         return CommandExecutionResult(
             success: true,
             message: message,
-            data: [
-                "uptime": uptime,
-                "battery": battery,
-                "bluetooth": bluetooth,
-            ]
+            data: data
         )
     }
 
-    private func openSentinel() -> CommandExecutionResult {
-        switch sentinelAppOpener() {
-        case .success:
-            return executeSentinelAction(
-                .open,
-                attempts: sentinelOpenRetryAttempts,
-                retryDelayMicros: sentinelOpenRetryDelayMicros
+    private func startWorkSession(params: [String: Any]) -> CommandExecutionResult {
+        let policy = localPolicyStore.load()
+        let leaseMinutes = min(max(Self.intParam(params, key: "lease_minutes") ?? policy.defaultLeaseMinutes, 15), 480)
+        let enableShield = Self.boolParam(params, key: "privacy_shield") ?? false
+        let shieldTheme = Self.stringParam(params, key: "theme")
+        let autoLock = Self.boolParam(params, key: "auto_lock") ?? policy.autoLockOnLeaseExpiry
+
+        let holdResult = startNoSleepHold()
+        guard holdResult.success else {
+            return holdResult
+        }
+
+        let wsSnapshot = workSessionManager.start(
+            leaseMinutes: leaseMinutes,
+            autoLockOnExpiry: autoLock
+        ) { [weak self] shouldLock in
+            guard let self else { return }
+            _ = self.stopNoSleepHold()
+            _ = self.disablePrivacyShield()
+            if shouldLock {
+                _ = self.lockScreen()
+            }
+        }
+
+        var data = holdResult.data ?? [:]
+        data["session_id"] = wsSnapshot.sessionId
+        data["lease_minutes"] = String(wsSnapshot.leaseMinutes)
+        data["lease_remaining_sec"] = String(wsSnapshot.remainingSeconds)
+        data["expires_at_ms"] = String(wsSnapshot.expiresAtMs)
+
+        if enableShield {
+            let shieldResult = enablePrivacyShield(params: shieldTheme.map { ["theme": $0] } ?? [:])
+            data["privacy_shield"] = shieldResult.success ? "active" : "unavailable"
+            if !shieldResult.success {
+                data["privacy_shield_error"] = shieldResult.message
+            }
+            return CommandExecutionResult(
+                success: true,
+                message: "工作会话已开启（租约 \(leaseMinutes) 分钟），\(shieldResult.message)",
+                data: data
+            )
+        }
+
+        data["privacy_shield"] = "inactive"
+        return CommandExecutionResult(
+            success: true,
+            message: "工作会话已开启（租约 \(leaseMinutes) 分钟），\(holdResult.message)",
+            data: data
+        )
+    }
+
+    private func stopWorkSession(params: [String: Any]) -> CommandExecutionResult {
+        let disableShield = Self.boolParam(params, key: "disable_privacy_shield") ?? true
+        workSessionManager.stop()
+        let stopResult = stopNoSleepHold()
+        var data = stopResult.data ?? [:]
+        data["lease_remaining_sec"] = "0"
+        if disableShield {
+            let shieldResult = disablePrivacyShield()
+            data["privacy_shield"] = shieldResult.success ? "inactive" : "unavailable"
+        }
+        return CommandExecutionResult(
+            success: stopResult.success,
+            message: stopResult.success ? "工作会话已结束，\(stopResult.message)" : stopResult.message,
+            data: data
+        )
+    }
+
+    private func enablePrivacyShield(params: [String: Any]) -> CommandExecutionResult {
+        let theme = Self.stringParam(params, key: "theme")
+        return executeSentinelAction(.privacyShieldEnable, theme: theme)
+    }
+
+    private func disablePrivacyShield() -> CommandExecutionResult {
+        executeSentinelAction(.privacyShieldDisable)
+    }
+
+    private func startTestRun(params: [String: Any]) -> CommandExecutionResult {
+        guard let rawProfile = Self.stringParam(params, key: "profile"),
+              let profile = HeadlessTestProfile(rawValue: rawProfile)
+        else {
+            return CommandExecutionResult(
+                success: false,
+                message: "test_run_start 需要合法的 params.profile（swiftpm 或 xcodebuild）"
+            )
+        }
+        let policy = localPolicyStore.load()
+        guard policy.isTestProfileAllowed(profile) else {
+            return CommandExecutionResult(
+                success: false,
+                message: "本机策略未开放 \(profile.rawValue) 测试配置，请在 Mac 控制仪开启后重试"
+            )
+        }
+        let filter = Self.stringParam(params, key: "filter")
+        let workspace = Self.stringParam(params, key: "workspace")
+        let profileConfig = policy.profileConfig(for: profile)
+
+        switch headlessTestRunner.start(profile: profile, filter: filter, workspacePath: workspace, profileConfig: profileConfig) {
+        case let .success(snapshot):
+            return CommandExecutionResult(
+                success: true,
+                message: "测试已启动（\(profile.rawValue) · \(snapshot.testSessionId)）",
+                data: Self.testSessionData(snapshot)
             )
         case let .failure(error):
-            return CommandExecutionResult(success: false, message: "Sentinel 打开失败: \(error.message)")
+            return CommandExecutionResult(success: false, message: error.message)
         }
     }
 
-    private static func openInstalledSentinelApp() -> Result<Void, NativeCommandError> {
-        guard FileManager.default.fileExists(atPath: RuntimePaths.sentinelAppPath) else {
-            return .success(())
+    private func testRunStatus(params: [String: Any]) -> CommandExecutionResult {
+        guard let sessionId = Self.stringParam(params, key: "test_session_id") else {
+            return CommandExecutionResult(success: false, message: "test_run_status 需要 params.test_session_id")
         }
+        switch headlessTestRunner.status(sessionId: sessionId) {
+        case let .success(snapshot):
+            return CommandExecutionResult(
+                success: true,
+                message: "测试状态：\(snapshot.state.rawValue)",
+                data: Self.testSessionData(snapshot)
+            )
+        case let .failure(error):
+            return CommandExecutionResult(success: false, message: error.message)
+        }
+    }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = [RuntimePaths.sentinelAppPath]
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return .success(())
-        } catch {
-            return .failure(.message(String(describing: error)))
+    private func testRunLogs(params: [String: Any]) -> CommandExecutionResult {
+        guard let sessionId = Self.stringParam(params, key: "test_session_id") else {
+            return CommandExecutionResult(success: false, message: "test_run_logs 需要 params.test_session_id")
         }
+        let cursor = max(0, Self.intParam(params, key: "cursor") ?? 0)
+        let limit = min(max(1, Self.intParam(params, key: "limit") ?? 80), 500)
+        switch headlessTestRunner.logs(sessionId: sessionId, cursor: cursor, limit: limit) {
+        case let .success(page):
+            return CommandExecutionResult(
+                success: true,
+                message: "已返回 \(page.lines.count) 行日志",
+                data: [
+                    "test_session_id": page.testSessionId,
+                    "state": page.state.rawValue,
+                    "cursor": String(page.cursor),
+                    "next_cursor": String(page.nextCursor),
+                    "has_more": page.hasMore ? "true" : "false",
+                    "logs": page.lines.joined(separator: "\n"),
+                ]
+            )
+        case let .failure(error):
+            return CommandExecutionResult(success: false, message: error.message)
+        }
+    }
+
+    private func cancelTestRun(params: [String: Any]) -> CommandExecutionResult {
+        guard let sessionId = Self.stringParam(params, key: "test_session_id") else {
+            return CommandExecutionResult(success: false, message: "test_run_cancel 需要 params.test_session_id")
+        }
+        switch headlessTestRunner.cancel(sessionId: sessionId) {
+        case let .success(snapshot):
+            return CommandExecutionResult(
+                success: true,
+                message: "测试已取消（\(snapshot.testSessionId)）",
+                data: Self.testSessionData(snapshot)
+            )
+        case let .failure(error):
+            return CommandExecutionResult(success: false, message: error.message)
+        }
+    }
+
+    private static func testSessionData(_ snapshot: HeadlessTestSessionSnapshot) -> [String: String] {
+        var data: [String: String] = [
+            "test_session_id": snapshot.testSessionId,
+            "profile": snapshot.profile.rawValue,
+            "state": snapshot.state.rawValue,
+            "started_at_ms": String(snapshot.startedAtMs),
+            "total_log_lines": String(snapshot.totalLogLines),
+        ]
+        if let finishedAtMs = snapshot.finishedAtMs {
+            data["finished_at_ms"] = String(finishedAtMs)
+        }
+        if let exitCode = snapshot.exitCode {
+            data["exit_code"] = String(exitCode)
+        }
+        if let filter = snapshot.filter {
+            data["filter"] = filter
+        }
+        return data
+    }
+
+    private static func stringParam(_ params: [String: Any], key: String) -> String? {
+        guard let raw = params[key] as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func intParam(_ params: [String: Any], key: String) -> Int? {
+        if let num = params[key] as? NSNumber { return num.intValue }
+        if let str = params[key] as? String { return Int(str) }
+        return nil
+    }
+
+    private static func boolParam(_ params: [String: Any], key: String) -> Bool? {
+        if let flag = params[key] as? Bool { return flag }
+        if let num = params[key] as? NSNumber { return num.boolValue }
+        if let str = params[key] as? String {
+            switch str.lowercased() {
+            case "true", "1", "yes": return true
+            case "false", "0", "no": return false
+            default: return nil
+            }
+        }
+        return nil
     }
 
     private func executeSentinelAction(
         _ action: SentinelControlAction,
-        attempts: Int = 1,
-        retryDelayMicros: useconds_t = 0
+        theme: String? = nil
     ) -> CommandExecutionResult {
-        var lastError: Error?
-        let totalAttempts = max(1, attempts)
-
-        for attempt in 0 ..< totalAttempts {
-            do {
-                let response = try sentinelControlClient.request(SentinelControlRequest(action: action))
-                return CommandExecutionResult(
-                    success: response.ok,
-                    message: response.message,
-                    data: response.status.map(Self.sentinelStatusData)
-                )
-            } catch {
-                lastError = error
-                if attempt < totalAttempts - 1 {
-                    usleep(retryDelayMicros)
-                }
-            }
+        do {
+            let response = try sentinelControlClient.request(SentinelControlRequest(action: action, theme: theme))
+            return CommandExecutionResult(
+                success: response.ok,
+                message: response.message,
+                data: response.status.map(Self.sentinelStatusData)
+            )
+        } catch {
+            return CommandExecutionResult(
+                success: false,
+                message: "Sentinel 不可用: \(String(describing: error))"
+            )
         }
-
-        return CommandExecutionResult(
-            success: false,
-            message: "Sentinel 不可用: \(lastError.map(String.init(describing:)) ?? "unknown error")"
-        )
     }
 
     private static func sentinelStatusData(_ status: SentinelStatusSnapshot) -> [String: String] {
@@ -563,19 +479,7 @@ public final class MacOSCommandGateway {
     }
 
     private func batteryInfo() -> String {
-        if let native = powerController.batteryDescription() {
-            return native
-        }
-
-        return "未知"
-    }
-
-    private func bluetoothInfo() -> String {
-        guard case let .success(isEnabled) = bluetoothController.powerState() else {
-            return "未知"
-        }
-
-        return isEnabled ? "开启" : "关闭"
+        powerController.batteryDescription() ?? "未知"
     }
 
     private func formatDuration(_ uptimeSeconds: TimeInterval) -> String {
@@ -598,15 +502,7 @@ public final class MacOSCommandGateway {
     }
 
     public func nativeCapabilitySnapshot() -> NativeCapabilitySnapshot {
-        let bluetooth: String
-        switch bluetoothController.powerState() {
-        case let .success(isEnabled):
-            bluetooth = isEnabled ? "on" : "off"
-        case let .failure(error):
-            bluetooth = "unavailable: \(error.message)"
-        }
-        return NativeCapabilitySnapshot(
-            bluetooth: bluetooth,
+        NativeCapabilitySnapshot(
             accessibilityTrusted: lockController.isAccessibilityTrusted(),
             noSleepAssertionActive: powerController.noSleepAssertionActive,
             sleepHoldActive: sleepHoldLeaseController.isActive

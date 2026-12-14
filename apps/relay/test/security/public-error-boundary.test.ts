@@ -7,6 +7,7 @@ import { DeviceController } from '../../src/presentation/controllers/device.cont
 import { SessionController } from '../../src/presentation/controllers/session.controller';
 import { enforcePublicServerErrorResponse } from '../../src/presentation/public-error-response';
 import { Router } from '../../src/presentation/router';
+import { handleControlCommandRoute } from '../../src/presentation/routes/control.route';
 import { handleWebSocketRoute } from '../../src/presentation/routes/websocket.route';
 import type { Env } from '../../src/types';
 import { Logger as LegacyLogger } from '../../src/utils/logger';
@@ -163,9 +164,22 @@ describe('public server error boundary', () => {
     await expectPublicServerError(
       await SessionController.handleWebSocketConnection(relayContext)
     );
+    const controlRequest = new Request('https://relay.example.com/v1/control/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: 'MAC_1234567890ABCDEF1234567890ABCDEF',
+        command: 'ping',
+      }),
+    });
     await expectPublicServerError(
-      await SessionController.sendShortcutCommand(
-        createContext({ env: { CICADA_SESSIONS: throwingNamespace } as any })
+      await handleControlCommandRoute(
+        createContext({
+          request: controlRequest,
+          url: new URL(controlRequest.url),
+          method: 'POST',
+          env: { CICADA_SESSIONS: throwingNamespace } as any,
+        })
       )
     );
   });
@@ -247,9 +261,9 @@ describe('public server error boundary', () => {
     );
     await expectPublicServerError(upgradeResponse);
 
-    (manager as any).handleRoomShortcutCommand = jest.fn().mockRejectedValue(new Error(secret));
+    (manager as any).handleRoomControlCommand = jest.fn().mockRejectedValue(new Error(secret));
     const fetchResponse = await manager.fetch(
-      new Request('https://relay.example.com/shortcut/command', {
+      new Request('https://relay.example.com/control/command', {
         method: 'POST',
         headers: { 'X-Request-ID': requestId },
       })

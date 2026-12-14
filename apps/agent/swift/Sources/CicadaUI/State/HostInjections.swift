@@ -26,7 +26,7 @@ private struct FolderActionsKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// 维护页 `FolderGrid` 的按钮行为列表。宿主注入真实 NSWorkspace/NotchDrop 行为。
+    /// 维护页 `FolderGrid` 的按钮行为列表。宿主注入真实 NSWorkspace 行为。
     public var folderActions: [FolderAction] {
         get { self[FolderActionsKey.self] }
         set { self[FolderActionsKey.self] = newValue }
@@ -108,12 +108,63 @@ private struct CopyTextToPasteboardKey: EnvironmentKey {
     static let defaultValue: ((String) -> Void)? = nil
 }
 
+/// 原生后台服务（SMAppService.agent）注册与启动结果。
+public enum DaemonServiceInstallOutcome: Equatable, Sendable {
+    case enabled
+    case requiresApproval
+    case failed(String)
+}
+
+private struct DaemonInstallCommandKey: EnvironmentKey {
+    /// 默认假设 `cicada` 在 PATH；宿主注入包内 `Contents/Helpers/cicada` 绝对路径。
+    static let defaultValue = "cicada advanced daemon install"
+}
+
+private struct LaunchDaemonInstallerKey: EnvironmentKey {
+    /// 宿主注入的原生 SMAppService 后台代理启用闭包。
+    static let defaultValue: (() -> DaemonServiceInstallOutcome)? = nil
+}
+
+private struct LaunchSleepHoldInstallerKey: EnvironmentKey {
+    /// 宿主注入的原生 SMAppService.daemon 合盖防休眠守护注册闭包。
+    static let defaultValue: (() -> DaemonServiceInstallOutcome)? = nil
+}
+
+private struct OpenSetupGuideKey: EnvironmentKey {
+    /// 宿主注入的统一安装与权限引导弹窗入口（由 jaywcjlove/PermissionFlow 驱动）。
+    static let defaultValue: (() -> Void)? = nil
+}
+
 extension EnvironmentValues {
     /// 维护页 SleepHold 手动安装命令（可复制）。
     /// 沙箱应用无法自动注册 root LaunchDaemon（见 issue #9），入口退化为命令行指引。
     public var sleepHoldInstallCommand: String {
         get { self[SleepHoldInstallCommandKey.self] }
         set { self[SleepHoldInstallCommandKey.self] = newValue }
+    }
+
+    /// 首次启动本机后台控制服务（cicada-agent）的终端安装/启动命令。
+    public var daemonInstallCommand: String {
+        get { self[DaemonInstallCommandKey.self] }
+        set { self[DaemonInstallCommandKey.self] = newValue }
+    }
+
+    /// 原生启用本机后台控制服务（SMAppService.agent）。
+    public var launchDaemonInstaller: (() -> DaemonServiceInstallOutcome)? {
+        get { self[LaunchDaemonInstallerKey.self] }
+        set { self[LaunchDaemonInstallerKey.self] = newValue }
+    }
+
+    /// 原生启用合盖防休眠特权守护（SMAppService.daemon）。
+    public var launchSleepHoldInstaller: (() -> DaemonServiceInstallOutcome)? {
+        get { self[LaunchSleepHoldInstallerKey.self] }
+        set { self[LaunchSleepHoldInstallerKey.self] = newValue }
+    }
+
+    /// 打开统一「服务安装与权限引导中心」（PermissionFlow）。
+    public var openSetupGuide: (() -> Void)? {
+        get { self[OpenSetupGuideKey.self] }
+        set { self[OpenSetupGuideKey.self] = newValue }
     }
 
     /// 「复制命令」按钮行为。宿主注入 NSPasteboard 实现；nil 时隐藏按钮，仅保留可选中文本。
@@ -180,59 +231,33 @@ extension EnvironmentValues {
     }
 }
 
-// MARK: - NotchDrop Settings
+// MARK: - Interface Language
 
-/// NotchDrop 设置的宿主桥接模型：把引擎真实设置（NotchViewModel 的 hapticFeedback /
-/// selectedLanguage、TrayDrop 的 selectedFileStorageTime）投影为可观察值。
-///
-/// 宿主创建共享实例：初值从持久层/引擎读取；用户编辑经 `didSet → onChange` 写回引擎。
-/// 默认 `nil`：NotchDropCard 回退到本地 @AppStorage 占位（库独立可预览）。
 @MainActor
-public final class NotchDropSettingsStore: ObservableObject {
-    @Published public var hapticFeedback: Bool {
-        didSet { onChange(.haptic(hapticFeedback)) }
-    }
-
-    /// 保留天数：1 / 7 / 30 / 0（0 = 永不清理）。
-    @Published public var fileRetentionDays: Int {
-        didSet { onChange(.retention(fileRetentionDays)) }
-    }
-
-    /// 界面语言："auto" / "zh-Hans" / "en"。
+public final class InterfaceLanguageStore: ObservableObject {
     @Published public var interfaceLanguage: String {
-        didSet { onChange(.language(interfaceLanguage)) }
+        didSet { onChange(interfaceLanguage) }
     }
 
-    public enum Change {
-        case haptic(Bool)
-        case retention(Int)
-        case language(String)
-    }
-
-    private let onChange: (Change) -> Void
+    private let onChange: (String) -> Void
 
     public init(
-        hapticFeedback: Bool,
-        fileRetentionDays: Int,
         interfaceLanguage: String,
-        onChange: @escaping (Change) -> Void
+        onChange: @escaping (String) -> Void
     ) {
-        self.hapticFeedback = hapticFeedback
-        self.fileRetentionDays = fileRetentionDays
         self.interfaceLanguage = interfaceLanguage
         self.onChange = onChange
     }
 }
 
-private struct NotchDropSettingsStoreKey: EnvironmentKey {
-    static let defaultValue: NotchDropSettingsStore? = nil
+private struct InterfaceLanguageStoreKey: EnvironmentKey {
+    static let defaultValue: InterfaceLanguageStore? = nil
 }
 
 extension EnvironmentValues {
-    /// NotchDrop 设置桥。宿主注入 `NotchDropSettingsStore.shared`（见宿主 +Host 扩展）。
-    public var notchDropSettingsStore: NotchDropSettingsStore? {
-        get { self[NotchDropSettingsStoreKey.self] }
-        set { self[NotchDropSettingsStoreKey.self] = newValue }
+    public var interfaceLanguageStore: InterfaceLanguageStore? {
+        get { self[InterfaceLanguageStoreKey.self] }
+        set { self[InterfaceLanguageStoreKey.self] = newValue }
     }
 }
 
@@ -253,21 +278,5 @@ extension EnvironmentValues {
     public var openControlCenter: ((NavSection) -> Void)? {
         get { self[OpenControlCenterKey.self] }
         set { self[OpenControlCenterKey.self] = newValue }
-    }
-}
-
-// MARK: - NotchDrop Tray Content
-
-private struct TrayContentKey: EnvironmentKey {
-    /// 默认 `nil`：NotchPanel 显示库内空态拖放区（NotchSection .tray），库独立可预览。
-    static let defaultValue: (() -> AnyView)? = nil
-}
-
-extension EnvironmentValues {
-    /// 刘海暂存区内容注入。宿主注入观察 `TrayDrop.shared` 的视图（既有 `TrayView`），
-    /// 覆盖空态与已暂存文件列表（打开/拖拽/删除）；`nil` 时 NotchPanel 用库内空态拖放区。
-    public var trayContent: (() -> AnyView)? {
-        get { self[TrayContentKey.self] }
-        set { self[TrayContentKey.self] = newValue }
     }
 }

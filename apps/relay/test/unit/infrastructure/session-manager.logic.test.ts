@@ -1,12 +1,12 @@
 import {
-  extractShortcutToken,
+  extractCapabilityToken,
   methodNotAllowed,
-  normalizeShortcutGrant,
-  normalizeShortcutCommands,
-  parseShortcutCommandPayload,
+  normalizeClientGrant,
+  normalizeGrantCommands,
+  parseControlCommandPayload,
   readJsonObject,
-  shortcutErrorResponse,
-  shortcutFailureStatus,
+  controlErrorResponse,
+  controlFailureStatus,
 } from '../../../src/infrastructure/persistence/durable-objects/session-manager.logic';
 
 describe('SessionManager pure logic', () => {
@@ -18,16 +18,16 @@ describe('SessionManager pure logic', () => {
     ['command_timeout', 504],
     ['unknown', 400],
     [undefined, 400],
-  ])('maps shortcut failure %s to %s', (code, expected) => {
-    expect(shortcutFailureStatus(code)).toBe(expected);
+  ])('maps control failure %s to %s', (code, expected) => {
+    expect(controlFailureStatus(code)).toBe(expected);
   });
 
-  it('normalizes, deduplicates, and preserves shortcut command order', () => {
-    expect(normalizeShortcutCommands([' ping ', 'status', 'ping', '', '  '])).toEqual([
+  it('normalizes, deduplicates, and preserves control command order', () => {
+    expect(normalizeGrantCommands([' ping ', 'status', 'ping', '', '  '])).toEqual([
       'ping',
       'status',
     ]);
-    expect(normalizeShortcutCommands(undefined)).toEqual([]);
+    expect(normalizeGrantCommands(undefined)).toEqual([]);
   });
 
   it('maps method-not-allowed responses without DO state', async () => {
@@ -54,9 +54,9 @@ describe('SessionManager pure logic', () => {
     expect(malformed).toBeUndefined();
   });
 
-  it('normalizes valid shortcut grants against an injected clock', () => {
+  it('normalizes valid client grants against an injected clock', () => {
     expect(
-      normalizeShortcutGrant(
+      normalizeClientGrant(
         'device-1',
         {
           grantId: ' grant-1 ',
@@ -81,7 +81,7 @@ describe('SessionManager pure logic', () => {
       updatedAt: 1_000,
     });
     expect(
-      normalizeShortcutGrant(
+      normalizeClientGrant(
         'device-1',
         {
           grantId: 'grant-1',
@@ -96,38 +96,38 @@ describe('SessionManager pure logic', () => {
     ).toBeUndefined();
   });
 
-  it('extracts only well-formed shortcut bearer tokens', () => {
+  it('extracts only well-formed control bearer tokens', () => {
     expect(
-      extractShortcutToken(
+      extractCapabilityToken(
         new Request('http://session', {
-          headers: { Authorization: 'Bearer cicada_sc_abc-123_xyz' },
+          headers: { Authorization: 'Bearer cicada_tk_abc-123_xyz' },
         })
       )
-    ).toBe('cicada_sc_abc-123_xyz');
+    ).toBe('cicada_tk_abc-123_xyz');
     expect(
-      extractShortcutToken(
+      extractCapabilityToken(
         new Request('http://session', { headers: { Authorization: 'Basic secret' } })
       )
     ).toBeUndefined();
   });
 
-  it('normalizes shortcut command fields and preserves request-id fallback semantics', () => {
+  it('normalizes control command fields and preserves request-id fallback semantics', () => {
     expect(
-      parseShortcutCommandPayload(
+      parseControlCommandPayload(
         { device_id: ' device-1 ', command: ' ping ', request_id: ' req-1 ' },
         'fallback'
       )
     ).toEqual({ deviceId: 'device-1', command: 'ping', requestId: 'req-1' });
-    expect(parseShortcutCommandPayload({}, 'fallback')).toEqual({
+    expect(parseControlCommandPayload({}, 'fallback')).toEqual({
       deviceId: '',
       command: '',
       requestId: 'fallback',
     });
   });
 
-  it('passes through shortcut command params and rejects non-object params', () => {
+  it('passes through control command params and rejects non-object params', () => {
     expect(
-      parseShortcutCommandPayload(
+      parseControlCommandPayload(
         {
           device_id: 'device-1',
           command: 'brightness_set',
@@ -142,17 +142,17 @@ describe('SessionManager pure logic', () => {
       params: { level: 0.8 },
     });
     expect(
-      parseShortcutCommandPayload(
+      parseControlCommandPayload(
         { device_id: 'device-1', command: 'ping', params: [1, 2] },
         'fallback'
       )
     ).toEqual({ deviceId: 'device-1', command: 'ping', requestId: 'fallback' });
   });
 
-  it('maps shortcut errors without DO state', async () => {
-    const response = shortcutErrorResponse(
+  it('maps control errors without DO state', async () => {
+    const response = controlErrorResponse(
       'grant_revoked',
-      'Shortcut grant has been revoked.',
+      'Client grant has been revoked.',
       403,
       1_234,
       'req-1',
@@ -165,7 +165,7 @@ describe('SessionManager pure logic', () => {
       request_id: 'req-1',
       command: 'ping',
       code: 'grant_revoked',
-      error: 'Shortcut grant has been revoked.',
+      error: 'Client grant has been revoked.',
       timestamp: 1_234,
     });
   });

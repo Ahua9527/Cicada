@@ -1,14 +1,14 @@
 import Foundation
 import CicadaCore
 
-struct ShortcutRelayCommand: Equatable {
+struct ControlRelayCommand: Equatable {
     let requestId: String
     let grantId: String
     let command: String
     let params: [String: String]
 }
 
-struct ShortcutGrantUpdateAcknowledgement: Equatable {
+struct GrantUpdateAcknowledgement: Equatable {
     let accepted: Bool
     let code: String
 }
@@ -21,30 +21,30 @@ enum RelayMessageCodec {
         return type == "pong"
     }
 
-    static func shortcutGrantUpdateAcknowledgement(
+    static func grantUpdateAcknowledgement(
         _ raw: String
-    ) -> ShortcutGrantUpdateAcknowledgement? {
+    ) -> GrantUpdateAcknowledgement? {
         guard let object = jsonObject(raw), let type = object["type"] as? String else {
-            let recognized = raw.contains("\"type\":\"shortcut_grant_update_ack\"")
-                || raw.contains("\"type\": \"shortcut_grant_update_ack\"")
+            let recognized = raw.contains("\"type\":\"grant_update_ack\"")
+                || raw.contains("\"type\": \"grant_update_ack\"")
             return recognized
-                ? ShortcutGrantUpdateAcknowledgement(accepted: true, code: "unknown")
+                ? GrantUpdateAcknowledgement(accepted: true, code: "unknown")
                 : nil
         }
-        guard type == "shortcut_grant_update_ack" else { return nil }
-        return ShortcutGrantUpdateAcknowledgement(
+        guard type == "grant_update_ack" else { return nil }
+        return GrantUpdateAcknowledgement(
             accepted: object["ok"] as? Bool != false,
             code: object["code"] as? String ?? "unknown"
         )
     }
 
-    static func shortcutCommand(_ raw: String) -> ShortcutRelayCommand? {
+    static func controlCommand(_ raw: String) -> ControlRelayCommand? {
         guard let object = jsonObject(raw),
-              object["type"] as? String == "shortcut_command",
+              object["type"] as? String == "control_command",
               let data = object["data"] as? [String: Any] else {
             return nil
         }
-        return ShortcutRelayCommand(
+        return ControlRelayCommand(
             requestId: data["requestId"] as? String ?? object["id"] as? String ?? "",
             grantId: data["grantId"] as? String ?? "",
             command: data["command"] as? String ?? "",
@@ -63,7 +63,7 @@ enum RelayMessageCodec {
         )
     }
 
-    static func shortcutResult(
+    static func controlResult(
         requestId: String,
         command: String,
         ok: Bool,
@@ -86,7 +86,7 @@ enum RelayMessageCodec {
         if let error { result["error"] = error }
 
         return serialize([
-            "type": "shortcut_result",
+            "type": "control_result",
             "id": requestId,
             "from": "agent",
             "sent_at": sentAt,
@@ -94,9 +94,9 @@ enum RelayMessageCodec {
         ])
     }
 
-    static func shortcutGrantUpdate(
+    static func grantUpdate(
         state: String,
-        grant: ShortcutGrant,
+        grant: ClientGrant,
         sentAt: Int64
     ) -> String? {
         var grantObject: [String: Any] = [
@@ -113,7 +113,7 @@ enum RelayMessageCodec {
         if let revokedAt = grant.revokedAt { grantObject["revokedAt"] = revokedAt }
 
         return serialize([
-            "type": "shortcut_grant_update",
+            "type": "grant_update",
             "from": "agent",
             "sent_at": sentAt,
             "data": [

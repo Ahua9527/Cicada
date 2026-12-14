@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 设置页：PaneHeader + SettingsTabBar + 5 个 Card（按 tab 切换）。
+/// 设置页：PaneHeader + SettingsTabBar + 4 个 Card（按 tab 切换）。
 struct SettingsPane: View {
     @SceneStorage("settings.tab") private var tab: SettingsTab = .connection
     @EnvironmentObject var appModel: AppModel
@@ -13,7 +13,7 @@ struct SettingsPane: View {
             VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s5) {
                 PaneHeader(
                     title: String(localized: "设置", bundle: .module),
-                    subtitle: String(localized: "连接、防护、告警、录像与 NotchDrop", bundle: .module),
+                    subtitle: String(localized: "连接、防护、告警与录像", bundle: .module),
                     trailing: {
                         HelpButton { showHelp = true }
                             .popover(isPresented: $showHelp, arrowEdge: .top) { HelpSheet() }
@@ -39,7 +39,6 @@ struct SettingsPane: View {
                     case .protection: ProtectionCard(model: appModel.config)
                     case .alerts:     AlertsCard(model: appModel.config)
                     case .recording:  RecordingCard(model: appModel.config)
-                    case .notch:      NotchDropCard()
                     }
                 }
                 .transition(.opacity)
@@ -60,7 +59,7 @@ struct SettingsPane: View {
         reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top))
     }
 
-    /// 消费一次性子页路由命令（如 NotchDrop 齿轮 → `.notch`）。
+    /// 消费一次性子页路由命令。
     private func consumePendingTab() {
         guard let pending = router.pendingSettingsTab else { return }
         tab = pending
@@ -74,7 +73,6 @@ public enum SettingsTab: String, CaseIterable, Hashable {
     case protection
     case alerts
     case recording
-    case notch
 
     var title: String {
         switch self {
@@ -82,7 +80,6 @@ public enum SettingsTab: String, CaseIterable, Hashable {
         case .protection: return String(localized: "防护", bundle: .module)
         case .alerts:     return String(localized: "告警", bundle: .module)
         case .recording:  return String(localized: "录像", bundle: .module)
-        case .notch:      return "NotchDrop"
         }
     }
 }
@@ -140,7 +137,7 @@ struct SettingsTabChip: View {
     }
 }
 
-/// Tab chip 按压反馈:isPressed 降不透明度(同 NotchSectionButtonStyle 模式)。
+/// Tab chip 按压反馈：isPressed 降不透明度。
 private struct SettingsTabChipButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label

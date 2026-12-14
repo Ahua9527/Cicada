@@ -1,0 +1,349 @@
+import CryptoKit
+import Foundation
+
+/// Bonjour (`_cicada._tcp`) 在局域网中发现的候选 Mac。
+///
+/// 安全约束：发现仅代表「可见」，绝对不代表「已授权」。
+public struct BonjourDiscoveredDevice: Equatable, Identifiable, Sendable {
+    public var id: String { deviceId }
+    public let deviceId: String
+    public let displayName: String
+    public let publicKeyFingerprint: String
+    public let lanEndpoint: URL
+    public let protocolVersion: Int
+
+    public init(
+        deviceId: String,
+        displayName: String,
+        publicKeyFingerprint: String,
+        lanEndpoint: URL,
+        protocolVersion: Int = 2
+    ) {
+        self.deviceId = deviceId
+        self.displayName = displayName
+        self.publicKeyFingerprint = publicKeyFingerprint
+        self.lanEndpoint = lanEndpoint
+        self.protocolVersion = protocolVersion
+    }
+}
+
+/// 扫描 Mac 本机展示的二维码 / 粘贴短码得到的配对凭证载荷。
+public struct PairingPassPayload: Equatable, Sendable {
+    public let deviceId: String
+    public let displayName: String
+    public let formFactor: MacFormFactor
+    public let publicKeyFingerprint: String
+    public let pairingCode: String
+    public let relayEndpoint: URL?
+    public let lanEndpoint: URL?
+    public let vpnEndpoint: URL?
+
+    public init(
+        deviceId: String,
+        displayName: String,
+        formFactor: MacFormFactor = .macBookPro,
+        publicKeyFingerprint: String,
+        pairingCode: String,
+        relayEndpoint: URL? = nil,
+        lanEndpoint: URL? = nil,
+        vpnEndpoint: URL? = nil
+    ) {
+        self.deviceId = deviceId
+        self.displayName = displayName
+        self.formFactor = formFactor
+        self.publicKeyFingerprint = publicKeyFingerprint
+        self.pairingCode = pairingCode
+        self.relayEndpoint = relayEndpoint
+        self.lanEndpoint = lanEndpoint
+        self.vpnEndpoint = vpnEndpoint
+    }
+
+    /// 解析 `cicada://pair?device=MAC_...&name=...&fp=...&code=482-910&relay=...&model=macbook_pro`
+    public static func parse(uri: String) -> PairingPassPayload? {
+        guard let components = URLComponents(string: uri),
+              components.scheme == "cicada",
+              components.host == "pair"
+        else {
+            return nil
+        }
+        let items = Dictionary(
+            uniqueKeysWithValues: (components.queryItems ?? []).compactMap { item -> (String, String)? in
+                guard let value = item.value, !value.isEmpty else { return nil }
+                return (item.name, value)
+            }
+        )
+        guard let deviceId = items["device"],
+              deviceId.range(of: #"^MAC_[A-Fa-f0-9]{32}$"#, options: .regularExpression) != nil,
+              let fp = items["fp"], fp.count >= 8,
+              let code = items["code"], code.count >= 6
+        else {
+            return nil
+        }
+
+        let name = items["name"] ?? "Mac"
+        let formFactor = items["model"].flatMap(MacFormFactor.init(rawValue:)) ?? .macBookPro
+        let relayURL = items["relay"].flatMap(URL.init(string:))
+        let lanURL = items["lan"].flatMap(URL.init(string:))
+        let vpnURL = items["vpn"].flatMap(URL.init(string:))
+
+        return PairingPassPayload(
+            deviceId: deviceId,
+            displayName: name,
+            formFactor: formFactor,
+            publicKeyFingerprint: fp,
+            pairingCode: code,
+            relayEndpoint: relayURL,
+            lanEndpoint: lanURL,
+            vpnEndpoint: vpnURL
+        )
+    }
+}
+
+public enum PairingError: Error, Equatable {
+    case invalidPairingURI
+    case fingerprintMismatch
+    case confirmationRejected
+    case storageFailed
+
+    public var localizedChineseDescription: String {
+        switch self {
+        case .invalidPairingURI:
+            return "配对链接无效，请重新扫码或核对 6 位数字码"
+        case .fingerprintMismatch:
+            return "Mac 公钥指纹与二维码不匹配，已中止配对以防中间人攻击"
+        case .confirmationRejected:
+            return "配对未通过：请确认 6 位配对码未过期、Mac 与手机在同一网络，且在 Mac 窗口点击了「确认授权」"
+        case .storageFailed:
+            return "本地 Keychain 保存配对凭证失败，请重试"
+        }
+    }
+}
+
+public typealias PairingConfirmationHandler = @Sendable (PairingPassPayload) async -> Result<DeviceAuthorizationGrant, PairingError>
+
+/// 配对管理器：严格隔离「局域网发现」与「显式配对授权」。
+public final class PairingManager: @unchecked Sendable {
+    private let lock = NSLock()
+    private let directory: DeviceDirectory
+    private let authorizationStore: AuthorizationStore
+    private var discovered: [String: BonjourDiscoveredDevice] = [:]
+
+    public init(directory: DeviceDirectory, authorizationStore: AuthorizationStore) {
+        self.directory = directory
+        self.authorizationStore = authorizationStore
+    }
+
+    /// 记录 Bonjour 发现的局域网设备：绝不创建授权，也不会自动加入可控制设备列表。
+    public func recordDiscoveredDevice(_ device: BonjourDiscoveredDevice) {
+        lock.lock()
+        discovered[device.deviceId] = device
+        lock.unlock()
+    }
+
+    public var discoveredDevices: [BonjourDiscoveredDevice] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(discovered.values).sorted { $0.displayName < $1.displayName }
+    }
+
+    public func isAuthorized(deviceId: String) -> Bool {
+        authorizationStore.activeGrant(for: deviceId) != nil
+    }
+
+    /// 只有经过短码/二维码 + Mac 侧确认返回有效 grant 后，才会写入 Keychain 与设备目录。
+    public func completePairing(
+        pass: PairingPassPayload,
+        confirm: PairingConfirmationHandler
+    ) async -> Result<MacDeviceRecord, PairingError> {
+        let result = await confirm(pass)
+        switch result {
+        case let .failure(error):
+            return .failure(error)
+        case let .success(grant):
+            guard grant.deviceId == pass.deviceId,
+                  grant.publicKeyFingerprint.lowercased().hasPrefix(pass.publicKeyFingerprint.lowercased())
+                    || pass.publicKeyFingerprint.lowercased().hasPrefix(grant.publicKeyFingerprint.lowercased())
+            else {
+                return .failure(.fingerprintMismatch)
+            }
+            do {
+                try authorizationStore.save(grant)
+            } catch {
+                return .failure(.storageFailed)
+            }
+
+            let discoveredLan = lock.withLock { discovered[pass.deviceId]?.lanEndpoint }
+
+            let record = MacDeviceRecord(
+                deviceId: pass.deviceId,
+                displayName: pass.displayName,
+                formFactor: pass.formFactor,
+                publicKeyFingerprint: grant.publicKeyFingerprint,
+                lanEndpoint: pass.lanEndpoint ?? discoveredLan,
+                vpnEndpoint: pass.vpnEndpoint,
+                relayEndpoint: pass.relayEndpoint,
+                isOnline: true,
+                activeRoute: (pass.lanEndpoint ?? discoveredLan) != nil ? .lan : (pass.vpnEndpoint != nil ? .vpn : .relay),
+                lastSeenAt: Date()
+            )
+            directory.upsert(record)
+            return .success(record)
+        }
+    }
+
+    public func revokeDevice(deviceId: String) throws {
+        try authorizationStore.revoke(deviceId: deviceId)
+        directory.remove(deviceId: deviceId)
+    }
+}
+
+/// 真实局域网两步配对握手客户端（对接 Mac `LocalControlServer` 的 `/v1/local/pair` 与 `/v1/local/pair/status`）。
+public struct LocalHTTPPairingClient: Sendable {
+    private let http: any HTTPPerforming
+    private let clientId: String
+    private let clientName: String
+    private let maxPollAttempts: Int
+    private let pollIntervalNanoseconds: UInt64
+
+    public init(
+        http: any HTTPPerforming = URLSessionHTTPPerformer(),
+        clientId: String = "ios-client",
+        clientName: String = "iPhone",
+        maxPollAttempts: Int = 60,
+        pollIntervalNanoseconds: UInt64 = 1_000_000_000
+    ) {
+        self.http = http
+        self.clientId = clientId
+        self.clientName = clientName
+        self.maxPollAttempts = max(1, maxPollAttempts)
+        self.pollIntervalNanoseconds = pollIntervalNanoseconds
+    }
+
+    public func confirm(pass: PairingPassPayload, fallbackEndpoint: URL? = nil) async -> Result<DeviceAuthorizationGrant, PairingError> {
+        guard let baseURL = pass.lanEndpoint ?? pass.vpnEndpoint ?? fallbackEndpoint else {
+            return .failure(.invalidPairingURI)
+        }
+
+        let ephemeralPrivateKey = Curve25519.KeyAgreement.PrivateKey()
+        var submitReq = URLRequest(url: baseURL.appendingPathComponent("v1/local/pair"))
+        submitReq.httpMethod = "POST"
+        submitReq.timeoutInterval = 6
+        submitReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let submitBody: [String: Any] = [
+            "client_id": clientId,
+            "client_name": clientName,
+            "pairing_code": pass.pairingCode,
+            "client_ephemeral_public_key": ephemeralPrivateKey.publicKey.rawRepresentation.base64EncodedString(),
+        ]
+        guard let encoded = try? JSONSerialization.data(withJSONObject: submitBody) else {
+            return .failure(.invalidPairingURI)
+        }
+        submitReq.httpBody = encoded
+
+        let requestId: String
+        do {
+            let (data, response) = try await http.perform(submitReq)
+            guard (200 ... 202).contains(response.statusCode),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let id = obj["pairing_request_id"] as? String, !id.isEmpty
+            else {
+                return .failure(.confirmationRejected)
+            }
+            if let observedFp = obj["public_key_fingerprint"] as? String,
+               !RouteSelector.fingerprintMatches(expected: pass.publicKeyFingerprint, observed: observedFp)
+            {
+                return .failure(.fingerprintMismatch)
+            }
+            requestId = id
+        } catch {
+            return .failure(.confirmationRejected)
+        }
+
+        let normalizedCode = pass.pairingCode.filter(\.isNumber)
+        let effectivePairingCode = normalizedCode.isEmpty ? pass.pairingCode : normalizedCode
+
+        // Poll Mac local confirmation until approved, rejected, or timed out.
+        for attempt in 0 ..< maxPollAttempts {
+            var components = URLComponents(url: baseURL.appendingPathComponent("v1/local/pair/status"), resolvingAgainstBaseURL: false)
+            components?.queryItems = [URLQueryItem(name: "request_id", value: requestId)]
+            guard let pollURL = components?.url else { return .failure(.invalidPairingURI) }
+
+            var pollReq = URLRequest(url: pollURL)
+            pollReq.httpMethod = "GET"
+            pollReq.timeoutInterval = 5
+            pollReq.setValue(effectivePairingCode, forHTTPHeaderField: "X-Pairing-Code")
+
+            do {
+                let (data, response) = try await http.perform(pollReq)
+                if response.statusCode == 202 {
+                    if attempt + 1 < maxPollAttempts, pollIntervalNanoseconds > 0 {
+                        try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+                    }
+                    continue
+                }
+                if response.statusCode == 200,
+                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   obj["status"] as? String == "approved",
+                   let grantId = obj["grant_id"] as? String,
+                   let observedFp = obj["public_key_fingerprint"] as? String
+                {
+                    let resolvedToken: String?
+                    if let encryptedB64 = obj["encrypted_token"] as? String,
+                       let serverEphB64 = obj["server_ephemeral_public_key"] as? String
+                    {
+                        resolvedToken = Self.decryptToken(
+                            sealedBoxBase64: encryptedB64,
+                            serverEphemeralPublicKeyBase64: serverEphB64,
+                            clientPrivateKey: ephemeralPrivateKey,
+                            pairingCode: pass.pairingCode
+                        )
+                    } else {
+                        resolvedToken = obj["token"] as? String
+                    }
+
+                    guard let token = resolvedToken, !token.isEmpty else {
+                        return .failure(.confirmationRejected)
+                    }
+                    let expiresMs = (obj["expires_at"] as? NSNumber)?.doubleValue ?? (Date().timeIntervalSince1970 * 1000 + 30 * 86_400_000)
+                    let grant = DeviceAuthorizationGrant(
+                        grantId: grantId,
+                        deviceId: pass.deviceId,
+                        publicKeyFingerprint: observedFp,
+                        bearerToken: token,
+                        scopes: ClientScope.allCases,
+                        expiresAt: Date(timeIntervalSince1970: expiresMs / 1000.0)
+                    )
+                    return .success(grant)
+                }
+                return .failure(.confirmationRejected)
+            } catch {
+                return .failure(.confirmationRejected)
+            }
+        }
+        return .failure(.confirmationRejected)
+    }
+
+    public static func decryptToken(
+        sealedBoxBase64: String,
+        serverEphemeralPublicKeyBase64: String,
+        clientPrivateKey: Curve25519.KeyAgreement.PrivateKey,
+        pairingCode: String
+    ) -> String? {
+        guard let combined = Data(base64Encoded: sealedBoxBase64),
+              let serverRaw = Data(base64Encoded: serverEphemeralPublicKeyBase64),
+              let serverPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: serverRaw),
+              let shared = try? clientPrivateKey.sharedSecretFromKeyAgreement(with: serverPub),
+              let box = try? AES.GCM.SealedBox(combined: combined)
+        else { return nil }
+
+        let normalizedCode = pairingCode.filter(\.isNumber)
+        let symKey = shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: Data(normalizedCode.utf8),
+            sharedInfo: Data("cicada-pair-token-v1".utf8),
+            outputByteCount: 32
+        )
+        guard let plain = try? AES.GCM.open(box, using: symKey) else { return nil }
+        return String(data: plain, encoding: .utf8)
+    }
+}

@@ -1,18 +1,21 @@
 # CicadaRelay
 
-Cloudflare Worker + Durable Objects relay for Cicada agent sessions and the iOS
-Shortcuts HTTP gateway.
+Cloudflare Worker + Durable Objects relay for Cicada Mac agent sessions, the
+unified Control HTTP gateway (`POST /v1/control/command`), and the Streamable
+HTTP MCP gateway (`POST /mcp`).
 
-Relay is no longer a plaintext command service and no longer exposes a separate
-controller role. The Mac agent keeps a WebSocket connection open. iOS Shortcuts
-uses a scoped capability token over HTTPS. Relay can see Shortcuts commands and
-results; this path is intentionally not E2EE.
+Relay is a self-hosted control plane without a separate WebSocket controller
+role. Each Mac agent keeps an outbound WebSocket connection open. iOS clients
+and MCP clients call Relay over HTTPS with scoped capability tokens
+(`cicada_tk_*`). Relay validates tokens, scopes, deadlines, and `device_id`
+bindings before forwarding commands; this path is intentionally not E2EE.
 
 ## Runtime
 
 - Worker entry: `src/index.ts`
 - Agent WebSocket route: `GET /relay/:liveSession`
-- Shortcuts command route: `POST /v1/shortcuts/command`
+- Control command route: `POST /v1/control/command`
+- MCP gateway route: `POST /mcp`
 - Status routes: `GET /status` and `GET /health` (public); `GET /status?device_id=...` and
   `GET /devices` (administrator token)
 - Admin routes: `POST /v1/admin/enrollment-codes`, `POST /v1/admin/device-reset`
@@ -22,7 +25,7 @@ results; this path is intentionally not E2EE.
 
 The same Durable Object class backs session rooms and the global registry.
 Session rooms keep one agent socket per live session. The registry stores
-`deviceId -> liveSession/status/agentIdentityPublicKey/shortcutGrants`.
+`deviceId -> liveSession/status/agentIdentityPublicKey/clientGrants`.
 
 ## Environment
 
@@ -92,9 +95,6 @@ milliseconds), works once, and is not tied to a device ID in advance. The Mac se
 successful registration the code is void and the device ID stays bound to that identity key; later
 connections need no code. Devices bound before enrollment codes existed are not affected.
 
-The Mac agent does not send enrollment codes yet; that support ships separately. Until then, only
-devices that are already bound can connect, and a device that is reset cannot register again.
-
 A rejected first registration fails the WebSocket upgrade with 429 and a `code` such as
 `agent_enrollment_code_required`, `agent_enrollment_code_invalid`, `agent_enrollment_code_expired`,
 `agent_enrollment_code_used`, or `invalid_agent_registration_signature`. Guessing codes is not
@@ -148,10 +148,10 @@ transcript; see [Agent Registration](../../packages/shared/COMMANDS.md#agent-reg
 Visible control messages:
 
 ```json
-{"type":"shortcut_grant_update","from":"agent","data":{"state":"active","grant":{"grantId":"grant-1","deviceId":"MAC_...","name":"iPhone","tokenHash":"base64url","tokenPreview":"cicada_sc_ab...1234","allowedCommands":["ping","status"],"expiresAt":1706659200000,"createdAt":1704067200000,"updatedAt":1704067200000}}}
-{"type":"shortcut_grant_update_ack","ok":true,"grantId":"grant-1","state":"active","sent_at":1704067200001}
-{"type":"shortcut_command","id":"req-1","data":{"requestId":"req-1","grantId":"grant-1","command":"ping"}}
-{"type":"shortcut_result","id":"req-1","from":"agent","data":{"requestId":"req-1","command":"ping","ok":true,"success":true,"message":"pong"}}
+{"type":"grant_update","from":"agent","data":{"state":"active","grant":{"grantId":"grant-1","deviceId":"MAC_...","name":"iPhone","tokenHash":"base64url","tokenPreview":"cicada_tk_ab...1234","allowedCommands":["ping","status"],"expiresAt":1706659200000,"createdAt":1704067200000,"updatedAt":1704067200000}}}
+{"type":"grant_update_ack","ok":true,"grantId":"grant-1","state":"active","sent_at":1704067200001}
+{"type":"control_command","id":"req-1","data":{"requestId":"req-1","grantId":"grant-1","command":"ping"}}
+{"type":"control_result","id":"req-1","from":"agent","data":{"requestId":"req-1","command":"ping","ok":true,"success":true,"message":"pong"}}
 {"type":"ping","id":"ping-1","sent_at":1704067200000}
 {"type":"pong","id":"ping-1","sent_at":1704067200001}
 ```
@@ -165,7 +165,7 @@ Relay close codes:
 | `4002` | Agent unavailable |
 | `4004` | Reserved temporary agent absence |
 
-## Shortcuts Setup
+## Client Grant Setup
 
 1. Set up and start the Mac agent:
 
@@ -183,25 +183,25 @@ required):
 curl 'https://relay.example.com/devices' -H 'Authorization: Bearer <ADMIN_TOKEN>'
 ```
 
-2. On the Mac, create a Shortcuts grant:
+2. On the Mac, create a client grant:
 
 ```bash
-cicada shortcut create --name iPhone --commands ping,status --ttl 30d
+cicada grant create --name iPhone --commands ping,status --ttl 30d
 ```
 
-The full `cicada_sc_...` token is printed once. Store it in the iOS Shortcut.
+The full `cicada_tk_...` token is printed once. Store it in the iOS or MCP client.
 Daemon state and logs only expose the token preview.
 
-3. In iOS Shortcuts, use **Get Contents of URL**:
+3. Send a control command over HTTPS:
 
 ```text
-URL: https://relay.example.com/v1/shortcuts/command
+URL: https://relay.example.com/v1/control/command
 Method: POST
 Headers:
-  Authorization: Bearer cicada_sc_<token>
+  Authorization: Bearer cicada_tk_<token>
   Content-Type: application/json
 Body:
-  {"device_id":"MAC_...","command":"ping","request_id":"shortcut-ping"}
+  {"device_id":"MAC_...","command":"ping","request_id":"control-ping"}
 ```
 
 4. Read `ok`, `success`, `message`, and optional `data` from the JSON response.
@@ -209,17 +209,14 @@ Body:
 Grant management:
 
 ```bash
-cicada shortcut list
-cicada shortcut revoke <grantId>
+cicada grant list
+cicada grant revoke <grantId>
 ```
 
 Default grant scope is `ping,status`. `--commands all` grants every command in the
 [command table](../../packages/shared/COMMANDS.md#current-commands) except the ones marked
-high risk: `shutdown` (shut down), `restart` (restart), `sleep` (sleep, interrupting remote
-control), `daemon_exit` (exit the remote control service), `app_close` (close an app,
-potentially losing unsaved work), `screenshot` (capture the screen and return the image
-through Relay), `sentry_stop` (stop Sentinel), and `sentry_unlock` (clear the Sentinel alarm).
-Name a high-risk command explicitly to grant it, for example `--commands all,shutdown`.
+high risk: `sentry_stop` (stop Sentinel) and `sentry_unlock` (clear the Sentinel alarm).
+Name a high-risk command explicitly to grant it, for example `--commands all,sentry_stop`.
 Grants created before this change keep their existing command list.
 
 ## Local Validation

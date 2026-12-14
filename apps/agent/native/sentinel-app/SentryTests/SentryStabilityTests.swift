@@ -171,16 +171,9 @@ final class SentryStabilityTests: XCTestCase {
             "登录时启动 Cicada app 和服务。"
         )
         XCTAssertEqual(localizable.zhHansValue(for: "Runtime"), "运行时")
-        XCTAssertEqual(localizable.zhHansValue(for: "Tray behavior"), "托盘行为")
+        XCTAssertEqual(localizable.zhHansValue(for: "Dismiss notification"), "关闭通知")
         XCTAssertEqual(localizable.zhHansValue(for: "Startup Diagnostics"), "启动诊断")
         XCTAssertEqual(localizable.zhHansValue(for: "Open Control Center"), "打开控制中心")
-        XCTAssertEqual(
-            localizable.zhHansValue(for: "One or more files failed to load"),
-            "一个或多个文件加载失败"
-        )
-        XCTAssertEqual(localizable.zhHansValue(for: "an hour"), "一小时")
-        XCTAssertEqual(localizable.zhHansValue(for: "a day"), "一天")
-        XCTAssertEqual(localizable.zhHansValue(for: "two days"), "两天")
         XCTAssertEqual(infoPlist.zhHansValue(for: "CFBundleDisplayName"), "Cicada")
         XCTAssertEqual(
             infoPlist.zhHansValue(for: "NSCameraUsageDescription"),
@@ -231,17 +224,26 @@ final class SentryStabilityTests: XCTestCase {
 
     func testUnsupportedStoredLanguageFallsBackToSystem() {
         for rawValue in ["German", "Traditional Chinese"] {
-            let provider = MemoryPersistProvider()
-            provider.set(Data("\"\(rawValue)\"".utf8), forKey: "selectedLanguage")
+            let storage = MemoryKeyValueDataStore()
+            storage.set(Data("\"\(rawValue)\"".utf8), forKey: AppLanguageStore.storageKey)
 
-            let persisted = Persist<Language>(
-                key: "selectedLanguage",
-                defaultValue: .system,
-                engine: provider
-            )
+            let store = AppLanguageStore(storage: storage)
 
-            XCTAssertEqual(persisted.wrappedValue, .system, rawValue)
+            XCTAssertEqual(store.currentLanguage, .system, rawValue)
         }
+    }
+
+    func testAppLanguageStoreRoundTripsSupportedLanguages() {
+        let storage = MemoryKeyValueDataStore()
+        let store = AppLanguageStore(storage: storage)
+
+        XCTAssertEqual(store.currentLanguage, .system)
+
+        store.save(.simplifiedChinese)
+        XCTAssertEqual(store.currentLanguage, .simplifiedChinese)
+
+        store.save(.english)
+        XCTAssertEqual(store.currentLanguage, .english)
     }
 
     @MainActor
@@ -739,7 +741,7 @@ final class SentryStabilityTests: XCTestCase {
         XCTAssertEqual(ok, SentinelNotifyResponse(ok: true, code: nil, error: nil))
         XCTAssertEqual(invalid.code, "INVALID_PAYLOAD")
         XCTAssertEqual(renderer.rendered, [
-            NotchDropNotificationPayload(
+            NotchNotificationPayload(
                 level: .warning,
                 title: "Wake up",
                 message: "Motion detected",
@@ -748,61 +750,21 @@ final class SentryStabilityTests: XCTestCase {
         ])
     }
 
-    @MainActor
-    func testNotchDropCoordinatorQueuesNotificationsWhileInteractive() throws {
-        let presenter = RecordingNotchDropPresenter()
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cicada-notchdrop-\(UUID().uuidString)", isDirectory: true)
-        let coordinator = NotchDropCoordinator(storageDirectory: directory, presenter: presenter)
-        let payload = NotchDropNotificationPayload(
-            level: .success,
-            title: "Done",
-            message: nil,
-            durationMs: 750
-        )
-
-        coordinator.setInteractionActiveForTesting(true)
-        coordinator.render(payload)
-        XCTAssertTrue(presenter.presentedNotifications.isEmpty)
-        XCTAssertEqual(coordinator.pendingNotificationCount, 1)
-
-        coordinator.setInteractionActiveForTesting(false)
-        XCTAssertEqual(presenter.presentedNotifications, [payload])
-        XCTAssertEqual(coordinator.pendingNotificationCount, 0)
-    }
-
-    func testTrayEntryAnimationQueueConsumesEachItemOnce() {
-        let first = UUID()
-        let second = UUID()
-        var queue = TrayEntryAnimationQueue()
-
-        queue.register([first, second])
-
-        XCTAssertTrue(queue.contains(first))
-        XCTAssertTrue(queue.contains(second))
-        XCTAssertTrue(queue.consume(first))
-        XCTAssertFalse(queue.contains(first))
-        XCTAssertFalse(queue.consume(first))
-        XCTAssertTrue(queue.contains(second))
-    }
-
     /// 刘海窗口几何护栏:窗口必须贴合交互区,不再用全屏宽 frame 横贯屏幕顶部
     /// (旧 1512×200 透明无边框窗口吞掉其下方所有窗口的点击——控制中心顶部死区即此因)。
     func testNotchWindowFramesHugInteractiveRegion() {
         let screenFrame = CGRect(x: 0, y: 0, width: 1512, height: 982)
         let notchRect = CGRect(x: 656, y: 945, width: 200, height: 37)
 
-        let compact = NotchWindowController.compactFrame(
+        let compact = NotchNotificationWindowController.compactFrame(
             screenFrame: screenFrame,
-            notchRect: notchRect,
-            dropRange: 32
+            notchRect: notchRect
         )
-        XCTAssertTrue(compact.contains(notchRect))
-        XCTAssertLessThan(compact.width, 300)
+        XCTAssertEqual(compact, notchRect)
         XCTAssertEqual(compact.maxY, screenFrame.maxY)
         XCTAssertEqual(compact.midX, screenFrame.midX, accuracy: 0.5)
 
-        let opened = NotchWindowController.openedFrame(
+        let opened = NotchNotificationWindowController.openedFrame(
             screenFrame: screenFrame,
             openedSize: CGSize(width: 600, height: 160)
         )
@@ -812,87 +774,44 @@ final class SentryStabilityTests: XCTestCase {
     }
 
     @MainActor
-    func testNotchViewModelUsesExplicitMenuAndNotificationRoutes() {
-        let vm = NotchViewModel()
-
-        vm.showMenu()
-        XCTAssertEqual(vm.contentType, .normal)
-
-        vm.notchOpen(.click)
-        vm.showMenu()
-        XCTAssertEqual(vm.contentType, .menu)
-
-        vm.showNotification(.init(level: .info, title: "Ready", message: nil, durationMs: 500))
-        vm.dismissNotification()
-        XCTAssertEqual(vm.contentType, .normal)
-        XCTAssertNil(vm.notificationPayload)
-    }
-
-    @MainActor
-    func testNotchDropCoordinatorDrainsNotificationsWhenViewModelLeavesInteraction() throws {
-        let presenter = RecordingNotchDropPresenter()
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cicada-notchdrop-\(UUID().uuidString)", isDirectory: true)
-        let coordinator = NotchDropCoordinator(storageDirectory: directory, presenter: presenter)
-        let vm = NotchViewModel()
-        let payload = NotchDropNotificationPayload(
+    func testNotchNotificationViewModelShowAndDismissFiresOnDismissOnce() {
+        let vm = NotchNotificationViewModel()
+        let payload = NotchNotificationPayload(
             level: .success,
-            title: "Done",
-            message: nil,
-            durationMs: 750
+            title: "Saved",
+            message: "Config updated",
+            durationMs: 1200
         )
+        var dismissCount = 0
+        vm.onDismiss = {
+            dismissCount += 1
+        }
 
-        coordinator.bindInteractionDrainForTesting(to: vm)
-        vm.notchOpen(.click)
-        coordinator.render(payload)
+        vm.showNotification(payload)
+        XCTAssertEqual(vm.status, .opened)
+        XCTAssertEqual(vm.payload, payload)
 
-        XCTAssertTrue(presenter.presentedNotifications.isEmpty)
-        XCTAssertEqual(coordinator.pendingNotificationCount, 1)
+        vm.dismissNotification()
+        XCTAssertEqual(vm.status, .closed)
+        XCTAssertNil(vm.payload)
+        XCTAssertEqual(dismissCount, 1)
 
-        vm.notchClose()
-        XCTAssertEqual(presenter.presentedNotifications, [payload])
-        XCTAssertEqual(coordinator.pendingNotificationCount, 0)
+        vm.dismissNotification()
+        vm.clearNotificationIfNeeded()
+        XCTAssertEqual(dismissCount, 1)
     }
 
     @MainActor
-    func testNotchDropCoordinatorQueuesNotificationsWhileDragging() throws {
-        let presenter = RecordingNotchDropPresenter()
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cicada-notchdrop-\(UUID().uuidString)", isDirectory: true)
-        let coordinator = NotchDropCoordinator(storageDirectory: directory, presenter: presenter)
-        let vm = NotchViewModel()
-        let payload = NotchDropNotificationPayload(
-            level: .info,
-            title: "Dragged",
-            message: nil,
-            durationMs: 750
-        )
-
-        coordinator.bindInteractionDrainForTesting(to: vm)
-        vm.notchPop()
-        coordinator.render(payload)
-
-        XCTAssertTrue(presenter.presentedNotifications.isEmpty)
-        XCTAssertEqual(coordinator.pendingNotificationCount, 1)
-
-        vm.notchClose()
-        XCTAssertEqual(presenter.presentedNotifications, [payload])
-        XCTAssertEqual(coordinator.pendingNotificationCount, 0)
-    }
-
-    @MainActor
-    func testNotchDropCoordinatorSerializesNotifications() throws {
-        let presenter = ManualCompletionNotchDropPresenter()
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cicada-notchdrop-\(UUID().uuidString)", isDirectory: true)
-        let coordinator = NotchDropCoordinator(storageDirectory: directory, presenter: presenter)
-        let first = NotchDropNotificationPayload(
+    func testNotchNotificationCoordinatorSerializesNotifications() {
+        let presenter = ManualCompletionNotchNotificationPresenter()
+        let coordinator = NotchNotificationCoordinator(presenter: presenter)
+        let first = NotchNotificationPayload(
             level: .info,
             title: "First",
             message: nil,
             durationMs: 750
         )
-        let second = NotchDropNotificationPayload(
+        let second = NotchNotificationPayload(
             level: .warning,
             title: "Second",
             message: nil,
@@ -914,11 +833,37 @@ final class SentryStabilityTests: XCTestCase {
         presenter.completeNext()
     }
 
-    func testNotchDropUsesCicadaInternalStorageByDefault() {
-        XCTAssertEqual(
-            NotchDropPaths.defaultStorageDirectory.path,
-            NSHomeDirectory() + "/.cicada/notchdrop"
-        )
+    @MainActor
+    func testNotchNotificationCoordinatorCapsPendingQueueAt100AndDropsOldest() {
+        let presenter = ManualCompletionNotchNotificationPresenter()
+        let coordinator = NotchNotificationCoordinator(presenter: presenter)
+
+        coordinator.render(NotchNotificationPayload(
+            level: .info,
+            title: "InFlight",
+            message: nil,
+            durationMs: 750
+        ))
+        for index in 1 ... 105 {
+            coordinator.render(NotchNotificationPayload(
+                level: .info,
+                title: "Queued-\(index)",
+                message: nil,
+                durationMs: 750
+            ))
+        }
+
+        XCTAssertEqual(coordinator.pendingNotificationCount, 100)
+
+        presenter.completeNext()
+        XCTAssertEqual(presenter.presentedNotifications.last?.title, "Queued-6")
+        XCTAssertEqual(coordinator.pendingNotificationCount, 99)
+
+        while presenter.hasPendingCompletion {
+            presenter.completeNext()
+        }
+        XCTAssertEqual(presenter.presentedNotifications.last?.title, "Queued-105")
+        XCTAssertEqual(presenter.presentedNotifications.count, 101)
     }
 
     func testSentinelRuntimePathsUseInjectedEnvironment() {
@@ -927,7 +872,6 @@ final class SentryStabilityTests: XCTestCase {
             "CICADA_NOTIFIER_SOCKET": "/tmp/cicada-notifier.sock",
             "CICADA_SENTINEL_SOCKET": "/tmp/cicada-sentinel.sock",
             "CICADA_HOME": "/tmp/cicada-home",
-            "CICADA_NOTCHDROP_DIR": "/tmp/cicada-notchdrop",
         ]
 
         XCTAssertEqual(
@@ -947,11 +891,11 @@ final class SentryStabilityTests: XCTestCase {
             "/tmp/cicada-home/config.json"
         )
         XCTAssertEqual(
-            NotchDropPaths.storageDirectory(
+            CicadaSentinelPaths.cicadaHomeDirectory(
                 environment: environment,
                 homeDirectory: "/Users/alice"
             ).path,
-            "/tmp/cicada-notchdrop"
+            "/tmp/cicada-home"
         )
     }
 
@@ -965,8 +909,8 @@ final class SentryStabilityTests: XCTestCase {
             "/Users/alice/.cicada/config.json"
         )
         XCTAssertEqual(
-            CicadaSentinelPaths.notchDropDirectory(environment: [:], homeDirectory: "/Users/alice").path,
-            "/Users/alice/.cicada/notchdrop"
+            CicadaSentinelPaths.cicadaHomeDirectory(environment: [:], homeDirectory: "/Users/alice").path,
+            "/Users/alice/.cicada"
         )
     }
 
@@ -1232,7 +1176,7 @@ private final class MockSleepHoldServiceClient: SleepHoldServiceClient {
     }
 }
 
-private final class MemoryPersistProvider: PersistProvider {
+private final class MemoryKeyValueDataStore: KeyValueDataStoring {
     private var storage: [String: Data] = [:]
 
     func data(forKey key: String) -> Data? {
@@ -1279,29 +1223,23 @@ private final class SnapshotFeeder {
 
 @MainActor
 private final class RecordingNotificationRenderer: SentinelNotificationRendering {
-    private(set) var rendered: [NotchDropNotificationPayload] = []
+    private(set) var rendered: [NotchNotificationPayload] = []
 
-    func render(_ payload: NotchDropNotificationPayload) {
+    func render(_ payload: NotchNotificationPayload) {
         rendered.append(payload)
     }
 }
 
 @MainActor
-private final class RecordingNotchDropPresenter: NotchDropPresenting {
-    private(set) var presentedNotifications: [NotchDropNotificationPayload] = []
-
-    func presentNotification(_ payload: NotchDropNotificationPayload, completion: @escaping () -> Void) {
-        presentedNotifications.append(payload)
-        completion()
-    }
-}
-
-@MainActor
-private final class ManualCompletionNotchDropPresenter: NotchDropPresenting {
-    private(set) var presentedNotifications: [NotchDropNotificationPayload] = []
+private final class ManualCompletionNotchNotificationPresenter: NotchNotificationPresenting {
+    private(set) var presentedNotifications: [NotchNotificationPayload] = []
     private var completions: [() -> Void] = []
 
-    func presentNotification(_ payload: NotchDropNotificationPayload, completion: @escaping () -> Void) {
+    var hasPendingCompletion: Bool {
+        !completions.isEmpty
+    }
+
+    func presentNotification(_ payload: NotchNotificationPayload, completion: @escaping () -> Void) {
         presentedNotifications.append(payload)
         completions.append(completion)
     }

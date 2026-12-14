@@ -1,14 +1,16 @@
 import SwiftUI
 
-/// 维护页 3 列网格按钮容器。
+/// 维护页网格按钮容器（4 个及以内 2 列，其余 3 列）。
 struct FolderGridButton: View {
     let actions: [FolderAction]
 
-    private let columns = [
-        GridItem(.flexible()),
-        GridItem(.flexible()),
-        GridItem(.flexible()),
-    ]
+    static func columnCount(for actionCount: Int) -> Int {
+        actionCount <= 4 ? 2 : 3
+    }
+
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.flexible()), count: Self.columnCount(for: actions.count))
+    }
 
     var body: some View {
         LazyVGrid(columns: columns, spacing: DesignMetrics.Spacing.s3) {

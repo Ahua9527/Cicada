@@ -1,3 +1,4 @@
+import CicadaUI
 import Darwin
 import Foundation
 
@@ -6,11 +7,18 @@ enum SentinelIPCAction: String, Codable {
     case stop = "sentry_stop"
     case status = "sentry_status"
     case unlock = "sentry_unlock"
-    case open = "sentry_open"
+    case privacyShieldEnable = "privacy_shield_enable"
+    case privacyShieldDisable = "privacy_shield_disable"
 }
 
 struct SentinelIPCRequest: Codable {
     let action: SentinelIPCAction
+    let theme: String?
+
+    init(action: SentinelIPCAction, theme: String? = nil) {
+        self.action = action
+        self.theme = theme
+    }
 }
 
 final class SentinelIPCServer {
@@ -151,21 +159,40 @@ final class SentinelIPCServer {
         let semaphore = DispatchSemaphore(value: 0)
         var response: SentinelCommandResult?
 
-        Task { @MainActor in
-            let controller = SentinelController.shared
-            switch request.action {
-            case .start:
-                response = controller.start()
-            case .stop:
-                response = controller.stop()
-            case .status:
-                response = controller.statusResponse()
-            case .unlock:
-                response = controller.unlockAlarm()
-            case .open:
-                response = controller.openMainWindow()
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                defer { semaphore.signal() }
+                let controller = SentinelController.shared
+                switch request.action {
+                case .start:
+                    response = controller.start()
+                case .stop:
+                    response = controller.stop()
+                case .status:
+                    response = controller.statusResponse()
+                case .unlock:
+                    response = controller.unlockAlarm()
+                case .privacyShieldEnable:
+                    let theme = request.theme.flatMap(PrivacyShieldTheme.init(rawValue:))
+                    AppModel.shared.privacyShield.engage(theme: theme)
+                    let current = controller.statusResponse()
+                    response = SentinelCommandResult(
+                        ok: true,
+                        code: nil,
+                        message: "隐私幕帘已开启（\(AppModel.shared.privacyShield.activeTheme.displayName)）",
+                        status: current.status
+                    )
+                case .privacyShieldDisable:
+                    AppModel.shared.privacyShield.disengage()
+                    let current = controller.statusResponse()
+                    response = SentinelCommandResult(
+                        ok: true,
+                        code: nil,
+                        message: "隐私幕帘已关闭",
+                        status: current.status
+                    )
+                }
             }
-            semaphore.signal()
         }
 
         if semaphore.wait(timeout: .now() + 2) == .timedOut {

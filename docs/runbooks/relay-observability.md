@@ -17,7 +17,7 @@ Relay emits JSON logs to the Cloudflare Workers runtime. Request events use thes
 | `reason` | For `agent_enrollment_rejected`: `agent_enrollment_code_invalid`, `agent_enrollment_code_expired`, or `agent_enrollment_code_used`. A missing code is not logged, because an unenrolled Mac keeps retrying. |
 
 The logger filters credential-like keys recursively. Do not add raw request bodies, Authorization
-headers, session secrets, enrollment codes, nonces, signatures, token hashes, or complete Shortcuts
+headers, session secrets, enrollment codes, nonces, signatures, token hashes, or complete command
 payloads to log contexts. An error stack is retained after credential text is redacted.
 
 ## Live diagnosis

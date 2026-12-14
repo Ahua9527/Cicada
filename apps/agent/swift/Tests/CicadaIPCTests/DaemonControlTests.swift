@@ -6,20 +6,20 @@ import XCTest
 
 final class DaemonControlTests: XCTestCase {
     func testDaemonControlRequestAndResponseRoundTrip() throws {
-        let request = DaemonControlRequest(action: .shortcutGrantList)
+        let request = DaemonControlRequest(action: .grantList)
         let decodedRequest = try JSONDecoder().decode(
             DaemonControlRequest.self,
             from: try JSONEncoder().encode(request)
         )
-        XCTAssertEqual(decodedRequest.action, .shortcutGrantList)
+        XCTAssertEqual(decodedRequest.action, .grantList)
 
-        let response = DaemonControlResponse(ok: true, shortcutGrants: [])
+        let response = DaemonControlResponse(ok: true, clientGrants: [])
         let decodedResponse = try JSONDecoder().decode(
             DaemonControlResponse.self,
             from: try JSONEncoder().encode(response)
         )
         XCTAssertTrue(decodedResponse.ok)
-        XCTAssertEqual(decodedResponse.shortcutGrants?.count, 0)
+        XCTAssertEqual(decodedResponse.clientGrants?.count, 0)
     }
 
     func testClientReportsUnavailableSocket() {
@@ -28,14 +28,14 @@ final class DaemonControlTests: XCTestCase {
             .path
         let client = UdsDaemonControlClient(socketPath: path, timeoutMs: 100)
 
-        XCTAssertThrowsError(try client.shortcutGrantList())
+        XCTAssertThrowsError(try client.grantList())
         XCTAssertThrowsError(try client.powerAssertionStart())
         XCTAssertThrowsError(try client.sentryStart())
     }
 
-    func testShortcutGrantControlPayloadsRoundTrip() throws {
+    func testClientGrantControlPayloadsRoundTrip() throws {
         let request = DaemonControlRequest(
-            action: .shortcutGrantCreate,
+            action: .grantCreate,
             name: "Phone",
             commands: ["ping", "status"],
             ttlMs: 60_000
@@ -44,29 +44,29 @@ final class DaemonControlTests: XCTestCase {
             DaemonControlRequest.self,
             from: try JSONEncoder().encode(request)
         )
-        XCTAssertEqual(decodedRequest.action, .shortcutGrantCreate)
+        XCTAssertEqual(decodedRequest.action, .grantCreate)
         XCTAssertEqual(decodedRequest.name, "Phone")
         XCTAssertEqual(decodedRequest.commands, ["ping", "status"])
         XCTAssertEqual(decodedRequest.ttlMs, 60_000)
 
-        let grant = ShortcutGrant(
+        let grant = ClientGrant(
             grantId: "grant-1",
             deviceId: "MAC_0123456789ABCDEF0123456789ABCDEF",
             name: "Phone",
             tokenHash: "hash",
-            tokenPreview: "cicada_sc_ab...1234",
+            tokenPreview: "cicada_tk_ab...1234",
             allowedCommands: ["ping"],
             expiresAt: 2,
             createdAt: 1,
             updatedAt: 1
         )
-        let response = DaemonControlResponse(ok: true, shortcutToken: "cicada_sc_secret", shortcutGrant: grant)
+        let response = DaemonControlResponse(ok: true, clientToken: "cicada_tk_secret", clientGrant: grant)
         let decodedResponse = try JSONDecoder().decode(
             DaemonControlResponse.self,
             from: try JSONEncoder().encode(response)
         )
-        XCTAssertEqual(decodedResponse.shortcutToken, "cicada_sc_secret")
-        XCTAssertEqual(decodedResponse.shortcutGrant?.grantId, "grant-1")
+        XCTAssertEqual(decodedResponse.clientToken, "cicada_tk_secret")
+        XCTAssertEqual(decodedResponse.clientGrant?.grantId, "grant-1")
     }
 
     func testPowerAssertionControlPayloadsRoundTrip() throws {
@@ -154,11 +154,20 @@ final class DaemonControlTests: XCTestCase {
         )
         let keepAlive = try XCTUnwrap(plist["KeepAlive"] as? [String: Any])
         let programArguments = try XCTUnwrap(plist["ProgramArguments"] as? [String])
+        let environmentVariables = try XCTUnwrap(plist["EnvironmentVariables"] as? [String: String])
         XCTAssertEqual(keepAlive["Crashed"] as? Bool, true)
         XCTAssertFalse(plist["KeepAlive"] is Bool)
         XCTAssertEqual(
             programArguments,
             [fixture.paths.sentinelAppPath + "/Contents/MacOS/Cicada"]
+        )
+        XCTAssertEqual(
+            environmentVariables,
+            [
+                "CICADA_DAEMON_SOCKET": fixture.paths.daemonSocketPath,
+                "CICADA_NOTIFIER_SOCKET": fixture.paths.notifierSocketPath,
+                "CICADA_SENTINEL_SOCKET": fixture.paths.sentinelSocketPath,
+            ]
         )
     }
 
@@ -308,7 +317,6 @@ private final class SentinelAppManagerFixture {
             notifierSocketPath: runDir.appendingPathComponent("notifier.sock").path,
             sentinelSocketPath: runDir.appendingPathComponent("sentinel.sock").path,
             daemonSocketPath: runDir.appendingPathComponent("daemon.sock").path,
-            notchDropDirectoryPath: cicadaHome.appendingPathComponent("notchdrop", isDirectory: true).path,
             legacyNotifierLabel: "com.cicada.notifier.test",
             legacyNotifierPlistPath: launchAgentsDir.appendingPathComponent("com.cicada.notifier.test.plist").path,
             legacyNotifierBinaryPath: binDir.appendingPathComponent("cicada-notifier").path

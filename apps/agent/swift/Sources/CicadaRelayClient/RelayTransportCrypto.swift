@@ -12,14 +12,31 @@ public enum RelayCloseCodes {
 }
 
 public enum RelayTranscript {
+    /// Agent WebSocket registration transcript.
+    /// - When `enrollmentCode` (trimmed) is non-empty, encodes the 7-field v2 transcript
+    ///   (`packages/shared/protocol/fixtures/agent_enrollment.json`).
+    /// - Otherwise encodes the 6-field v1 transcript for already-bound devices.
     public static func agentRegistration(
         deviceId: String,
         sessionId: String,
         agentIdentityPublicKey: String,
         timestamp: Int64,
-        nonce: String
+        nonce: String,
+        enrollmentCode: String? = nil
     ) -> Data {
-        lengthPrefixed([
+        let trimmedCode = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let code = trimmedCode, !code.isEmpty {
+            return lengthPrefixed([
+                "cicada-agent-registration-v2",
+                deviceId,
+                sessionId,
+                agentIdentityPublicKey,
+                String(timestamp),
+                nonce,
+                code,
+            ])
+        }
+        return lengthPrefixed([
             "cicada-agent-registration-v1",
             deviceId,
             sessionId,

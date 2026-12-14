@@ -1,0 +1,336 @@
+import Foundation
+
+/// Privacy Shield 三大物理光学材质主题。
+public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sendable {
+    /// 日照透光白纱（时区太阳光影 + 多相位风动 + 1:1 轻拉偷看）
+    case sheerSilk = "sheer_silk"
+    /// 电致变色长虹玻璃（32pt 建筑柱面棱镜 + 通电波 + 0V 按压局部透视）
+    case flutedGlass = "fluted_glass"
+    /// 交互擦雾雨窗（水汽结雾 + 雨痕微珠 + 指尖擦雾 4 秒自动复愈）
+    case rainFog = "rain_fog"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .sheerSilk: return "日照白纱"
+        case .flutedGlass: return "长虹玻璃"
+        case .rainFog: return "擦雾雨窗"
+        }
+    }
+
+    public var shortSubtitle: String {
+        switch self {
+        case .sheerSilk: return "时区日照 · 风动轻拉"
+        case .flutedGlass: return "柱面折射 · 按压透视"
+        case .rainFog: return "指尖擦雾 · 4 秒复愈"
+        }
+    }
+
+    public var unlockPrompt: String {
+        switch self {
+        case .sheerSilk: return "轻触 Touch ID 拉开幕帘"
+        case .flutedGlass: return "轻触 Touch ID 断电透亮"
+        case .rainFog: return "轻触 Touch ID 驱散水汽"
+        }
+    }
+}
+
+public enum SolarSlot: String, CaseIterable, Codable, Identifiable, Sendable {
+    case auto, dawn, noon, sunset, night
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .auto: return "实时"
+        case .dawn: return "清晨"
+        case .noon: return "正午"
+        case .sunset: return "日落"
+        case .night: return "月夜"
+        }
+    }
+}
+
+public enum WindMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case gentle, gust, still
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .gentle: return "微风"
+        case .gust: return "阵风"
+        case .still: return "静风"
+        }
+    }
+
+    public var next: WindMode {
+        switch self {
+        case .gentle: return .gust
+        case .gust: return .still
+        case .still: return .gentle
+        }
+    }
+}
+
+public enum FlutedFinish: String, CaseIterable, Codable, Identifiable, Sendable {
+    case ice, bronze, obsidian
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .ice: return "冰晶白"
+        case .bronze: return "暖烟茶"
+        case .obsidian: return "极夜灰"
+        }
+    }
+}
+
+public enum FlutedVoltage: String, CaseIterable, Codable, Identifiable, Sendable {
+    case v12, v24, v48
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .v12: return "12V 轻雾"
+        case .v24: return "24V 长虹"
+        case .v48: return "48V 乳白"
+        }
+    }
+
+    public var blurRadius: Double {
+        switch self {
+        case .v12: return 8
+        case .v24: return 15
+        case .v48: return 28
+        }
+    }
+
+    public var next: FlutedVoltage {
+        switch self {
+        case .v24: return .v48
+        case .v48: return .v12
+        case .v12: return .v24
+        }
+    }
+}
+
+public enum RainClimate: String, CaseIterable, Codable, Identifiable, Sendable {
+    case rain, cafe, frost
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .rain: return "雨夜微雾"
+        case .cafe: return "暖室蒸汽"
+        case .frost: return "晨露霜花"
+        }
+    }
+}
+
+/// 实时太阳方位角/高度角光学参数（供日照白纱与单元测试共用）。
+public struct SolarLighting: Equatable, Sendable {
+    public let resolvedHour: Double
+    public let sunX: Double      // 0.0 ... 1.0
+    public let sunY: Double      // 0.0 ... 1.0
+    public let beamDegrees: Double
+    public let isNight: Bool
+    public let isGolden: Bool
+    public let isWest: Bool
+
+    public static func compute(
+        slot: SolarSlot,
+        date: Date = Date(),
+        calendar: Calendar = .current
+    ) -> SolarLighting {
+        let comps = calendar.dateComponents([.hour, .minute], from: date)
+        let liveHour = Double(comps.hour ?? 12) + Double(comps.minute ?? 0) / 60.0
+        let hour: Double
+        switch slot {
+        case .auto: hour = liveHour
+        case .dawn: hour = 7.53
+        case .noon: hour = 12.72
+        case .sunset: hour = 17.78
+        case .night: hour = 22.25
+        }
+
+        let isNight = hour < 5.75 || hour >= 19.25
+        let isGolden = !isNight && (hour < 8.6 || hour >= 16.0)
+        let isWest = hour >= 12.5
+        let dayProgress = max(0, min(1, (hour - 6.0) / 12.5))
+        let sunX = isNight ? 0.78 : (0.12 + dayProgress * 0.76)
+        let sunY = isNight ? 0.16 : (0.34 - sin(dayProgress * .pi) * 0.28)
+        let beamDeg = isNight ? 215.0 : (126.0 + dayProgress * 108.0)
+
+        return SolarLighting(
+            resolvedHour: hour,
+            sunX: sunX,
+            sunY: sunY,
+            beamDegrees: beamDeg,
+            isNight: isNight,
+            isGolden: isGolden,
+            isWest: isWest
+        )
+    }
+}
+
+/// 指尖擦雾记录点（归一化坐标 0...1，便于多屏分辨率适配）。
+public struct FogWipePoint: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let x: Double
+    public let y: Double
+    public let radius: Double
+
+    public init(id: UUID = UUID(), x: Double, y: Double, radius: Double = 78) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.radius = radius
+    }
+}
+
+/// Privacy Shield 全局状态模型（由 AppModel 持有，服务控制仪、菜单栏与全屏幕帘窗口）。
+@MainActor
+public final class PrivacyShieldModel: ObservableObject {
+    @Published public var isEngaged: Bool = false
+    @Published public var activeTheme: PrivacyShieldTheme = .sheerSilk
+    @Published public var isThemeHubOpen: Bool = false
+
+    // 日照白纱参数
+    @Published public var solarSlot: SolarSlot = .auto
+    @Published public var windMode: WindMode = .gentle
+
+    // 长虹玻璃参数
+    @Published public var flutedFinish: FlutedFinish = .ice
+    @Published public var flutedVoltage: FlutedVoltage = .v24
+
+    // 擦雾雨窗参数
+    @Published public var rainClimate: RainClimate = .rain
+    @Published public private(set) var wipePoints: [FogWipePoint] = []
+
+    /// 最近一次解锁失败提示与连续失败次数（达上限后自动升级系统锁屏防试探）。
+    @Published public var authErrorMessage: String?
+    @Published public private(set) var failedUnlockAttempts: Int = 0
+    public let maxFailedUnlocksBeforeEscalation: Int
+
+    /// 后台活跃测试进度提示（用于状态胶囊与底部长虹焦散丝，不暴露代码细节）。
+    @Published public var activeTaskSummary: String = "后台任务运行中"
+    @Published public var activeTaskProgress: Double = 0.78
+
+    /// 宿主挂载钩子：开启/关闭全屏无边框窗口。
+    public var onEngageChanged: ((Bool) -> Void)?
+    /// 宿主挂载钩子：Touch ID / 系统认证（返回 true 即解除幕帘）。
+    public var onAuthenticateUnlock: (() async -> Bool)?
+    /// 宿主挂载钩子：升级至真实系统锁屏（⌘⌃Q）。
+    public var onEscalateToSystemLock: (() -> Void)?
+
+    private var healTask: Task<Void, Never>?
+    private let autoHealNanoseconds: UInt64
+
+    public init(autoHealNanoseconds: UInt64 = 4_200_000_000, maxFailedUnlocksBeforeEscalation: Int = 3) {
+        self.autoHealNanoseconds = autoHealNanoseconds
+        self.maxFailedUnlocksBeforeEscalation = max(1, maxFailedUnlocksBeforeEscalation)
+    }
+
+    /// 激活 Privacy Shield（可选切入指定主题）。
+    public func engage(theme: PrivacyShieldTheme? = nil) {
+        if let theme {
+            activeTheme = theme
+        }
+        authErrorMessage = nil
+        failedUnlockAttempts = 0
+        isThemeHubOpen = false
+        isEngaged = true
+        onEngageChanged?(true)
+    }
+
+    /// 解除 Privacy Shield。
+    public func disengage() {
+        healTask?.cancel()
+        healTask = nil
+        wipePoints = []
+        isThemeHubOpen = false
+        authErrorMessage = nil
+        failedUnlockAttempts = 0
+        isEngaged = false
+        onEngageChanged?(false)
+    }
+
+    public func toggle() {
+        if isEngaged {
+            disengage()
+        } else {
+            engage()
+        }
+    }
+
+    /// 生物识别或系统密码鉴权成功后立即解除幕帘。
+    public func completeAuthenticatedUnlock() {
+        disengage()
+    }
+
+    /// 记录一次鉴权失败；连续失败达阈值时自动升级真实系统锁屏防试探。
+    public func recordFailedUnlockAttempt(reason: String? = nil) {
+        failedUnlockAttempts += 1
+        if failedUnlockAttempts >= maxFailedUnlocksBeforeEscalation, let escalate = onEscalateToSystemLock {
+            disengage()
+            escalate()
+        } else {
+            let left = max(0, maxFailedUnlocksBeforeEscalation - failedUnlockAttempts)
+            let prefix = reason ?? "身份验证未通过"
+            authErrorMessage = "\(prefix)（剩余 \(left) 次尝试，超限将自动系统锁屏）"
+        }
+    }
+
+    /// 通过宿主 Touch ID / 密码鉴权后解除幕帘；连续失败达阈值时自动升级真实系统锁屏。
+    public func requestUnlock() async {
+        authErrorMessage = nil
+        guard let authenticate = onAuthenticateUnlock else {
+            disengage()
+            return
+        }
+        let ok = await authenticate()
+        if ok {
+            completeAuthenticatedUnlock()
+        } else {
+            recordFailedUnlockAttempt()
+        }
+    }
+
+    /// 记录一次指尖擦雾点并重置自动复雾计时器。
+    public func appendWipePoint(normalizedX: Double, normalizedY: Double, radius: Double = 78) {
+        let clampedX = max(0, min(1, normalizedX))
+        let clampedY = max(0, min(1, normalizedY))
+        if let last = wipePoints.last {
+            let dx = (clampedX - last.x) * 1440
+            let dy = (clampedY - last.y) * 900
+            if hypot(dx, dy) < 26 { return }
+        }
+        if wipePoints.count >= 28 {
+            wipePoints.removeFirst(wipePoints.count - 27)
+        }
+        wipePoints.append(FogWipePoint(x: clampedX, y: clampedY, radius: radius))
+        scheduleAutoRecondense()
+    }
+
+    /// 立即重新凝结清除所有擦痕。
+    public func clearWipes() {
+        healTask?.cancel()
+        healTask = nil
+        wipePoints = []
+    }
+
+    private func scheduleAutoRecondense() {
+        healTask?.cancel()
+        let delay = autoHealNanoseconds
+        healTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled else { return }
+            self?.wipePoints = []
+        }
+    }
+}

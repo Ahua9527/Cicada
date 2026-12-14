@@ -44,7 +44,7 @@ final class SentinelNotifierRequestHandler {
         }
     }
 
-    private func payload(from request: SentinelNotifyRequest) -> NotchDropNotificationPayload? {
+    private func payload(from request: SentinelNotifyRequest) -> NotchNotificationPayload? {
         let title = request.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard request.version == 1,
               request.style == "dynamic_island",
@@ -52,7 +52,7 @@ final class SentinelNotifierRequestHandler {
         else { return nil }
 
         let message = request.message?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return NotchDropNotificationPayload(
+        return NotchNotificationPayload(
             level: .from(rawValue: request.level),
             title: title,
             message: message?.isEmpty == true ? nil : message,
@@ -89,7 +89,7 @@ final class SentinelNotifierServer {
     init(
         socketPath: String = CicadaSentinelPaths.notifierSocketPath(),
         handlerProvider: @escaping @MainActor () -> SentinelNotifierRequestHandler = {
-            SentinelNotifierRequestHandler(renderer: NotchDropCoordinator.shared)
+            SentinelNotifierRequestHandler(renderer: NotchNotificationCoordinator.shared)
         }
     ) {
         self.socketPath = socketPath

@@ -9,11 +9,12 @@
 /* Begin PBXBuildFile section */
 		60A000012E2F000000000001 /* XCTest.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 60A000012E2F000000000003 /* XCTest.framework */; };
 		50D001242DE0F18200BB8467 /* ColorfulX in Frameworks */ = {isa = PBXBuildFile; productRef = 50D001232DE0F18200BB8467 /* ColorfulX */; };
-		50D002042DE1000000BB8467 /* Pow in Frameworks */ = {isa = PBXBuildFile; productRef = 50D002032DE1000000BB8467 /* Pow */; };
-		50D002062DE1000000BB8467 /* Collections in Frameworks */ = {isa = PBXBuildFile; productRef = 50D002052DE1000000BB8467 /* Collections */; };
 		50D002082DE1000000BB8467 /* LaunchAtLogin in Frameworks */ = {isa = PBXBuildFile; productRef = 50D002072DE1000000BB8467 /* LaunchAtLogin */; };
 		50D0FD7E2DE0EEAE00BB8467 /* SkyLightWindow in Frameworks */ = {isa = PBXBuildFile; productRef = 50D0FD7D2DE0EEAE00BB8467 /* SkyLightWindow */; };
 		50D0AA042DE2000000BB8467 /* CicadaUI in Frameworks */ = {isa = PBXBuildFile; productRef = 50D0AA032DE2000000BB8467 /* CicadaUI */; };
+		50D0PF032DE3000000BB8467 /* PermissionFlow in Frameworks */ = {isa = PBXBuildFile; productRef = 50D0PF022DE3000000BB8467 /* PermissionFlow */; };
+		50D0PF052DE3000000BB8467 /* SystemSettingsKit in Frameworks */ = {isa = PBXBuildFile; productRef = 50D0PF042DE3000000BB8467 /* SystemSettingsKit */; };
+		50D0PF072DE3000000BB8467 /* PermissionFlowCameraStatus in Frameworks */ = {isa = PBXBuildFile; productRef = 50D0PF062DE3000000BB8467 /* PermissionFlowCameraStatus */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -73,10 +74,11 @@
 			files = (
 				50D0FD7E2DE0EEAE00BB8467 /* SkyLightWindow in Frameworks */,
 				50D001242DE0F18200BB8467 /* ColorfulX in Frameworks */,
-				50D002042DE1000000BB8467 /* Pow in Frameworks */,
-				50D002062DE1000000BB8467 /* Collections in Frameworks */,
 				50D002082DE1000000BB8467 /* LaunchAtLogin in Frameworks */,
 				50D0AA042DE2000000BB8467 /* CicadaUI in Frameworks */,
+				50D0PF032DE3000000BB8467 /* PermissionFlow in Frameworks */,
+				50D0PF052DE3000000BB8467 /* SystemSettingsKit in Frameworks */,
+				50D0PF072DE3000000BB8467 /* PermissionFlowCameraStatus in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -146,10 +148,11 @@
 			packageProductDependencies = (
 				50D0FD7D2DE0EEAE00BB8467 /* SkyLightWindow */,
 				50D001232DE0F18200BB8467 /* ColorfulX */,
-				50D002032DE1000000BB8467 /* Pow */,
-				50D002052DE1000000BB8467 /* Collections */,
 				50D002072DE1000000BB8467 /* LaunchAtLogin */,
 				50D0AA032DE2000000BB8467 /* CicadaUI */,
+				50D0PF022DE3000000BB8467 /* PermissionFlow */,
+				50D0PF042DE3000000BB8467 /* SystemSettingsKit */,
+				50D0PF062DE3000000BB8467 /* PermissionFlowCameraStatus */,
 			);
 			productName = Sentry;
 			productReference = 50D0FD622DE0ED6000BB8467 /* Cicada.app */;
@@ -186,10 +189,9 @@
 			packageReferences = (
 				50D0FD7C2DE0EEAE00BB8467 /* XCRemoteSwiftPackageReference "SkyLightWindow" */,
 				50D001222DE0F18200BB8467 /* XCRemoteSwiftPackageReference "ColorfulX" */,
-				50D002002DE1000000BB8467 /* XCRemoteSwiftPackageReference "Pow" */,
-				50D002012DE1000000BB8467 /* XCRemoteSwiftPackageReference "swift-collections" */,
 				50D002022DE1000000BB8467 /* XCRemoteSwiftPackageReference "LaunchAtLogin-Modern" */,
 				50D0AA012DE2000000BB8467 /* XCLocalSwiftPackageReference "CicadaSwift" */,
+				50D0PF012DE3000000BB8467 /* XCRemoteSwiftPackageReference "PermissionFlow" */,
 			);
 			preferredProjectObjectVersion = 77;
 			projectDirPath = "";
@@ -539,14 +541,6 @@
 				minimumVersion = 1.1.0;
 			};
 		};
-		50D002002DE1000000BB8467 /* XCRemoteSwiftPackageReference "Pow" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/EmergeTools/Pow";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 1.0.6;
-			};
-		};
 		50D0FD7C2DE0EEAE00BB8467 /* XCRemoteSwiftPackageReference "SkyLightWindow" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/Lakr233/SkyLightWindow";
@@ -555,12 +549,12 @@
 				minimumVersion = 1.0.0;
 			};
 		};
-		50D002012DE1000000BB8467 /* XCRemoteSwiftPackageReference "swift-collections" */ = {
+		50D0PF012DE3000000BB8467 /* XCRemoteSwiftPackageReference "PermissionFlow" */ = {
 			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/apple/swift-collections.git";
+			repositoryURL = "https://github.com/jaywcjlove/PermissionFlow";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 1.3.0;
+				minimumVersion = 2.9.1;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
@@ -571,20 +565,10 @@
 			package = 50D001222DE0F18200BB8467 /* XCRemoteSwiftPackageReference "ColorfulX" */;
 			productName = ColorfulX;
 		};
-		50D002052DE1000000BB8467 /* Collections */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 50D002012DE1000000BB8467 /* XCRemoteSwiftPackageReference "swift-collections" */;
-			productName = Collections;
-		};
 		50D002072DE1000000BB8467 /* LaunchAtLogin */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 50D002022DE1000000BB8467 /* XCRemoteSwiftPackageReference "LaunchAtLogin-Modern" */;
 			productName = LaunchAtLogin;
-		};
-		50D002032DE1000000BB8467 /* Pow */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 50D002002DE1000000BB8467 /* XCRemoteSwiftPackageReference "Pow" */;
-			productName = Pow;
 		};
 		50D0FD7D2DE0EEAE00BB8467 /* SkyLightWindow */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -595,6 +579,21 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 50D0AA012DE2000000BB8467 /* XCLocalSwiftPackageReference "CicadaSwift" */;
 			productName = CicadaUI;
+		};
+		50D0PF022DE3000000BB8467 /* PermissionFlow */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 50D0PF012DE3000000BB8467 /* XCRemoteSwiftPackageReference "PermissionFlow" */;
+			productName = PermissionFlow;
+		};
+		50D0PF042DE3000000BB8467 /* SystemSettingsKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 50D0PF012DE3000000BB8467 /* XCRemoteSwiftPackageReference "PermissionFlow" */;
+			productName = SystemSettingsKit;
+		};
+		50D0PF062DE3000000BB8467 /* PermissionFlowCameraStatus */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 50D0PF012DE3000000BB8467 /* XCRemoteSwiftPackageReference "PermissionFlow" */;
+			productName = PermissionFlowCameraStatus;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

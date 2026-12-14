@@ -1,0 +1,494 @@
+import CicadaCore
+import CicadaIPC
+import Darwin
+import Foundation
+
+/// 本机已授权远程控制端记录（映射真实 `ClientGrant` 与配对状态，用于配对页列表与单端撤销）。
+public struct AuthorizedClientRecord: Identifiable, Codable, Equatable, Sendable {
+    public enum ClientKind: String, Codable, Sendable {
+        case ios
+        case mcp
+    }
+
+    public let id: String
+    public let name: String
+    public let kind: ClientKind
+    public let scopeSummary: String
+    public let publicKeyFingerprint: String
+    public let expiresAt: Date?
+
+    public init(
+        id: String,
+        name: String,
+        kind: ClientKind,
+        scopeSummary: String,
+        publicKeyFingerprint: String,
+        expiresAt: Date? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.scopeSummary = scopeSummary
+        self.publicKeyFingerprint = publicKeyFingerprint
+        self.expiresAt = expiresAt
+    }
+
+    public static func fromGrant(_ grant: ClientGrant) -> AuthorizedClientRecord {
+        let lowerName = grant.name.lowercased()
+        let kind: ClientKind = (lowerName.contains("mcp") || lowerName.contains("agent") || lowerName.contains("cli")) ? .mcp : .ios
+        let expiresDate = Date(timeIntervalSince1970: Double(grant.expiresAt) / 1000.0)
+        let daysLeft = max(0, Int(ceil(expiresDate.timeIntervalSinceNow / 86_400.0)))
+        let hasTest = grant.allowedCommands.contains("test_run_start")
+        let hasShield = grant.allowedCommands.contains("privacy_shield_enable")
+        var tags: [String] = []
+        if hasShield { tags.append("隐私幕帘") }
+        if hasTest { tags.append("Headless Test") }
+        if tags.isEmpty { tags.append("\(grant.allowedCommands.count) 项指令") }
+        tags.append("剩余 \(daysLeft) 天")
+
+        return AuthorizedClientRecord(
+            id: grant.grantId,
+            name: grant.name,
+            kind: kind,
+            scopeSummary: tags.joined(separator: " · "),
+            publicKeyFingerprint: grant.tokenPreview,
+            expiresAt: expiresDate
+        )
+    }
+}
+
+/// 本机离开保护三档模式。
+public enum AwayProtectionMode: String, CaseIterable, Identifiable, Sendable {
+    /// 常亮待命（不拉起遮挡）
+    case awake
+    /// 透光白纱 / Privacy Shield（保持 WindowServer 与 GUI 测试活跃）
+    case privacyShield
+    /// 系统锁屏警戒态（SkyLight 覆层）
+    case systemLock
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .awake: return "常亮"
+        case .privacyShield: return "白纱幕帘"
+        case .systemLock: return "系统锁屏"
+        }
+    }
+}
+
+private struct DaemonRuntimeFileSnapshot: Decodable {
+    let connectionState: String?
+    let lastRttMs: Int?
+    let publicKeyFingerprint: String?
+}
+
+/// macOS 本机画廊控制仪聚合状态（仅管理本机，严禁列举或控制其他 Mac）。
+@MainActor
+public final class LocalInstrumentModel: ObservableObject {
+    /// 防休眠租约滑块比例（0.0...1.0，对应 30 分钟 ~ 4 小时）。
+    @Published public var leaseFraction: Double = 0.57
+    /// 本地是否允许 Headless Test 的固定 Profile（与 `LocalPolicyStore` 同步）。
+    @Published public var swiftpmEnabled: Bool = true
+    @Published public var xcodebuildEnabled: Bool = false
+    /// Headless Test 目标仓库目录（留空则使用默认工作区）。
+    @Published public var testWorkspacePath: String = ""
+    /// 局域网 Bonjour (`_cicada._tcp`) 广播开关（仅公开指纹，绝不自动授权）。
+    @Published public var bonjourEnabled: Bool = true
+    /// 一次性 6 位配对短码。
+    @Published public private(set) var pairingCode: String
+    /// 本机 Ed25519 公钥指纹短预览（供界面展示）。
+    @Published public private(set) var publicKeyFingerprint: String = "未初始化"
+    /// 本机 Ed25519 公钥完整 SHA-256 hex 指纹（供二维码钉扎校验）。
+    @Published public private(set) var fullPublicKeyFingerprint: String = ""
+    /// 已授权访问本机的远程客户端（实时同步自 `ClientGrantStore` / daemon）。
+    @Published public private(set) var authorizedClients: [AuthorizedClientRecord]
+    /// 等待本机用户显式点击确认的配对请求。
+    @Published public private(set) var pendingPairingRequests: [PendingPairingRequest] = []
+    /// 来自 daemon-runtime 的真实 Relay 连接状态与实测 RTT。
+    @Published public private(set) var daemonConnectionState: String = "idle"
+    @Published public private(set) var relayRttMs: Int?
+    /// 最近 12 次真实测得的 Relay RTT 历史（毫秒），供转发页曲线展示。
+    @Published public private(set) var rttHistory: [Int] = []
+    /// LAN 直连监听端口（若 Bonjour 服务正在运行）。
+    @Published public private(set) var localControlPort: UInt16?
+    /// daemon 中是否已激活当前配对码（避免仅前端生成未注册导致扫码 403）。
+    @Published public private(set) var hasActiveDaemonChallenge: Bool = false
+    /// 当前真实运行中的工作会话剩余秒数（0 表示当前未处于定时租约中）。
+    @Published public private(set) var activeLeaseRemainingSeconds: Int = 0
+    /// 一次性操作反馈微提示。
+    @Published public var toastMessage: String?
+
+    private let policyStore: LocalPolicyStore?
+    private let grantStore: ClientGrantStore?
+    private let identityStore: RelayIdentityStore?
+    private let daemonClient: UdsDaemonControlClient?
+    private let daemonStatePath: String?
+    private let lanAddressProvider: () -> String?
+
+    public init(
+        pairingCode: String? = nil,
+        authorizedClients: [AuthorizedClientRecord]? = nil,
+        policyStore: LocalPolicyStore? = nil,
+        grantStore: ClientGrantStore? = nil,
+        identityStore: RelayIdentityStore? = nil,
+        daemonClient: UdsDaemonControlClient? = nil,
+        daemonStatePath: String? = nil,
+        lanAddressProvider: @escaping () -> String? = LocalInstrumentModel.resolveLocalLANIPv4
+    ) {
+        self.policyStore = policyStore
+        self.grantStore = grantStore
+        self.identityStore = identityStore
+        self.daemonClient = daemonClient
+        self.daemonStatePath = daemonStatePath
+        self.lanAddressProvider = lanAddressProvider
+        self.pairingCode = pairingCode ?? Self.generatePairingCode()
+        self.authorizedClients = authorizedClients ?? []
+
+        if let policyStore {
+            applyPolicy(policyStore.load())
+        }
+        if let identityStore, let identity = try? identityStore.load() {
+            self.fullPublicKeyFingerprint = identity.publicKeyFingerprint
+            self.publicKeyFingerprint = identity.shortPublicKeyFingerprint
+        }
+        if authorizedClients == nil, let grantStore, let active = try? grantStore.activeGrants() {
+            self.authorizedClients = active.map(AuthorizedClientRecord.fromGrant)
+        }
+    }
+
+    public static func live() -> LocalInstrumentModel {
+        let model = LocalInstrumentModel(
+            policyStore: LocalPolicyStore(),
+            grantStore: ClientGrantStore(),
+            identityStore: RelayIdentityStore(),
+            daemonClient: UdsDaemonControlClient(),
+            daemonStatePath: RuntimePaths.daemonStatePath
+        )
+        return model
+    }
+
+    /// 刷新真实本机状态：Relay 连通性与 RTT、Ed25519 指纹、策略、已授权列表与待审批配对请求。
+    public func refreshFromHost(deviceId: String? = nil) {
+        if let identityStore {
+            if let identity = (try? identityStore.load()) ?? (deviceId.flatMap { try? identityStore.loadOrCreate(identityId: $0) }) {
+                fullPublicKeyFingerprint = identity.publicKeyFingerprint
+                publicKeyFingerprint = identity.shortPublicKeyFingerprint
+            }
+        }
+
+        if let daemonStatePath,
+           let data = try? Data(contentsOf: URL(fileURLWithPath: daemonStatePath)),
+           let runtime = try? JSONDecoder().decode(DaemonRuntimeFileSnapshot.self, from: data)
+        {
+            daemonConnectionState = runtime.connectionState ?? "idle"
+            relayRttMs = runtime.lastRttMs
+            if daemonConnectionState == "connected", let rtt = runtime.lastRttMs, rtt > 0 {
+                rttHistory.append(rtt)
+                if rttHistory.count > 12 {
+                    rttHistory.removeFirst(rttHistory.count - 12)
+                }
+            }
+            if fullPublicKeyFingerprint.isEmpty, let fp = runtime.publicKeyFingerprint, fp.count >= 8 {
+                fullPublicKeyFingerprint = fp
+                publicKeyFingerprint = "\(fp.prefix(4))…\(fp.suffix(4))"
+            }
+        }
+
+        if let daemonClient {
+            if let policyResp = try? daemonClient.localPolicyGet(), policyResp.ok {
+                if let policy = policyResp.localPolicy {
+                    applyPolicy(policy)
+                }
+                localControlPort = policyResp.localControlPort
+            } else if let policyStore {
+                applyPolicy(policyStore.load())
+            }
+
+            if let grantsResp = try? daemonClient.grantList(),
+               grantsResp.ok,
+               let grants = grantsResp.clientGrants
+            {
+                authorizedClients = grants.filter(\.active).map(AuthorizedClientRecord.fromGrant)
+            } else if let grantStore, let active = try? grantStore.activeGrants() {
+                authorizedClients = active.map(AuthorizedClientRecord.fromGrant)
+            }
+
+            if let pendingResp = try? daemonClient.pairingPendingList(),
+               pendingResp.ok
+            {
+                if let pending = pendingResp.pendingPairingRequests {
+                    pendingPairingRequests = pending
+                }
+                if let activeCode = pendingResp.pairingCode, !activeCode.isEmpty {
+                    pairingCode = activeCode
+                    hasActiveDaemonChallenge = true
+                } else {
+                    hasActiveDaemonChallenge = false
+                }
+                if let port = pendingResp.localControlPort {
+                    localControlPort = port
+                }
+            }
+
+            if let wsResp = try? daemonClient.workSessionStatus(), wsResp.ok {
+                activeLeaseRemainingSeconds = max(0, wsResp.workSessionRemainingSeconds ?? 0)
+            }
+        } else {
+            if let policyStore {
+                applyPolicy(policyStore.load())
+            }
+            if let grantStore, let active = try? grantStore.activeGrants() {
+                authorizedClients = active.map(AuthorizedClientRecord.fromGrant)
+            }
+        }
+    }
+
+    public var isRelayConnected: Bool {
+        daemonConnectionState == "connected"
+    }
+
+    public var isLocalDaemonReady: Bool {
+        localControlPort != nil
+    }
+
+    public var shortTestWorkspaceName: String {
+        let trimmed = testWorkspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "默认仓库" }
+        return URL(fileURLWithPath: trimmed).lastPathComponent
+    }
+
+    /// 将当前界面开关与租约时长持久化到 `LocalPolicyStore` 并同步通知 daemon（启停 Bonjour / 生效测试白名单）。
+    public func persistLocalPolicy() {
+        let existing = policyStore?.load() ?? LocalPolicy()
+        let trimmedWorkspace = testWorkspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let workspaceOpt: String? = trimmedWorkspace.isEmpty ? nil : trimmedWorkspace
+        let updatedProfiles = existing.testProfiles.map { profile in
+            LocalTestProfileConfig(
+                id: profile.id,
+                kind: profile.kind,
+                enabled: profile.kind == HeadlessTestProfile.swiftpm ? swiftpmEnabled : xcodebuildEnabled,
+                workspacePath: workspaceOpt,
+                packageSubpath: profile.packageSubpath,
+                projectSubpath: profile.projectSubpath,
+                scheme: profile.scheme,
+                destination: profile.destination
+            )
+        }
+        let policy = LocalPolicy(
+            bonjourEnabled: bonjourEnabled,
+            swiftpmEnabled: swiftpmEnabled,
+            xcodebuildEnabled: xcodebuildEnabled,
+            defaultLeaseMinutes: leaseMinutes,
+            autoLockOnLeaseExpiry: existing.autoLockOnLeaseExpiry,
+            defaultWorkspacePath: workspaceOpt,
+            testProfiles: updatedProfiles
+        )
+        try? policyStore?.save(policy)
+        if let resp = try? daemonClient?.localPolicySet(policy), resp.ok {
+            localControlPort = resp.localControlPort
+        }
+    }
+
+    public func updateTestWorkspacePath(_ path: String) {
+        testWorkspacePath = path
+        persistLocalPolicy()
+        toastMessage = "已切换测试仓库：\(shortTestWorkspaceName)"
+    }
+
+    /// 根据租约滑块换算总分钟数（30 ~ 240 分钟）。
+    public var leaseMinutes: Int {
+        let clamped = max(0, min(1, leaseFraction))
+        return Int((30.0 + clamped * 210.0).rounded())
+    }
+
+    /// 格式化为等宽时间读数 `HH:mm`（存在活跃倒计时租约时优先展示真实剩余时长）。
+    public var formattedLeaseDuration: String {
+        let totalMinutes: Int
+        if activeLeaseRemainingSeconds > 0 {
+            totalMinutes = max(1, Int(ceil(Double(activeLeaseRemainingSeconds) / 60.0)))
+        } else {
+            totalMinutes = leaseMinutes
+        }
+        return String(format: "%02d:%02d", totalMinutes / 60, totalMinutes % 60)
+    }
+
+    /// 持久化默认租约并驱动 daemon 真正启动/刷新带到期释放计时器的工作会话。
+    public func commitWorkSessionLease() {
+        persistLocalPolicy()
+        if let resp = try? daemonClient?.workSessionStart(leaseMinutes: leaseMinutes), resp.ok {
+            activeLeaseRemainingSeconds = max(0, resp.workSessionRemainingSeconds ?? leaseMinutes * 60)
+            toastMessage = "已刷新防休眠工作会话租约（\(formattedLeaseDuration)，到期自动释放）"
+        } else {
+            toastMessage = "已保存默认防休眠租约：\(formattedLeaseDuration)"
+        }
+    }
+
+    /// 刷新一次性 6 位配对短码（优先在 daemon 中激活 3 分钟真实一次性挑战）。
+    public func rotatePairingCode() {
+        if let resp = try? daemonClient?.pairingChallengeCreate(),
+           resp.ok,
+           let code = resp.pairingCode
+        {
+            pairingCode = code
+            hasActiveDaemonChallenge = true
+            localControlPort = resp.localControlPort ?? localControlPort
+            toastMessage = "已激活新的 6 位一次性配对码（3 分钟有效）"
+            return
+        }
+        hasActiveDaemonChallenge = false
+        pairingCode = Self.generatePairingCode()
+        toastMessage = "未检测到 cicada-agent 后台服务，配对码尚未激活"
+    }
+
+    /// 打开配对页时确保 daemon 中已有真实生效的一次性挑战，避免扫码遇到 403。
+    public func ensurePairingChallenge() {
+        guard !hasActiveDaemonChallenge else { return }
+        if let resp = try? daemonClient?.pairingChallengeCreate(),
+           resp.ok,
+           let code = resp.pairingCode
+        {
+            pairingCode = code
+            hasActiveDaemonChallenge = true
+            localControlPort = resp.localControlPort ?? localControlPort
+        }
+    }
+
+    /// 切换真实防合盖/防休眠电源断言（通过 daemon IPC 驱动原生断言与 SleepHold 租约）。
+    @discardableResult
+    public func setLidSleepPrevention(enabled: Bool) -> Bool {
+        guard let daemonClient else {
+            toastMessage = "未连接到 cicada-agent 后台服务"
+            return false
+        }
+        do {
+            let resp = enabled ? try daemonClient.powerAssertionStart() : try daemonClient.powerAssertionStop()
+            if resp.ok {
+                toastMessage = enabled ? "已开启防合盖防休眠保护" : "已关闭防合盖保护，恢复系统休眠"
+                return true
+            }
+            toastMessage = resp.error ?? "切换防合盖失败"
+            return false
+        } catch {
+            toastMessage = "无法连接 cicada-agent：\(error)"
+            return false
+        }
+    }
+
+    /// 批准一条等待确认的远程配对请求（支持按本机勾选的能力域最小权限签发）。
+    public func approvePendingPairing(requestId: String, scopes: [ControlScope]? = nil) {
+        if let resp = try? daemonClient?.pairingApprove(requestId: requestId, scopes: scopes), resp.ok {
+            if let grant = resp.clientGrant {
+                approveClient(AuthorizedClientRecord.fromGrant(grant))
+            }
+            pendingPairingRequests.removeAll { $0.requestId == requestId }
+            return
+        }
+        toastMessage = "确认配对失败：请确认 cicada-agent 后台服务正在运行"
+    }
+
+    /// 拒绝一条等待确认的远程配对请求。
+    public func rejectPendingPairing(requestId: String) {
+        _ = try? daemonClient?.pairingReject(requestId: requestId)
+        pendingPairingRequests.removeAll { $0.requestId == requestId }
+        toastMessage = "已拒绝该配对请求"
+    }
+
+    /// 撤销指定远程客户端对本机的访问授权（同步通知 daemon 与 Relay 立即失效）。
+    public func revokeClient(id: String) {
+        let removedName = authorizedClients.first(where: { $0.id == id })?.name
+        if let daemonClient, let resp = try? daemonClient.grantRevoke(grantId: id), resp.ok {
+            authorizedClients.removeAll { $0.id == id }
+            toastMessage = removedName.map { "已撤销 \($0) 权限" } ?? "已撤销权限"
+            return
+        }
+        if let grantStore {
+            _ = try? grantStore.revoke(grantId: id)
+        }
+        if let removedName {
+            authorizedClients.removeAll { $0.id == id }
+            toastMessage = "已撤销 \(removedName) 权限"
+        }
+    }
+
+    /// 添加经过本机确认的远程客户端。
+    public func approveClient(_ record: AuthorizedClientRecord) {
+        authorizedClients.removeAll { $0.id == record.id }
+        authorizedClients.insert(record, at: 0)
+        toastMessage = "已授权 \(record.name)"
+    }
+
+    /// 供二维码载荷编码的只读配对发现 URI（包含本机标识、一次性码、真实局域网 IP 与公钥指纹，不含私钥）。
+    public func pairingQRPayload(deviceId: String, relayURL: String) -> String {
+        let cleanCode = pairingCode.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "·", with: "")
+        let fp = fullPublicKeyFingerprint.isEmpty ? publicKeyFingerprint : fullPublicKeyFingerprint
+        let hostName = (Host.current().localizedName ?? "Mac")
+            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Mac"
+        let modelTag = MacHardwareProfile.current.pairingModelTag
+        var uri = "cicada://pair?device=\(deviceId)&name=\(hostName)&model=\(modelTag)&code=\(cleanCode)&fp=\(fp)&relay=\(relayURL)"
+        if let port = localControlPort, port > 0, let lanHost = lanAddressProvider(), !lanHost.isEmpty {
+            uri += "&lan=http://\(lanHost):\(port)"
+        }
+        return uri
+    }
+
+    /// 枚举本机活动非回环 IPv4 局域网地址（优先 `en0`/`en1`，严禁返回 `127.0.0.1` 或链路本地 `169.254.*`）。
+    nonisolated public static func resolveLocalLANIPv4() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+
+        var preferred: [(priority: Int, ip: String)] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET)
+            else { continue }
+
+            var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let result = getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &hostBuffer,
+                socklen_t(hostBuffer.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard result == 0 else { continue }
+            let ip = String(cString: hostBuffer)
+            guard !ip.hasPrefix("127."), !ip.hasPrefix("169.254.") else { continue }
+
+            let name = String(cString: current.pointee.ifa_name)
+            let priority: Int
+            if name == "en0" { priority = 0 }
+            else if name == "en1" { priority = 1 }
+            else if name.hasPrefix("en") { priority = 2 }
+            else if name.hasPrefix("utun") { priority = 3 }
+            else { priority = 4 }
+            preferred.append((priority, ip))
+        }
+        return preferred.sorted { $0.priority < $1.priority }.first?.ip
+    }
+
+    public static func generatePairingCode() -> String {
+        let a = Int.random(in: 100 ... 999)
+        let b = Int.random(in: 100 ... 999)
+        return "\(a) · \(b)"
+    }
+
+    private func applyPolicy(_ policy: LocalPolicy) {
+        bonjourEnabled = policy.bonjourEnabled
+        swiftpmEnabled = policy.swiftpmEnabled
+        xcodebuildEnabled = policy.xcodebuildEnabled
+        leaseFraction = Double(policy.defaultLeaseMinutes - 30) / 210.0
+        if let ws = policy.testProfiles.compactMap(\.workspacePath).first(where: { !$0.isEmpty }) {
+            testWorkspacePath = ws
+        }
+    }
+}

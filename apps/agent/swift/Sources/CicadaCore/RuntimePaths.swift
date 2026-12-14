@@ -23,8 +23,9 @@ public enum RuntimePaths {
     public static let legacySentinelAppName = "Sentry.app"
 
     public static let configPath = cicadaHome + "/config.json"
+    public static let localPolicyPath = cicadaHome + "/local-policy.json"
     public static let agentIdentityPath = cicadaHome + "/agent.identity.json"
-    public static let shortcutGrantPath = cicadaHome + "/shortcut-grants.json"
+    public static let clientGrantPath = cicadaHome + "/client-grants.json"
     public static let notifierSocketPath = runDir + "/notifier.sock"
     public static let daemonSocketPath = runDir + "/daemon.sock"
     public static let sentinelSocketPath = runDir + "/sentinel.sock"
@@ -38,7 +39,16 @@ public enum RuntimePaths {
     public static let daemonBinaryPath = bundledDaemonHelperPath
     public static let sleepHoldStagingBinaryPath = bundledSleepHoldHelperPath
     public static let sleepHoldSocketPath = runDir + "/sleephold.sock"
+    public static let systemSleepHoldSocketPath = "/var/tmp/cicada-sleephold.sock"
     public static let sleepHoldBinaryPath = bundledSleepHoldHelperPath
+
+    /// 优先选择 SMAppService.daemon 创建的系统级 socket，不存在时兼容回退到旧版 ~/.cicada/run/sleephold.sock。
+    public static func resolvedSleepHoldSocketPath(fileManager: FileManager = .default) -> String {
+        if fileManager.fileExists(atPath: systemSleepHoldSocketPath) {
+            return systemSleepHoldSocketPath
+        }
+        return sleepHoldSocketPath
+    }
 
     public static let daemonLabel = "com.cicada.agent"
     public static let sentinelLabel = "com.cicada.sentinel"

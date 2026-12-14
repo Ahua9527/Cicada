@@ -25,16 +25,15 @@ public protocol SentinelAppManaging {
 }
 
 public protocol DaemonControlClienting {
-    func shortcutGrantCreate(name: String, commands: [String], ttlMs: Int64) throws -> DaemonControlResponse
-    func shortcutGrantList() throws -> DaemonControlResponse
-    func shortcutGrantRevoke(grantId: String) throws -> DaemonControlResponse
+    func grantCreate(name: String, commands: [String], ttlMs: Int64) throws -> DaemonControlResponse
+    func grantList() throws -> DaemonControlResponse
+    func grantRevoke(grantId: String) throws -> DaemonControlResponse
     func powerAssertionStart() throws -> DaemonControlResponse
     func powerAssertionStop() throws -> DaemonControlResponse
     func sentryStart() throws -> DaemonControlResponse
     func sentryStop() throws -> DaemonControlResponse
     func sentryStatus() throws -> DaemonControlResponse
     func sentryUnlock() throws -> DaemonControlResponse
-    func sentryOpen() throws -> DaemonControlResponse
 }
 
 public protocol LocalCommandExecuting {
@@ -133,8 +132,8 @@ public final class CicadaCLI {
             return handleRestart()
         case let .status(args):
             return handleStatus(args)
-        case let .shortcut(args):
-            return handleShortcut(args)
+        case let .grant(args):
+            return handleGrant(args)
         case let .run(args):
             return handleRun(args)
         case let .advanced(args):
@@ -153,7 +152,7 @@ public final class CicadaCLI {
         Typical flow:
           cicada setup --relay-url https://relay.example.com
           cicada start
-          cicada shortcut create
+          cicada grant create
           cicada status
           cicada run ping
 
@@ -163,7 +162,7 @@ public final class CicadaCLI {
           cicada stop
           cicada restart
           cicada status [--json]
-          cicada shortcut create|list|revoke
+          cicada grant create|list|revoke
           cicada run <command>
 
         Troubleshooting:
@@ -222,9 +221,9 @@ public final class CicadaCLI {
 
     private func handleStart() -> CLIResult {
         do {
-            _ = try configStore.load()
+            _ = try configStore.initializeLocalDefaultIfNeeded()
         } catch {
-            return .failure("缺少有效配置。请先运行: cicada setup --relay-url <url>")
+            return .failure("初始化默认配置失败: \(error)")
         }
 
         do {
@@ -240,7 +239,7 @@ public final class CicadaCLI {
             }
             try sentinelAppManager.start()
 
-            return .success("Cicada 已启动。\n下一步: cicada shortcut create")
+            return .success("Cicada 已启动。\n下一步: cicada grant create")
         } catch {
             return .failure("start 失败: \(error)")
         }
@@ -285,7 +284,6 @@ public final class CicadaCLI {
             "Sentinel: \(runningText(sentinel))",
             "SleepHold: \(runningText(sleepHold)) \(sleepHold["powerStatus"] as? String ?? "unknown")",
             "Runtime: \(runtime["connectionState"] as? String ?? "unknown")",
-            "Bluetooth: \(native["bluetooth"] as? String ?? "unknown")",
             "Accessibility: \(boolText(native["accessibilityTrusted"] as? Bool))",
             "No-sleep: \(boolText(native["noSleepAssertionActive"] as? Bool))",
         ]
@@ -297,62 +295,62 @@ public final class CicadaCLI {
         return .success(lines.joined(separator: "\n"))
     }
 
-    private func handleShortcut(_ args: [String]) -> CLIResult {
+    private func handleGrant(_ args: [String]) -> CLIResult {
         guard let action = args.first else {
-            return .failure("用法: cicada shortcut create|list|revoke")
+            return .failure("用法: cicada grant create|list|revoke")
         }
 
         switch action {
         case "create":
-            return handleShortcutCreate(Array(args.dropFirst()))
+            return handleGrantCreate(Array(args.dropFirst()))
         case "list":
-            return handleShortcutList()
+            return handleGrantList()
         case "revoke":
             guard args.count >= 2 else {
-                return .failure("用法: cicada shortcut revoke <id>")
+                return .failure("用法: cicada grant revoke <id>")
             }
-            return handleShortcutRevoke(args[1])
+            return handleGrantRevoke(args[1])
         default:
-            return .failure("用法: cicada shortcut create|list|revoke")
+            return .failure("用法: cicada grant create|list|revoke")
         }
     }
 
-    private func handleShortcutCreate(_ args: [String]) -> CLIResult {
+    private func handleGrantCreate(_ args: [String]) -> CLIResult {
         guard daemonManager.status().running else {
             return .failure("daemon 未运行。请先运行: cicada start")
         }
 
-        let parsed: ShortcutCreateArguments
+        let parsed: GrantCreateArguments
         do {
-            parsed = try CLIArgumentParser.shortcutCreate(args)
+            parsed = try CLIArgumentParser.grantCreate(args)
         } catch {
             return .failure(String(describing: error))
         }
 
         do {
-            let response = try daemonControlClient.shortcutGrantCreate(
+            let response = try daemonControlClient.grantCreate(
                 name: parsed.name,
                 commands: parsed.commands,
                 ttlMs: parsed.ttlMs
             )
-            guard response.ok, let token = response.shortcutToken, let grant = response.shortcutGrant else {
-                return .failure(response.error ?? "shortcut create 失败")
+            guard response.ok, let token = response.clientToken, let grant = response.clientGrant else {
+                return .failure(response.error ?? "grant create 失败")
             }
-            return .success(shortcutCreateText(token: token, grant: grant))
+            return .success(grantCreateText(token: token, grant: grant))
         } catch {
             return .failure("daemon 未运行或控制通道不可用。请先运行: cicada start")
         }
     }
 
-    private func handleShortcutList() -> CLIResult {
+    private func handleGrantList() -> CLIResult {
         do {
-            let response = try daemonControlClient.shortcutGrantList()
+            let response = try daemonControlClient.grantList()
             guard response.ok else {
-                return .failure(response.error ?? "shortcut list 失败")
+                return .failure(response.error ?? "grant list 失败")
             }
-            let grants = response.shortcutGrants ?? []
+            let grants = response.clientGrants ?? []
             if grants.isEmpty {
-                return .success("没有 Shortcuts token。")
+                return .success("没有已签发的客户端访问令牌。")
             }
             return .success(grants.map { "\($0.grantId)  \($0.name)  \($0.tokenPreview)  \($0.allowedCommands.joined(separator: ","))" }.joined(separator: "\n"))
         } catch {
@@ -360,13 +358,13 @@ public final class CicadaCLI {
         }
     }
 
-    private func handleShortcutRevoke(_ grantId: String) -> CLIResult {
+    private func handleGrantRevoke(_ grantId: String) -> CLIResult {
         do {
-            let response = try daemonControlClient.shortcutGrantRevoke(grantId: grantId)
+            let response = try daemonControlClient.grantRevoke(grantId: grantId)
             guard response.ok else {
-                return .failure(response.error ?? "shortcut revoke 失败")
+                return .failure(response.error ?? "grant revoke 失败")
             }
-            return .success("Shortcuts token 已撤销: \(grantId)")
+            return .success("客户端访问令牌已撤销: \(grantId)")
         } catch {
             return .failure("daemon 未运行或控制通道不可用。请先运行: cicada start")
         }
@@ -378,9 +376,9 @@ public final class CicadaCLI {
         }
         let params = Self.parseRunParams(Array(args.dropFirst()))
 
-        if command == RemoteCommand.caffeinate.rawValue || command == RemoteCommand.decaffeinate.rawValue {
+        if command == RemoteCommand.workSessionStart.rawValue || command == RemoteCommand.workSessionStop.rawValue {
             do {
-                let response = command == RemoteCommand.caffeinate.rawValue
+                let response = command == RemoteCommand.workSessionStart.rawValue
                     ? try daemonControlClient.powerAssertionStart()
                     : try daemonControlClient.powerAssertionStop()
                 let result = response.commandResult ?? CommandExecutionResult(
@@ -443,8 +441,6 @@ public final class CicadaCLI {
             return try daemonControlClient.sentryStatus()
         case .sentryUnlock:
             return try daemonControlClient.sentryUnlock()
-        case .sentryOpen:
-            return try daemonControlClient.sentryOpen()
         default:
             return try daemonControlClient.sentryStatus()
         }
@@ -627,10 +623,10 @@ public final class CicadaCLI {
         ]
     }
 
-    private func shortcutCreateText(token: String, grant: ShortcutGrant) -> String {
+    private func grantCreateText(token: String, grant: ClientGrant) -> String {
         let relayURL = (try? configStore.load().relayURL) ?? "https://relay.example.com"
         return """
-        Shortcuts token:
+        Capability token:
         \(token)
 
         Grant:
@@ -638,12 +634,12 @@ public final class CicadaCLI {
           commands: \(grant.allowedCommands.joined(separator: ","))
           token preview: \(grant.tokenPreview)
 
-        iOS Shortcuts:
-          URL: \(relayURL)/v1/shortcuts/command
+        Unified Control API:
+          URL: \(relayURL)/v1/control/command
           Method: POST
           Header: Authorization: Bearer \(token)
           Header: Content-Type: application/json
-          Body: {"device_id":"\(grant.deviceId)","command":"ping","request_id":"shortcut-ping"}
+          Body: {"device_id":"\(grant.deviceId)","command":"ping","request_id":"cli-ping"}
         """
     }
 

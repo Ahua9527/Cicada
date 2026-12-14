@@ -36,17 +36,17 @@ struct HoldConfirmationCopy {
 }
 
 extension HoldConfirmationCopy {
-    /// 清空托盘（默认）：沿用既有文案。
-    static let clearTray = HoldConfirmationCopy(
-        title: String(localized: "清空 NotchDrop 托盘？", bundle: .module),
+    /// 敏感操作（默认）：通用不可撤销操作确认文案。
+    static let destructiveAction = HoldConfirmationCopy(
+        title: String(localized: "确认执行此操作？", bundle: .module),
         message: String(
-            localized: "此操作会永久删除托盘中的所有文件，且无法撤销。",
+            localized: "此操作不可撤销。",
             bundle: .module
         ),
-        confirmTitle: String(localized: "清空", bundle: .module),
-        accessibilityLabel: String(localized: "清空 NotchDrop 托盘", bundle: .module),
+        confirmTitle: String(localized: "确认", bundle: .module),
+        accessibilityLabel: String(localized: "确认执行敏感操作", bundle: .module),
         accessibilityHint: String(
-            localized: "按住两秒可清空托盘。通过键盘或 VoiceOver 激活后，需在确认窗口中再次确认。",
+            localized: "按住两秒可执行此操作。通过键盘或 VoiceOver 激活后，需在确认窗口中再次确认。",
             bundle: .module
         )
     )
@@ -86,7 +86,7 @@ struct HoldToConfirmButton<Label: View>: View {
     init(
         tint: Color,
         cornerRadius: CGFloat,
-        copy: HoldConfirmationCopy = .clearTray,
+        copy: HoldConfirmationCopy = .destructiveAction,
         action: @escaping () -> Void,
         @ViewBuilder label: () -> Label
     ) {

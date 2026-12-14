@@ -133,24 +133,24 @@ curl 'https://relay.example.com/status?device_id=MAC_...' -H 'Authorization: Bea
 ```
 
    Without the header they return 401; when `CICADA_ADMIN_TOKEN` is not set they return 404.
-4. On the agent machine, create a Shortcuts grant:
+4. On the agent machine, create a client grant:
 
 ```bash
-cicada shortcut create --name iPhone --commands ping,status --ttl 30d
+cicada grant create --name iPhone --commands ping,status --ttl 30d
 ```
 
-5. In iOS Shortcuts, create **Get Contents of URL**:
+5. Send a smoke command to the unified control endpoint:
 
 ```text
-POST https://relay.example.com/v1/shortcuts/command
-Authorization: Bearer cicada_sc_<token>
+POST https://relay.example.com/v1/control/command
+Authorization: Bearer cicada_tk_<token>
 Content-Type: application/json
-{"device_id":"MAC_...","command":"ping","request_id":"shortcut-ping"}
+{"device_id":"MAC_...","command":"ping","request_id":"smoke-ping"}
 ```
 
-6. Confirm the Shortcut receives `ok:true`, `success:true`, and `message:"pong"`.
-7. Revoke the token with `cicada shortcut revoke <grantId>` and confirm the same Shortcut returns `grant_revoked`.
-8. Stop the agent and confirm the Shortcut returns `agent_unavailable`; commands must not be queued.
+6. Confirm the caller receives `ok:true`, `success:true`, and `message:"pong"`.
+7. Revoke the token with `cicada grant revoke <grantId>` and confirm the same request returns `grant_revoked`.
+8. Stop the agent and confirm the request returns `agent_unavailable`; commands must not be queued.
 
 9. Send a request with a caller-supplied `X-Request-ID`. Confirm the response and structured
    completion log use the same ID. Do not deliberately generate a production 5xx.
@@ -159,7 +159,7 @@ Content-Type: application/json
 
 Follow [Relay Observability Runbook](relay-observability.md). Confirm normal request completion,
 WebSocket upgrade outcome, Durable Object operation, and request-ID correlation are visible. Verify
-that no Authorization value, session secret, nonce, signature, token hash, or complete Shortcuts
+that no Authorization value, session secret, nonce, signature, token hash, or complete control
 payload appears in sampled logs.
 
 ## Rollback
@@ -198,5 +198,5 @@ written command is not evidence that a production rollback exercise occurred.
 ## Protocol Checks
 
 - Agent registrations fail closed when the registry rejects the enrollment code, identity binding, signature, timestamp, or nonce.
-- `shortcut_grant_update` publishes only token hash/preview, never the full token.
-- Logs must not contain Authorization, `cicada_sc_` tokens, enrollment codes, token hashes, nonces, signatures, or shortcut payloads.
+- `grant_update` publishes only token hash/preview, never the full token.
+- Logs must not contain Authorization, `cicada_tk_` tokens, enrollment codes, token hashes, nonces, signatures, or command payloads.

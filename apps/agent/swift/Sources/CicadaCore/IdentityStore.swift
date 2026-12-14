@@ -23,6 +23,18 @@ public struct RelayIdentity {
         signingPrivateKey.publicKey.rawRepresentation.base64EncodedString()
     }
 
+    /// SHA-256 hex fingerprint of the raw Ed25519 public key (64 lowercase hex chars).
+    public var publicKeyFingerprint: String {
+        let digest = SHA256.hash(data: signingPrivateKey.publicKey.rawRepresentation)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Human-readable short fingerprint preview (e.g. `82c1…19de`).
+    public var shortPublicKeyFingerprint: String {
+        let full = publicKeyFingerprint
+        return "\(full.prefix(4))…\(full.suffix(4))"
+    }
+
     public static func generate(identityId: String) -> RelayIdentity {
         RelayIdentity(
             identityId: identityId,

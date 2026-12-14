@@ -1,16 +1,16 @@
 import { CicadaRelayApp } from '../../src/presentation/app';
 import type { Env } from '../../src/types';
 
-describe('Shortcuts gateway malicious input handling', () => {
+describe('Controls gateway malicious input handling', () => {
   let app: CicadaRelayApp;
   let mockEnv: Env;
   let mockCtx: ExecutionContext;
 
   const registryFetch = jest.fn(async (request: Request) => {
     const authorization = request.headers.get('Authorization') ?? '';
-    if (!authorization.startsWith('Bearer cicada_sc_')) {
+    if (!authorization.startsWith('Bearer cicada_tk_')) {
       return Response.json(
-        { ok: false, code: 'invalid_token', error: 'Shortcut token is missing or malformed.' },
+        { ok: false, code: 'invalid_token', error: 'Capability token is missing or malformed.' },
         { status: 401 }
       );
     }
@@ -21,13 +21,13 @@ describe('Shortcuts gateway malicious input handling', () => {
     } | null;
     if (!body || typeof body.device_id !== 'string' || typeof body.command !== 'string') {
       return Response.json(
-        { ok: false, code: 'invalid_shortcut_command', error: 'Invalid shortcut command.' },
+        { ok: false, code: 'invalid_control_command', error: 'Invalid control command.' },
         { status: 400 }
       );
     }
 
     return Response.json(
-      { ok: false, code: 'invalid_token', error: 'Shortcut token is invalid.' },
+      { ok: false, code: 'invalid_token', error: 'Capability token is invalid.' },
       { status: 401 }
     );
   });
@@ -54,9 +54,9 @@ describe('Shortcuts gateway malicious input handling', () => {
 
   const createPostRequest = (
     body: unknown,
-    authorization = 'Bearer cicada_sc_invalid_token'
+    authorization = 'Bearer cicada_tk_invalid_token'
   ): Request => {
-    return new Request('http://localhost/v1/shortcuts/command', {
+    return new Request('http://localhost/v1/control/command', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -110,13 +110,13 @@ describe('Shortcuts gateway malicious input handling', () => {
     { device_id: null, command: 'ping' },
     { device_id: 'MAC_1234567890ABCDEF1234567890ABCDEF', command: 123 },
     { device_id: 'MAC_1234567890ABCDEF1234567890ABCDEF', command: null },
-  ])('rejects non-string shortcut command fields', async payload => {
+  ])('rejects non-string control command fields', async payload => {
     const response = await app.handle(createPostRequest(payload), mockEnv, mockCtx);
 
     expect(response.status).toBeGreaterThanOrEqual(400);
   });
 
-  it('rejects malformed shortcut authorization', async () => {
+  it('rejects malformed control authorization', async () => {
     const response = await app.handle(
       createPostRequest(
         {

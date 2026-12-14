@@ -3,8 +3,8 @@
 `cicada-agent` 是 Cicada 的 Swift 常驻进程，负责：
 
 1. 与 CicadaRelay 建立 agent WebSocket 长连接
-2. 发布 Shortcuts capability grants
-3. 接收 `shortcut_command` 并在本机执行
+2. 发布客户端能力授权（client capability grants）
+3. 接收 `control_command`（Relay）和局域网 `/v1/local/command` 请求并在本机执行
 4. 通过 UDS 将结果发送到 Sentinel 内置 notifier socket
 5. 可选安装 root `cicada-sleephold` helper，用于合盖防睡眠
 
@@ -35,7 +35,7 @@
 ```bash
 cicada setup --relay-url https://your-cicada-relay.workers.dev
 cicada start
-cicada shortcut create
+cicada grant create
 cicada status
 cicada run ping
 ```
@@ -48,9 +48,9 @@ cicada run ping
 | `cicada start` | 安装缺失的 daemon/Sentinel 并启动本机 agent 服务；daemon 自动连接 Relay。 |
 | `cicada stop` / `cicada restart` | 停止或重启 daemon/Sentinel。 |
 | `cicada status [--json]` | 合并 config、daemon、Sentinel、runtime snapshot 和原生权限/能力摘要；不是完整端到端网络 smoke。 |
-| `cicada shortcut create [--name <name>] [--commands <csv|all>] [--ttl <duration>]` | 创建 iOS Shortcuts token，默认授权 `ping,status`、30 天；`all` 不含高风险命令；完整 token 只显示一次。 |
-| `cicada shortcut list` / `cicada shortcut revoke <id>` | 查看或撤销 Shortcuts token；通过 `~/.cicada/run/daemon.sock` 请求 daemon，daemon 不运行时失败。 |
-| `cicada run <command>` | 本机直接执行 9 个 Mac 命令，用于测试和手动操作；绕过 Relay 与 Shortcuts token。 |
+| `cicada grant create [--name <name>] [--commands <csv|all>] [--ttl <duration>]` | 创建客户端能力 token（`cicada_tk_...`），默认授权 `ping,status`、30 天；`all` 不含高风险命令；完整 token 只显示一次。 |
+| `cicada grant list` / `cicada grant revoke <id>` | 查看或撤销客户端授权；通过 `~/.cicada/run/daemon.sock` 请求 daemon，daemon 不运行时失败。 |
+| `cicada run <command>` | 本机直接执行受控 Mac 命令，用于测试和手动操作；绕过 Relay 与客户端 token。 |
 
 排障入口集中在 `advanced` 下：
 
@@ -61,21 +61,19 @@ cicada advanced sleep install|uninstall|status|ping|create|extend|terminate
 cicada advanced doctor --json
 ```
 
-## Mac 命令边界
+## Mac 命令边界（17 条收敛命令）
 
 | 命令 | 能力边界 |
 |---|---|
-| `lock` | 使用 CoreGraphics/Accessibility 发送系统锁屏快捷动作；缺少辅助功能权限时失败关闭。 |
-| `bt_toggle` | 使用 vendored Bluetooth source bridge 切换本机 Bluetooth power；不要求安装第三方命令行工具，缺少蓝牙权限时失败关闭。 |
-| `ping` | 返回 `pong`，用于 smoke。 |
-| `volume_mute` | 使用 CoreAudio 切换默认输出设备静音；失败时返回错误，不执行脚本回退。 |
-| `sleep` | 使用 IOKit power management 让系统睡眠；失败时返回错误，不执行外部命令回退。 |
-| `sleep_displays` | 使用 IOKit display idle request 让显示器睡眠；失败时返回错误。 |
-| `caffeinate` | daemon 持有 IOPM no-sleep assertion；如果 `cicada-sleephold` 已安装运行，同时创建并自动续租合盖防睡眠 session。CLI 入口通过本机 daemon socket 请求，daemon 未运行时失败。 |
-| `decaffeinate` | daemon 释放自身 IOPM no-sleep assertion，并终止自身持有的 SleepHold session；不终止同用户其他进程。 |
-| `status` | 返回 uptime、电量、蓝牙状态；蓝牙权限或 bridge 不可用时蓝牙显示“未知”。 |
+| `ping` / `status` | 连通性探测与结构化本机快照（在线态、电量、防合盖、Privacy Shield、哨兵、工作会话租约与测试会话）。 |
+| `lock` | 使用 CoreGraphics/Accessibility 触发系统锁屏；缺少辅助功能权限时失败关闭。 |
+| `wake` / `sleep_displays` | 使用 IOKit 唤醒屏幕或令显示器进入空闲睡眠。 |
+| `work_session_start` / `work_session_stop` | 开启/结束带租约计时的离开工作会话（IOPM no-sleep assertion + 可选 SleepHold 合盖防睡眠 + 可选 Privacy Shield），到期自动释放并按本机策略锁屏。 |
+| `privacy_shield_enable` / `privacy_shield_disable` | 开启/关闭全屏透光白纱隐私幕帘（支持 3 套材质主题，连续 3 次解锁失败自动升级系统锁屏）。 |
+| `sentry_start` / `sentry_stop` / `sentry_status` / `sentry_unlock` | 哨兵布防、撤防（高风险）、查询状态、解除告警（高风险）。 |
+| `test_run_start` / `test_run_status` / `test_run_logs` / `test_run_cancel` | 固定 Profile（`swiftpm` / `xcodebuild`）的 Headless Test 启停、状态查询与增量日志拉取，受 `LocalPolicyStore` 本机策略门禁控制，不提供任意 Shell。 |
 
-Mac 命令执行层不依赖外部二进制；不要求安装 Homebrew、MacPorts、`blueutil`、shell 脚本或系统命令包装器。Bluetooth power 切换源码桥参考 `toy/blueutil` 的 MIT 许可实现，源码随 agent 编译。合盖防睡眠能力参考 `Lakr233/SleepHoldService` 的 MIT 许可实现，源码随 agent 编译为 `cicada-sleephold`。`lock` 和 `bt_toggle` 受 macOS TCC 权限控制，权限不足时按 fail-closed 返回明确错误。
+Mac 命令执行层不依赖外部二进制；不要求安装 Homebrew、MacPorts、shell 脚本或系统命令包装器。合盖防睡眠能力参考 `Lakr233/SleepHoldService` 的 MIT 许可实现，源码随 agent 编译为 `cicada-sleephold`。`lock` 受 macOS 辅助功能 TCC 权限控制，权限不足时按 fail-closed 返回明确错误。
 
 ## SleepHold Helper
 
@@ -107,15 +105,15 @@ cicada advanced sleep terminate <sessionId>
 cicada advanced sleep uninstall
 ```
 
-每个 SleepHold session 默认 30 秒租约；daemon 执行 `caffeinate` 后会每
-15 秒续租，`decaffeinate` 或租约过期会恢复系统可睡眠状态。
+每个 SleepHold session 默认 30 秒租约；daemon 执行 `work_session_start` 后会每
+15 秒续租，`work_session_stop` 或租约过期会恢复系统可睡眠状态。
 
-## Shortcuts Grants
+## 客户端能力授权（Client Grants）
 
-agent daemon 在线后，在 Mac 上创建 Shortcuts token：
+agent daemon 在线后，在 Mac 上创建客户端 token（用于 iOS App 或 MCP 客户端）：
 
 ```bash
-cicada shortcut create --name iPhone --commands ping,status --ttl 30d
+cicada grant create --name iPhone --commands ping,status --ttl 30d
 ```
 
 输出包含完整 token，且只显示这一次：
@@ -123,10 +121,10 @@ cicada shortcut create --name iPhone --commands ping,status --ttl 30d
 ```json
 {
   "ok": true,
-  "shortcutToken": "cicada_sc_xxx",
-  "shortcutGrant": {
+  "clientToken": "cicada_tk_xxx",
+  "clientGrant": {
     "grantId": "grant-...",
-    "tokenPreview": "cicada_sc_xx...1234",
+    "tokenPreview": "cicada_tk_xx...1234",
     "allowedCommands": ["ping", "status"]
   }
 }
@@ -138,30 +136,27 @@ cicada shortcut create --name iPhone --commands ping,status --ttl 30d
 管理命令：
 
 ```bash
-cicada shortcut list
-cicada shortcut revoke <grantId>
+cicada grant list
+cicada grant revoke <grantId>
 ```
 
 默认命令范围是 `ping,status`。`--commands all` 会授权
 [命令表](../../../packages/shared/COMMANDS.md#current-commands)中除高风险命令外的全部命令。
-高风险命令包括 `shutdown`（关机）、`restart`（重启）、`sleep`（休眠，远程控制随之中断）、
-`daemon_exit`（退出远程控制服务）、`app_close`（关闭应用，可能丢失未保存的内容）、
-`screenshot`（截屏，图片经 Relay 传回）、`sentry_stop`（停止哨兵）和
-`sentry_unlock`（解除哨兵告警），必须逐个点名才会授权，例如 `--commands all,shutdown`。
+高风险命令包括 `sentry_stop`（停止哨兵）和 `sentry_unlock`（解除哨兵告警），必须逐个点名才会授权，例如 `--commands all,sentry_stop`。
 这一规则只影响新建的授权，已有授权的命令范围不变。
 
-## iOS Shortcuts
+## 远程控制调用（Relay / MCP）
 
-使用 **Get Contents of URL**：
+iOS 客户端与外部调用方统一走 `POST /v1/control/command`（MCP 客户端走 `POST /mcp`）：
 
 ```text
-URL: https://relay.example.com/v1/shortcuts/command
+URL: https://relay.example.com/v1/control/command
 Method: POST
 Headers:
-  Authorization: Bearer cicada_sc_<token>
+  Authorization: Bearer cicada_tk_<token>
   Content-Type: application/json
 Body:
-  {"device_id":"MAC_...","command":"ping","request_id":"shortcut-ping"}
+  {"device_id":"MAC_...","command":"ping","request_id":"control-ping"}
 ```
 
 读取响应里的 `ok`、`success`、`message` 和可选 `data`。

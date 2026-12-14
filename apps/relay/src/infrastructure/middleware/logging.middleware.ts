@@ -113,8 +113,11 @@ function getDurableObjectOperation(pathname: string): string | undefined {
   if (pathname.startsWith('/relay/')) {
     return 'websocket_upgrade';
   }
-  if (pathname === '/v1/shortcuts/command') {
-    return 'shortcut_command';
+  if (pathname === '/v1/control/command') {
+    return 'control_command';
+  }
+  if (pathname === '/mcp') {
+    return 'mcp_gateway';
   }
   if (pathname === '/devices') {
     return 'registry_devices';

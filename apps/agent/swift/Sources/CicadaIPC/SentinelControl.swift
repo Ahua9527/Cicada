@@ -7,14 +7,17 @@ public enum SentinelControlAction: String, Codable, CaseIterable {
     case stop = "sentry_stop"
     case status = "sentry_status"
     case unlock = "sentry_unlock"
-    case open = "sentry_open"
+    case privacyShieldEnable = "privacy_shield_enable"
+    case privacyShieldDisable = "privacy_shield_disable"
 }
 
 public struct SentinelControlRequest: Codable, Equatable {
     public let action: SentinelControlAction
+    public let theme: String?
 
-    public init(action: SentinelControlAction) {
+    public init(action: SentinelControlAction, theme: String? = nil) {
         self.action = action
+        self.theme = theme
     }
 }
 
@@ -38,19 +41,25 @@ public struct SentinelStatusSnapshot: Codable, Equatable {
     public let recordingEnabled: Bool
     public let sleepHoldActive: Bool
     public let sleepHoldSessionId: String
+    public let privacyShieldActive: Bool?
+    public let privacyShieldTheme: String?
 
     public init(
         state: String,
         activityHint: String,
         recordingEnabled: Bool,
         sleepHoldActive: Bool,
-        sleepHoldSessionId: String
+        sleepHoldSessionId: String,
+        privacyShieldActive: Bool? = nil,
+        privacyShieldTheme: String? = nil
     ) {
         self.state = state
         self.activityHint = activityHint
         self.recordingEnabled = recordingEnabled
         self.sleepHoldActive = sleepHoldActive
         self.sleepHoldSessionId = sleepHoldSessionId
+        self.privacyShieldActive = privacyShieldActive
+        self.privacyShieldTheme = privacyShieldTheme
     }
 }
 
@@ -83,10 +92,19 @@ public protocol SentinelControlClienting {
 public final class UdsSentinelControlClient: SentinelControlClienting, @unchecked Sendable {
     private let socketPath: String
     private let timeoutMs: Int
+    private let autoStart: Bool
+    private let manager: SentinelAppManager
 
-    public init(socketPath: String = RuntimePaths.sentinelSocketPath, timeoutMs: Int = 1000) {
+    public init(
+        socketPath: String = RuntimePaths.sentinelSocketPath,
+        timeoutMs: Int = 1000,
+        autoStart: Bool = false,
+        manager: SentinelAppManager = SentinelAppManager()
+    ) {
         self.socketPath = socketPath
         self.timeoutMs = timeoutMs
+        self.autoStart = autoStart
+        self.manager = manager
     }
 
     public func start() throws -> SentinelControlResponse {
@@ -105,11 +123,30 @@ public final class UdsSentinelControlClient: SentinelControlClienting, @unchecke
         try request(SentinelControlRequest(action: .unlock))
     }
 
-    public func open() throws -> SentinelControlResponse {
-        try request(SentinelControlRequest(action: .open))
+    public func enablePrivacyShield(theme: String? = nil) throws -> SentinelControlResponse {
+        try request(SentinelControlRequest(action: .privacyShieldEnable, theme: theme))
+    }
+
+    public func disablePrivacyShield() throws -> SentinelControlResponse {
+        try request(SentinelControlRequest(action: .privacyShieldDisable))
     }
 
     public func request(_ request: SentinelControlRequest) throws -> SentinelControlResponse {
+        do {
+            return try performRequest(request)
+        } catch let error as DaemonControlError {
+            if autoStart,
+               socketPath == RuntimePaths.sentinelSocketPath,
+               case .unavailable = error,
+               manager.ensureControlSocketReady()
+            {
+                return try performRequest(request)
+            }
+            throw error
+        }
+    }
+
+    private func performRequest(_ request: SentinelControlRequest) throws -> SentinelControlResponse {
         var payload = try JSONEncoder().encode(request)
         payload.append(0x0A)
 
