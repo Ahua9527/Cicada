@@ -71,12 +71,23 @@ public enum SleepHoldControlError: Error, CustomStringConvertible {
 /// `request(_:)` 每次调用新建独立 fd，POSIX socket 调用本身线程安全，
 /// 无实例可变状态，故可安全跨 `Task.detached` 逃逸。
 public final class SleepHoldControlClient: @unchecked Sendable {
-    private let socketPath: String
+    private let explicitSocketPath: String?
     private let timeoutMs: Int
 
-    public init(socketPath: String = RuntimePaths.sleepHoldSocketPath, timeoutMs: Int = 1000) {
-        self.socketPath = socketPath
+    public init(socketPath: String? = nil, timeoutMs: Int = 1000) {
+        self.explicitSocketPath = socketPath
         self.timeoutMs = timeoutMs
+    }
+
+    private func candidateSocketPaths() -> [String] {
+        if let explicitSocketPath {
+            return [explicitSocketPath]
+        }
+        let primary = RuntimePaths.resolvedSleepHoldSocketPath()
+        let secondary = (primary == RuntimePaths.systemSleepHoldSocketPath)
+            ? RuntimePaths.sleepHoldSocketPath
+            : RuntimePaths.systemSleepHoldSocketPath
+        return [primary, secondary]
     }
 
     public func ping() throws -> SleepHoldControlResponse {
@@ -103,6 +114,18 @@ public final class SleepHoldControlClient: @unchecked Sendable {
         var payload = try JSONEncoder().encode(request)
         payload.append(0x0A)
 
+        var lastError: Error = SleepHoldControlError.unavailable("sleephold socket unavailable")
+        for targetPath in candidateSocketPaths() {
+            do {
+                return try sendPayload(payload, to: targetPath)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private func sendPayload(_ payload: Data, to socketPath: String) throws -> SleepHoldControlResponse {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         if fd < 0 {
             throw SleepHoldControlError.unavailable("sleephold socket create failed")
@@ -175,16 +198,17 @@ public final class SleepHoldServiceManager: SleepHoldManaging {
     }
 
     public func status() -> SleepHoldServiceStatus {
-        let installed = fm.fileExists(atPath: RuntimePaths.sleepHoldPlistPath)
-            && fm.fileExists(atPath: RuntimePaths.sleepHoldBinaryPath)
         let response = try? client.status()
         let running = response?.ok == true
+        let installed = running
+            || fm.fileExists(atPath: RuntimePaths.systemSleepHoldSocketPath)
+            || (fm.fileExists(atPath: RuntimePaths.sleepHoldPlistPath) && fm.fileExists(atPath: RuntimePaths.sleepHoldBinaryPath))
         return SleepHoldServiceStatus(
             installed: installed,
             running: running,
             plistPath: RuntimePaths.sleepHoldPlistPath,
             binaryPath: RuntimePaths.sleepHoldBinaryPath,
-            socketPath: RuntimePaths.sleepHoldSocketPath,
+            socketPath: RuntimePaths.resolvedSleepHoldSocketPath(fileManager: fm),
             powerStatus: response?.status ?? .unknown,
             activeSessions: response?.activeSessions ?? 0
         )
@@ -310,11 +334,21 @@ final class SleepHoldLeaseController: SleepHoldLeasing {
 
     func start() -> Result<SleepHoldLeaseState, NativeCommandError> {
         lock.lock()
-        if let sessionId {
-            lock.unlock()
-            return extendKnownSession(sessionId)
-        }
+        let existingId = sessionId
         lock.unlock()
+
+        if let existingId {
+            let extended = extendKnownSession(existingId)
+            if case .success = extended {
+                return extended
+            }
+            // 旧会话可能因 sleephold 重启或超时失效，清空并自动重建会话
+            lock.lock()
+            if sessionId == existingId {
+                sessionId = nil
+            }
+            lock.unlock()
+        }
 
         do {
             let response = try client.createSession()
@@ -341,15 +375,15 @@ final class SleepHoldLeaseController: SleepHoldLeasing {
         currentTimer?.cancel()
 
         guard let current else {
-            return .success(SleepHoldLeaseState(status: "stopped", sessionId: nil))
+            return .success(SleepHoldLeaseState(status: "not_running", sessionId: nil))
         }
 
         do {
             let response = try client.terminateSession(current)
-            guard response.ok else {
-                return .failure(.message(response.error ?? "SleepHold session terminate failed"))
+            if response.ok || response.code == "session_not_found" {
+                return .success(SleepHoldLeaseState(status: "stopped", sessionId: current))
             }
-            return .success(SleepHoldLeaseState(status: "stopped", sessionId: current))
+            return .failure(.message(response.error ?? "SleepHold session terminate failed"))
         } catch {
             return .failure(.message(String(describing: error)))
         }

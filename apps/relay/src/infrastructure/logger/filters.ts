@@ -25,11 +25,9 @@ export class SensitiveDataFilter {
     'pairingCode',
     'pairing_code',
     'payload',
-    'shortcut',
-    'shortcutToken',
     'tokenHash',
     'grantToken',
-    'cicada_sc',
+    'cicada_tk',
     'cicada_enroll',
     'enrollment',
     'enrollmentCode',
@@ -46,7 +44,7 @@ export class SensitiveDataFilter {
   private static redactString(value: string): string {
     return value
       .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, 'Bearer [FILTERED]')
-      .replace(/cicada_sc_(?![A-Za-z0-9_-]*\.\.\.)[A-Za-z0-9_-]+/g, 'cicada_sc_[FILTERED]')
+      .replace(/cicada_tk_(?![A-Za-z0-9_-]*\.\.\.)[A-Za-z0-9_-]+/g, 'cicada_tk_[FILTERED]')
       .replace(/cicada_enroll_[A-Za-z0-9._-]+/g, 'cicada_enroll_[FILTERED]')
       .replace(/\/relay\/(?!:liveSession\b)[^\s/?#]+/g, '/relay/:liveSession');
   }

@@ -1,0 +1,617 @@
+/**
+ * Cicada Streamable HTTP MCP Gateway
+ *
+ * Implements JSON-RPC 2.0 MCP endpoints over `POST /mcp`:
+ * - `initialize`, `notifications/initialized`, `ping`
+ * - `tools/list` (10 fixed capability-scoped tools)
+ * - `tools/call` (strict per-device authorization, mandatory `device_id`, zero arbitrary shell, fail-fast offline)
+ */
+
+import {
+  HEADLESS_TEST_PROFILES,
+  MCP_TOOL_NAMES,
+  PRIVACY_SHIELD_THEMES,
+  isValidDeviceId,
+  type HeadlessTestProfile,
+  type McpToolName,
+  type PrivacyShieldTheme,
+} from '@cicada/shared';
+import { API_CONSTANTS } from '../../config/constants';
+
+export interface McpToolDefinition {
+  name: McpToolName;
+  description: string;
+  requiredScope:
+    | 'read:status'
+    | 'control:work_session'
+    | 'control:privacy_shield'
+    | 'run:tests'
+    | 'read:test_logs';
+  inputSchema: Record<string, unknown>;
+}
+
+export interface AuthorizedDeviceEntry {
+  device_id: string;
+  connected: boolean;
+  last_seen: number;
+  grant_id: string;
+  allowed_commands: string[];
+  expires_at: number;
+}
+
+export interface McpDispatchResult {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+export interface McpDispatchBridge {
+  listAuthorizedDevices(
+    authorizationHeader: string
+  ): Promise<{ ok: true; devices: AuthorizedDeviceEntry[] } | { ok: false; status: number; code: string; error: string }>;
+  dispatchCommand(
+    authorizationHeader: string,
+    payload: {
+      device_id: string;
+      command: string;
+      request_id: string;
+      params?: Record<string, unknown>;
+    }
+  ): Promise<McpDispatchResult>;
+}
+
+interface JsonRpcRequest {
+  jsonrpc?: unknown;
+  id?: string | number | null;
+  method?: unknown;
+  params?: unknown;
+}
+
+const MCP_PROTOCOL_VERSION = '2025-03-26';
+
+export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
+  {
+    name: 'device.list',
+    description: '列出当前令牌已授权的 Mac 设备及其在线状态（只返回已显式授权的设备）',
+    requiredScope: 'read:status',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'device.status',
+    description: '查询指定 Mac 设备的实时状态、电量与运行信息',
+    requiredScope: 'read:status',
+    inputSchema: {
+      type: 'object',
+      required: ['device_id'],
+      properties: {
+        device_id: { type: 'string', description: '目标 Mac 设备 ID（MAC_<32位十六进制>）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'work_session.start',
+    description: '为指定 Mac 开启防休眠工作会话（可附带隐私幕帘与租约时长）',
+    requiredScope: 'control:work_session',
+    inputSchema: {
+      type: 'object',
+      required: ['device_id'],
+      properties: {
+        device_id: { type: 'string' },
+        lease_minutes: { type: 'integer', minimum: 15, maximum: 480 },
+        privacy_shield: { type: 'boolean' },
+        theme: { type: 'string', enum: [...PRIVACY_SHIELD_THEMES] },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'work_session.stop',
+    description: '结束指定 Mac 的防休眠工作会话（可选同步关闭隐私幕帘）',
+    requiredScope: 'control:work_session',
+    inputSchema: {
+      type: 'object',
+      required: ['device_id'],
+      properties: {
+        device_id: { type: 'string' },
+        disable_privacy_shield: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'privacy_shield.enable',
+    description: '开启指定 Mac 的视觉隐私幕帘（保持 WindowServer 活跃以继续运行 GUI 测试）',
+    requiredScope: 'control:privacy_shield',
+    inputSchema: {
+      type: 'object',
+      required: ['device_id'],
+      properties: {
+        device_id: { type: 'string' },
+        theme: { type: 'string', enum: [...PRIVACY_SHIELD_THEMES] },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'privacy_shield.disable',
+    description: '关闭指定 Mac 的视觉隐私幕帘',
+    requiredScope: 'control:privacy_shield',
+    inputSchema: {
+      type: 'object',
+      required: ['device_id'],
+      properties: {
+        device_id: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'test_run.start',
+    description: '在指定 Mac 上以固定白名单配置（swiftpm / xcodebuild）异步启动 Headless Test',
+    requiredScope: 'run:tests',
+    inputSchema: {
+      type: 'object',
+      required: ['device_id', 'profile'],
+      properties: {
+        device_id: { type: 'string' },
+        profile: { type: 'string', enum: [...HEADLESS_TEST_PROFILES] },
+        filter: { type: 'string', maxLength: 160 },
+        workspace: { type: 'string', maxLength: 512 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'test_run.status',
+    description: '查询指定 Mac 上 Headless Test 会话的执行状态与退出码',
+    requiredScope: 'read:test_logs',
+    inputSchema: {
+      type: 'object',
+      required: ['device_id', 'test_session_id'],
+      properties: {
+        device_id: { type: 'string' },
+        test_session_id: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'test_run.logs',
+    description: '按增量游标分页拉取指定 Mac 上 Headless Test 会话的输出日志',
+    requiredScope: 'read:test_logs',
+    inputSchema: {
+      type: 'object',
+      required: ['device_id', 'test_session_id'],
+      properties: {
+        device_id: { type: 'string' },
+        test_session_id: { type: 'string' },
+        cursor: { type: 'integer', minimum: 0 },
+        limit: { type: 'integer', minimum: 1, maximum: 500 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'test_run.cancel',
+    description: '取消指定 Mac 上正在运行的 Headless Test 会话',
+    requiredScope: 'run:tests',
+    inputSchema: {
+      type: 'object',
+      required: ['device_id', 'test_session_id'],
+      properties: {
+        device_id: { type: 'string' },
+        test_session_id: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+const TOOL_TO_COMMAND: Readonly<Record<Exclude<McpToolName, 'device.list'>, string>> = {
+  'device.status': 'status',
+  'work_session.start': 'work_session_start',
+  'work_session.stop': 'work_session_stop',
+  'privacy_shield.enable': 'privacy_shield_enable',
+  'privacy_shield.disable': 'privacy_shield_disable',
+  'test_run.start': 'test_run_start',
+  'test_run.status': 'test_run_status',
+  'test_run.logs': 'test_run_logs',
+  'test_run.cancel': 'test_run_cancel',
+};
+
+const VALID_FILTER_PATTERN = /^[A-Za-z0-9_./:-]{1,160}$/;
+
+function jsonRpcResult(id: string | number | null, result: unknown, status = 200): Response {
+  return Response.json(
+    {
+      jsonrpc: '2.0',
+      id,
+      result,
+    },
+    {
+      status,
+      headers: {
+        'Content-Type': 'application/json',
+        'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
+      },
+    }
+  );
+}
+
+function jsonRpcError(
+  id: string | number | null,
+  code: number,
+  message: string,
+  status = 400,
+  data?: Record<string, unknown>
+): Response {
+  return Response.json(
+    {
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code,
+        message,
+        ...(data ? { data } : {}),
+      },
+    },
+    {
+      status,
+      headers: {
+        'Content-Type': 'application/json',
+        'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
+      },
+    }
+  );
+}
+
+function mcpToolResult(payload: Record<string, unknown>, isError: boolean) {
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(payload),
+      },
+    ],
+    structuredContent: payload,
+    isError,
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function extractBearerHeader(request: Request): string | undefined {
+  const auth = request.headers.get('Authorization') ?? request.headers.get('authorization') ?? '';
+  return /^Bearer\s+cicada_tk_[A-Za-z0-9_-]+$/.test(auth) ? auth : undefined;
+}
+
+export async function handleMcpJsonRpcRequest(
+  request: Request,
+  requestId: string,
+  bridge: McpDispatchBridge
+): Promise<Response> {
+  let raw: unknown;
+  try {
+    raw = await request.json();
+  } catch {
+    return jsonRpcError(null, -32700, 'Parse error: request body must be valid JSON.', 400);
+  }
+
+  if (!isPlainObject(raw)) {
+    return jsonRpcError(null, -32600, 'Invalid Request: expected JSON-RPC object.', 400);
+  }
+
+  const rpc = raw as JsonRpcRequest;
+  const id = typeof rpc.id === 'string' || typeof rpc.id === 'number' ? rpc.id : null;
+  if (rpc.jsonrpc !== '2.0' || typeof rpc.method !== 'string') {
+    return jsonRpcError(id, -32600, 'Invalid Request: jsonrpc="2.0" and string method are required.', 400);
+  }
+
+  switch (rpc.method) {
+    case 'initialize':
+      return jsonRpcResult(id, {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: {
+          tools: {
+            listChanged: false,
+          },
+        },
+        serverInfo: {
+          name: 'cicada-relay-mcp',
+          version: API_CONSTANTS.VERSION,
+        },
+      });
+
+    case 'notifications/initialized':
+      return new Response(null, {
+        status: 202,
+        headers: { 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION },
+      });
+
+    case 'ping':
+      return jsonRpcResult(id, {});
+
+    case 'tools/list':
+      return jsonRpcResult(id, {
+        tools: MCP_TOOL_DEFINITIONS.map(({ name, description, inputSchema }) => ({
+          name,
+          description,
+          inputSchema,
+        })),
+      });
+
+    case 'tools/call':
+      return handleToolsCall(id, rpc.params, request, requestId, bridge);
+
+    default:
+      return jsonRpcError(id, -32601, `Method not found: ${rpc.method}`, 404);
+  }
+}
+
+async function handleToolsCall(
+  id: string | number | null,
+  params: unknown,
+  request: Request,
+  requestId: string,
+  bridge: McpDispatchBridge
+): Promise<Response> {
+  const authHeader = extractBearerHeader(request);
+  if (!authHeader) {
+    return jsonRpcError(
+      id,
+      -32001,
+      'Unauthorized: valid Bearer cicada_tk_* capability token is required.',
+      401,
+      { code: 'invalid_token' }
+    );
+  }
+
+  if (!isPlainObject(params) || typeof params.name !== 'string') {
+    return jsonRpcError(id, -32602, 'Invalid params: tool name is required.', 400);
+  }
+
+  const toolName = params.name as McpToolName;
+  if (!(MCP_TOOL_NAMES as readonly string[]).includes(toolName)) {
+    return jsonRpcError(
+      id,
+      -32602,
+      `Unknown or disallowed MCP tool: ${params.name}`,
+      400,
+      { code: 'tool_not_allowed' }
+    );
+  }
+
+  const args = isPlainObject(params.arguments) ? params.arguments : {};
+
+  if (toolName === 'device.list') {
+    const listed = await bridge.listAuthorizedDevices(authHeader);
+    if (!listed.ok) {
+      return jsonRpcError(id, -32002, listed.error, listed.status, { code: listed.code });
+    }
+    return jsonRpcResult(
+      id,
+      mcpToolResult(
+        {
+          ok: true,
+          devices: listed.devices,
+          total: listed.devices.length,
+          online: listed.devices.filter(device => device.connected).length,
+        },
+        false
+      )
+    );
+  }
+
+  const deviceId = typeof args.device_id === 'string' ? args.device_id.trim() : '';
+  if (!deviceId || !isValidDeviceId(deviceId)) {
+    return jsonRpcError(
+      id,
+      -32602,
+      'Invalid params: every device tool requires an explicit valid device_id (MAC_<32 hex>).',
+      400,
+      { code: 'invalid_device_id' }
+    );
+  }
+
+  const validation = validateToolArguments(toolName, args);
+  if (!validation.ok) {
+    return jsonRpcError(id, -32602, validation.error, 400, { code: validation.code });
+  }
+
+  const command = TOOL_TO_COMMAND[toolName];
+  const dispatchResult = await bridge.dispatchCommand(authHeader, {
+    device_id: deviceId,
+    command,
+    request_id: `mcp-${requestId}`,
+    ...(validation.commandParams ? { params: validation.commandParams } : {}),
+  });
+
+  const ok = dispatchResult.status >= 200 && dispatchResult.status < 300 && dispatchResult.body.ok === true;
+  if (!ok) {
+    return jsonRpcResult(
+      id,
+      mcpToolResult(
+        {
+          ok: false,
+          device_id: deviceId,
+          tool: toolName,
+          command,
+          code: typeof dispatchResult.body.code === 'string' ? dispatchResult.body.code : 'dispatch_failed',
+          error:
+            typeof dispatchResult.body.error === 'string'
+              ? dispatchResult.body.error
+              : typeof dispatchResult.body.message === 'string'
+                ? dispatchResult.body.message
+                : 'Device command failed.',
+        },
+        true
+      )
+    );
+  }
+
+  return jsonRpcResult(
+    id,
+    mcpToolResult(
+      {
+        ok: true,
+        device_id: deviceId,
+        tool: toolName,
+        command,
+        message: dispatchResult.body.message,
+        data: dispatchResult.body.data ?? {},
+        latency_ms: dispatchResult.body.latency_ms,
+      },
+      false
+    )
+  );
+}
+
+function validateToolArguments(
+  toolName: Exclude<McpToolName, 'device.list'>,
+  args: Record<string, unknown>
+):
+  | { ok: true; commandParams?: Record<string, unknown> }
+  | { ok: false; code: string; error: string } {
+  switch (toolName) {
+    case 'device.status':
+    case 'privacy_shield.disable':
+      return { ok: true };
+
+    case 'work_session.start': {
+      const commandParams: Record<string, unknown> = {};
+      if (args.lease_minutes !== undefined) {
+        if (
+          typeof args.lease_minutes !== 'number' ||
+          !Number.isInteger(args.lease_minutes) ||
+          args.lease_minutes < 15 ||
+          args.lease_minutes > 480
+        ) {
+          return {
+            ok: false,
+            code: 'invalid_lease_minutes',
+            error: 'lease_minutes must be an integer between 15 and 480.',
+          };
+        }
+        commandParams.lease_minutes = args.lease_minutes;
+      }
+      if (args.privacy_shield !== undefined) {
+        if (typeof args.privacy_shield !== 'boolean') {
+          return { ok: false, code: 'invalid_param', error: 'privacy_shield must be a boolean.' };
+        }
+        commandParams.privacy_shield = args.privacy_shield;
+      }
+      if (args.theme !== undefined) {
+        if (
+          typeof args.theme !== 'string' ||
+          !(PRIVACY_SHIELD_THEMES as readonly string[]).includes(args.theme as PrivacyShieldTheme)
+        ) {
+          return {
+            ok: false,
+            code: 'invalid_theme',
+            error: `theme must be one of: ${PRIVACY_SHIELD_THEMES.join(', ')}.`,
+          };
+        }
+        commandParams.theme = args.theme;
+      }
+      return { ok: true, commandParams };
+    }
+
+    case 'work_session.stop': {
+      const commandParams: Record<string, unknown> = {};
+      if (args.disable_privacy_shield !== undefined) {
+        if (typeof args.disable_privacy_shield !== 'boolean') {
+          return {
+            ok: false,
+            code: 'invalid_param',
+            error: 'disable_privacy_shield must be a boolean.',
+          };
+        }
+        commandParams.disable_privacy_shield = args.disable_privacy_shield;
+      }
+      return { ok: true, commandParams };
+    }
+
+    case 'privacy_shield.enable': {
+      const commandParams: Record<string, unknown> = {};
+      if (args.theme !== undefined) {
+        if (
+          typeof args.theme !== 'string' ||
+          !(PRIVACY_SHIELD_THEMES as readonly string[]).includes(args.theme as PrivacyShieldTheme)
+        ) {
+          return {
+            ok: false,
+            code: 'invalid_theme',
+            error: `theme must be one of: ${PRIVACY_SHIELD_THEMES.join(', ')}.`,
+          };
+        }
+        commandParams.theme = args.theme;
+      }
+      return { ok: true, commandParams };
+    }
+
+    case 'test_run.start': {
+      const profile = typeof args.profile === 'string' ? args.profile.trim() : '';
+      if (!(HEADLESS_TEST_PROFILES as readonly string[]).includes(profile as HeadlessTestProfile)) {
+        return {
+          ok: false,
+          code: 'invalid_test_profile',
+          error: `profile must be one of the fixed profiles: ${HEADLESS_TEST_PROFILES.join(', ')}.`,
+        };
+      }
+      const commandParams: Record<string, unknown> = { profile };
+      if (args.filter !== undefined) {
+        if (typeof args.filter !== 'string' || !VALID_FILTER_PATTERN.test(args.filter.trim())) {
+          return {
+            ok: false,
+            code: 'invalid_test_filter',
+            error: 'filter contains disallowed characters (only A-Z a-z 0-9 . _ / - : are permitted).',
+          };
+        }
+        commandParams.filter = args.filter.trim();
+      }
+      if (args.workspace !== undefined) {
+        if (typeof args.workspace !== 'string' || args.workspace.trim().length === 0 || args.workspace.length > 512) {
+          return { ok: false, code: 'invalid_workspace', error: 'workspace must be a non-empty path string.' };
+        }
+        commandParams.workspace = args.workspace.trim();
+      }
+      return { ok: true, commandParams };
+    }
+
+    case 'test_run.status':
+    case 'test_run.cancel': {
+      const sessionId = typeof args.test_session_id === 'string' ? args.test_session_id.trim() : '';
+      if (!sessionId) {
+        return { ok: false, code: 'missing_test_session_id', error: 'test_session_id is required.' };
+      }
+      return { ok: true, commandParams: { test_session_id: sessionId } };
+    }
+
+    case 'test_run.logs': {
+      const sessionId = typeof args.test_session_id === 'string' ? args.test_session_id.trim() : '';
+      if (!sessionId) {
+        return { ok: false, code: 'missing_test_session_id', error: 'test_session_id is required.' };
+      }
+      const commandParams: Record<string, unknown> = { test_session_id: sessionId };
+      if (args.cursor !== undefined) {
+        if (typeof args.cursor !== 'number' || !Number.isInteger(args.cursor) || args.cursor < 0) {
+          return { ok: false, code: 'invalid_cursor', error: 'cursor must be a non-negative integer.' };
+        }
+        commandParams.cursor = args.cursor;
+      }
+      if (args.limit !== undefined) {
+        if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 500) {
+          return { ok: false, code: 'invalid_limit', error: 'limit must be an integer between 1 and 500.' };
+        }
+        commandParams.limit = args.limit;
+      }
+      return { ok: true, commandParams };
+    }
+  }
+}

@@ -67,8 +67,8 @@ export type { DeviceId, SessionId, Timestamp, JsonValue, JsonObject, JsonArray }
 export type {
   RelayTransportMessage,
   RelayControlMessage,
-  ShortcutGrantRecord,
-  ShortcutCommandRequest,
-  ShortcutCommandResponse,
+  ClientGrantRecord,
+  ControlCommandGatewayRequest,
+  ControlCommandGatewayResponse,
 } from '@cicada/shared';
 export { RELAY_CLOSE_CODES } from '@cicada/shared';

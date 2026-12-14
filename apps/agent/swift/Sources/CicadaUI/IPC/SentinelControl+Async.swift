@@ -26,9 +26,4 @@ extension UdsSentinelControlClient {
     func unlockAsync() async throws -> SentinelControlResponse {
         try await Task.detached(priority: .userInitiated) { try self.unlock() }.value
     }
-
-    /// 异步打开 sentinel（恢复监控）。
-    func openAsync() async throws -> SentinelControlResponse {
-        try await Task.detached(priority: .userInitiated) { try self.open() }.value
-    }
 }

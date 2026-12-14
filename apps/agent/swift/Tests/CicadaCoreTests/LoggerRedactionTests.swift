@@ -15,7 +15,7 @@ final class LoggerRedactionTests: XCTestCase {
                 "signature": "sig-base64-xyz",
                 "tokenHash": "hash-deadbeef",
                 "payload": "{\"name\":\"Safari\"}",
-                "tokenPreview": "cicada_sc_ab...1234",
+                "tokenPreview": "cicada_tk_ab...1234",
                 "status": "200",
             ]
         )
@@ -27,7 +27,7 @@ final class LoggerRedactionTests: XCTestCase {
         XCTAssertTrue(line.contains("signature=[REDACTED]"), line)
         XCTAssertTrue(line.contains("tokenHash=[REDACTED]"), line)
         XCTAssertTrue(line.contains("payload=[REDACTED]"), line)
-        XCTAssertTrue(line.contains("tokenPreview=cicada_sc_ab...1234"), line)
+        XCTAssertTrue(line.contains("tokenPreview=cicada_tk_ab...1234"), line)
         XCTAssertTrue(line.contains("status=200"), line)
         XCTAssertFalse(line.contains("super-secret-admin-token"), line)
         XCTAssertFalse(line.contains("raw-api-key"), line)
@@ -41,7 +41,7 @@ final class LoggerRedactionTests: XCTestCase {
         let line = Logger.formatLine(
             level: "WARN",
             scope: "Relay",
-            message: "failed wss://relay.example.com/relay/live-secret-999 with Bearer topsecret and cicada_sc_fulltoken123 and cicada_enroll_onetime456",
+            message: "failed wss://relay.example.com/relay/live-secret-999 with Bearer topsecret and cicada_tk_fulltoken123 and cicada_enroll_onetime456",
             data: [
                 "url": "https://relay.example.com/relay/live-secret-888?foo=1",
                 "route": "/relay/:liveSession",
@@ -55,7 +55,7 @@ final class LoggerRedactionTests: XCTestCase {
         XCTAssertFalse(line.contains("onetime456"), line)
         XCTAssertTrue(line.contains("/relay/:liveSession"), line)
         XCTAssertTrue(line.contains("Bearer [REDACTED]"), line)
-        XCTAssertTrue(line.contains("cicada_sc_[REDACTED]"), line)
+        XCTAssertTrue(line.contains("cicada_tk_[REDACTED]"), line)
         XCTAssertTrue(line.contains("cicada_enroll_[REDACTED]"), line)
     }
 }

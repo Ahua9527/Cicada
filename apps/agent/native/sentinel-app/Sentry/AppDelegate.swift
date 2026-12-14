@@ -12,6 +12,7 @@ import Foundation
 import IOKit
 import IOKit.pwr_mgt
 import LaunchAtLogin
+import PermissionFlowCameraStatus
 import SwiftUI
 
 @MainActor
@@ -50,8 +51,10 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             LaunchAtLogin.isEnabled = false
         }
         startupDiagnostics = PendingStartupDiagnostics.consume()
+        PermissionFlowCameraStatus.register()
         // ⭐ P4 新增：启动 AppModel 3s 轮询（sentinels / sleepHold）
         AppModel.shared.startPolling()
+        PrivacyShieldWindowController.shared.bind(to: AppModel.shared.privacyShield)
         // ⭐ P4.2 迁移：1s 状态机驱动接线，从旧 ContentView.onAppear 迁到 AppDelegate，
         // 一次性接线、全程生效（与 3s 轮询是两条独立链路：1s 驱动 lock 状态机，3s 拉 IPC 快照）。
         ViewModel.shared.setTimerCallback { SentinelController.shared.handleTimerTick() }
@@ -67,6 +70,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         AppModel.shared.config.flushPendingSentrySave()
         // ⭐ P4 新增：停止 AppModel 轮询
         AppModel.shared.stopPolling()
+        PrivacyShieldWindowController.shared.dismissAllScreens()
         SentinelNotifierServer.shared.stop()
         SentinelIPCServer.shared.stop()
         NotchNotificationCoordinator.shared.stop()

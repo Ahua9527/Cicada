@@ -108,12 +108,63 @@ private struct CopyTextToPasteboardKey: EnvironmentKey {
     static let defaultValue: ((String) -> Void)? = nil
 }
 
+/// 原生后台服务（SMAppService.agent）注册与启动结果。
+public enum DaemonServiceInstallOutcome: Equatable, Sendable {
+    case enabled
+    case requiresApproval
+    case failed(String)
+}
+
+private struct DaemonInstallCommandKey: EnvironmentKey {
+    /// 默认假设 `cicada` 在 PATH；宿主注入包内 `Contents/Helpers/cicada` 绝对路径。
+    static let defaultValue = "cicada advanced daemon install"
+}
+
+private struct LaunchDaemonInstallerKey: EnvironmentKey {
+    /// 宿主注入的原生 SMAppService 后台代理启用闭包。
+    static let defaultValue: (() -> DaemonServiceInstallOutcome)? = nil
+}
+
+private struct LaunchSleepHoldInstallerKey: EnvironmentKey {
+    /// 宿主注入的原生 SMAppService.daemon 合盖防休眠守护注册闭包。
+    static let defaultValue: (() -> DaemonServiceInstallOutcome)? = nil
+}
+
+private struct OpenSetupGuideKey: EnvironmentKey {
+    /// 宿主注入的统一安装与权限引导弹窗入口（由 jaywcjlove/PermissionFlow 驱动）。
+    static let defaultValue: (() -> Void)? = nil
+}
+
 extension EnvironmentValues {
     /// 维护页 SleepHold 手动安装命令（可复制）。
     /// 沙箱应用无法自动注册 root LaunchDaemon（见 issue #9），入口退化为命令行指引。
     public var sleepHoldInstallCommand: String {
         get { self[SleepHoldInstallCommandKey.self] }
         set { self[SleepHoldInstallCommandKey.self] = newValue }
+    }
+
+    /// 首次启动本机后台控制服务（cicada-agent）的终端安装/启动命令。
+    public var daemonInstallCommand: String {
+        get { self[DaemonInstallCommandKey.self] }
+        set { self[DaemonInstallCommandKey.self] = newValue }
+    }
+
+    /// 原生启用本机后台控制服务（SMAppService.agent）。
+    public var launchDaemonInstaller: (() -> DaemonServiceInstallOutcome)? {
+        get { self[LaunchDaemonInstallerKey.self] }
+        set { self[LaunchDaemonInstallerKey.self] = newValue }
+    }
+
+    /// 原生启用合盖防休眠特权守护（SMAppService.daemon）。
+    public var launchSleepHoldInstaller: (() -> DaemonServiceInstallOutcome)? {
+        get { self[LaunchSleepHoldInstallerKey.self] }
+        set { self[LaunchSleepHoldInstallerKey.self] = newValue }
+    }
+
+    /// 打开统一「服务安装与权限引导中心」（PermissionFlow）。
+    public var openSetupGuide: (() -> Void)? {
+        get { self[OpenSetupGuideKey.self] }
+        set { self[OpenSetupGuideKey.self] = newValue }
     }
 
     /// 「复制命令」按钮行为。宿主注入 NSPasteboard 实现；nil 时隐藏按钮，仅保留可选中文本。

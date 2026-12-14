@@ -133,16 +133,16 @@ final class RelayDaemonServiceTests: XCTestCase {
         XCTAssertTrue(RelayMessageCodec.isPong("{\"type\":\"pong\"}"))
         XCTAssertFalse(RelayMessageCodec.isPong("{\"type\":\"ping\"}"))
         XCTAssertEqual(
-            RelayMessageCodec.shortcutGrantUpdateAcknowledgement(
-                "{\"type\":\"shortcut_grant_update_ack\",\"ok\":false,\"code\":\"rejected\"}"
+            RelayMessageCodec.grantUpdateAcknowledgement(
+                "{\"type\":\"grant_update_ack\",\"ok\":false,\"code\":\"rejected\"}"
             ),
-            ShortcutGrantUpdateAcknowledgement(accepted: false, code: "rejected")
+            GrantUpdateAcknowledgement(accepted: false, code: "rejected")
         )
         XCTAssertEqual(
-            RelayMessageCodec.shortcutCommand(
-                "{\"type\":\"shortcut_command\",\"id\":\"fallback\",\"data\":{\"grantId\":\"grant-1\",\"command\":\"ping\"}}"
+            RelayMessageCodec.controlCommand(
+                "{\"type\":\"control_command\",\"id\":\"fallback\",\"data\":{\"grantId\":\"grant-1\",\"command\":\"ping\"}}"
             ),
-            ShortcutRelayCommand(requestId: "fallback", grantId: "grant-1", command: "ping", params: [:])
+            ControlRelayCommand(requestId: "fallback", grantId: "grant-1", command: "ping", params: [:])
         )
     }
 
@@ -154,7 +154,7 @@ final class RelayDaemonServiceTests: XCTestCase {
         XCTAssertEqual(pingObject["type"] as? String, "ping")
         XCTAssertEqual(pingObject["timestamp"] as? String, "123")
 
-        let result = try XCTUnwrap(RelayMessageCodec.shortcutResult(
+        let result = try XCTUnwrap(RelayMessageCodec.controlResult(
             requestId: "req-1",
             command: "ping",
             ok: true,
@@ -167,7 +167,7 @@ final class RelayDaemonServiceTests: XCTestCase {
             JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any]
         )
         let resultData = try XCTUnwrap(resultObject["data"] as? [String: Any])
-        XCTAssertEqual(resultObject["type"] as? String, "shortcut_result")
+        XCTAssertEqual(resultObject["type"] as? String, "control_result")
         XCTAssertEqual(resultObject["sent_at"] as? Int64, 456)
         XCTAssertEqual(resultData["requestId"] as? String, "req-1")
         XCTAssertEqual(resultData["success"] as? Bool, true)
@@ -191,9 +191,9 @@ final class RelayDaemonServiceTests: XCTestCase {
         let config = makeConfig(autoConnect: false, showNotifications: false)
         let commandGateway = MockCommandGateway()
         let notifier = MockNotifier()
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-shortcut-\(UUID().uuidString)")
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-grant-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let grantStore = ShortcutGrantStore(path: tempDir.appendingPathComponent("shortcut-grants.json").path)
+        let grantStore = ClientGrantStore(path: tempDir.appendingPathComponent("client-grants.json").path)
         let grant = try grantStore.create(
             deviceId: config.deviceId,
             name: "test",
@@ -204,11 +204,11 @@ final class RelayDaemonServiceTests: XCTestCase {
             config: config,
             commandGateway: commandGateway,
             notifier: notifier,
-            shortcutGrantStore: grantStore
+            clientGrantStore: grantStore
         )
 
         service.debugHandleRawMessage("""
-        {"type":"shortcut_command","id":"req-1","data":{"requestId":"req-1","grantId":"\(grant.grantId)","command":"ping"}}
+        {"type":"control_command","id":"req-1","data":{"requestId":"req-1","grantId":"\(grant.grantId)","command":"ping"}}
         """)
 
         XCTAssertEqual(commandGateway.executedCommands, ["ping"])
@@ -231,13 +231,13 @@ final class RelayDaemonServiceTests: XCTestCase {
         service.stop()
     }
 
-    func testShortcutGrantAckDoesNotExecuteCommandOrNotify() {
+    func testGrantUpdateAckDoesNotExecuteCommandOrNotify() {
         let config = makeConfig(autoConnect: false, showNotifications: true)
         let commandGateway = MockCommandGateway()
         let notifier = MockNotifier()
         let service = RelayDaemonService(config: config, commandGateway: commandGateway, notifier: notifier)
 
-        service.debugHandleRawMessage("{\"type\":\"shortcut_grant_update_ack\",\"ok\":true,\"sent_at\":123}")
+        service.debugHandleRawMessage("{\"type\":\"grant_update_ack\",\"ok\":true,\"sent_at\":123}")
 
         XCTAssertEqual(commandGateway.executedCommands, [])
         XCTAssertEqual(notifier.notifyCount, 0)
@@ -245,13 +245,13 @@ final class RelayDaemonServiceTests: XCTestCase {
         service.stop()
     }
 
-    func testShortcutCommandExecutesAndReturnsPlainResult() throws {
+    func testControlCommandExecutesAndReturnsPlainResult() throws {
         let config = makeConfig(autoConnect: false, showNotifications: false)
         let commandGateway = MockCommandGateway()
         let notifier = MockNotifier()
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-shortcut-\(UUID().uuidString)")
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-grant-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let grantStore = ShortcutGrantStore(path: tempDir.appendingPathComponent("shortcut-grants.json").path)
+        let grantStore = ClientGrantStore(path: tempDir.appendingPathComponent("client-grants.json").path)
         let grant = try grantStore.create(
             deviceId: config.deviceId,
             name: "test",
@@ -262,11 +262,11 @@ final class RelayDaemonServiceTests: XCTestCase {
             config: config,
             commandGateway: commandGateway,
             notifier: notifier,
-            shortcutGrantStore: grantStore
+            clientGrantStore: grantStore
         )
 
         service.debugHandleRawMessage("""
-        {"type":"shortcut_command","id":"req-1","data":{"requestId":"req-1","grantId":"\(grant.grantId)","command":"ping"}}
+        {"type":"control_command","id":"req-1","data":{"requestId":"req-1","grantId":"\(grant.grantId)","command":"ping"}}
         """)
 
         XCTAssertEqual(commandGateway.executedCommands, ["ping"])
@@ -274,19 +274,19 @@ final class RelayDaemonServiceTests: XCTestCase {
         XCTAssertEqual(outgoing.count, 1)
         let response = try JSONSerialization.jsonObject(with: Data(outgoing[0].utf8)) as? [String: Any]
         let data = response?["data"] as? [String: Any]
-        XCTAssertEqual(response?["type"] as? String, "shortcut_result")
+        XCTAssertEqual(response?["type"] as? String, "control_result")
         XCTAssertEqual(data?["requestId"] as? String, "req-1")
         XCTAssertEqual(data?["success"] as? Bool, true)
 
         service.stop()
     }
 
-    func testShortcutCommandDeniedByScopeDoesNotExecute() throws {
+    func testControlCommandDeniedByScopeDoesNotExecute() throws {
         let config = makeConfig(autoConnect: false, showNotifications: false)
         let commandGateway = MockCommandGateway()
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-shortcut-\(UUID().uuidString)")
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-grant-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let grantStore = ShortcutGrantStore(path: tempDir.appendingPathComponent("shortcut-grants.json").path)
+        let grantStore = ClientGrantStore(path: tempDir.appendingPathComponent("client-grants.json").path)
         let grant = try grantStore.create(
             deviceId: config.deviceId,
             name: "test",
@@ -297,11 +297,11 @@ final class RelayDaemonServiceTests: XCTestCase {
             config: config,
             commandGateway: commandGateway,
             notifier: MockNotifier(),
-            shortcutGrantStore: grantStore
+            clientGrantStore: grantStore
         )
 
         service.debugHandleRawMessage("""
-        {"type":"shortcut_command","id":"req-2","data":{"requestId":"req-2","grantId":"\(grant.grantId)","command":"lock"}}
+        {"type":"control_command","id":"req-2","data":{"requestId":"req-2","grantId":"\(grant.grantId)","command":"lock"}}
         """)
 
         XCTAssertEqual(commandGateway.executedCommands, [])
@@ -322,10 +322,10 @@ final class RelayDaemonServiceTests: XCTestCase {
             notifier: MockNotifier()
         )
 
-        let result = service.executeLocalCommand("caffeinate")
+        let result = service.executeLocalCommand("work_session_start")
 
         XCTAssertTrue(result.success)
-        XCTAssertEqual(commandGateway.executedCommands, ["caffeinate"])
+        XCTAssertEqual(commandGateway.executedCommands, ["work_session_start"])
         service.stop()
     }
 

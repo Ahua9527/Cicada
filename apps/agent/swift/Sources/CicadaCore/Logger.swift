@@ -16,10 +16,10 @@ public enum Logger {
         "privatekey",
         "tokenhash",
         "token_hash",
-        "shortcuttoken",
-        "shortcut_token",
         "granttoken",
         "grant_token",
+        "clienttoken",
+        "client_token",
         "accesstoken",
         "access_token",
         "refreshtoken",
@@ -60,8 +60,8 @@ public enum Logger {
         )
         result = replacingRegex(
             in: result,
-            pattern: #"cicada_sc_(?![A-Za-z0-9_-]*\.\.\.)[A-Za-z0-9_-]+"#,
-            with: "cicada_sc_[REDACTED]"
+            pattern: #"cicada_tk_(?![A-Za-z0-9_-]*\.\.\.)[A-Za-z0-9_-]+"#,
+            with: "cicada_tk_[REDACTED]"
         )
         result = replacingRegex(
             in: result,

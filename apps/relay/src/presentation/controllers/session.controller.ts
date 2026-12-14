@@ -7,7 +7,6 @@ import type { MiddlewareContext } from '../../types';
 import { SESSION_CONSTANTS } from '../../config/constants';
 import { isValidDeviceId } from '@cicada/shared';
 import {
-  copyDurableObjectResponse,
   toDurableObjectRequest,
   toWorkerResponse,
 } from '../../infrastructure/cloudflare/worker-fetch-adapter';
@@ -46,10 +45,6 @@ export class SessionController {
       },
       { status: 404 }
     );
-  }
-
-  static async sendShortcutCommand(context: MiddlewareContext): Promise<Response> {
-    return this.forwardRegistryJSON(context, '/v1/shortcuts/command');
   }
 
   private static async handleRelayTransportConnection(
@@ -154,40 +149,4 @@ export class SessionController {
       return createPublicServerErrorResponse(requestId);
     }
   }
-
-  private static getRegistryStub(env: MiddlewareContext['env']) {
-    const registryId = env.CICADA_SESSIONS.idFromName(SESSION_CONSTANTS.REGISTRY_DO_NAME);
-    return env.CICADA_SESSIONS.get(registryId);
-  }
-
-  private static async forwardRegistryJSON(
-    context: MiddlewareContext,
-    pathname: string
-  ): Promise<Response> {
-    const { request, env, logger, requestId } = context;
-    try {
-      const registry = this.getRegistryStub(env);
-      const body = await request.text();
-      const headers = new Headers(request.headers);
-      headers.set('X-Request-ID', requestId);
-      const response = await registry.fetch(
-        toDurableObjectRequest(
-          new Request(`http://registry${pathname}`, {
-            method: request.method,
-            headers,
-            body,
-          })
-        )
-      );
-      return copyDurableObjectResponse(response);
-    } catch (error) {
-      logger.error('Registry JSON route failed', {
-        requestId,
-        error: error as Error,
-        tags: ['relay', 'registry', 'error'],
-      });
-      return createPublicServerErrorResponse(requestId);
-    }
-  }
-
 }

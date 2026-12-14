@@ -1,0 +1,121 @@
+/**
+ * MCP Gateway Route (`POST /mcp`)
+ * Connects Streamable HTTP MCP JSON-RPC 2.0 requests to the Registry Durable Object.
+ */
+
+import type { MiddlewareContext } from '../../types';
+import { SESSION_CONSTANTS } from '../../config/constants';
+import {
+  copyDurableObjectResponse,
+  toDurableObjectRequest,
+} from '../../infrastructure/cloudflare/worker-fetch-adapter';
+import {
+  handleMcpJsonRpcRequest,
+  type AuthorizedDeviceEntry,
+  type McpDispatchBridge,
+} from '../mcp/mcp-gateway';
+
+function createRegistryMcpBridge(context: MiddlewareContext): McpDispatchBridge {
+  const { env, requestId } = context;
+
+  const getRegistry = () => {
+    if (
+      typeof env.CICADA_SESSIONS?.idFromName !== 'function' ||
+      typeof env.CICADA_SESSIONS?.get !== 'function'
+    ) {
+      return undefined;
+    }
+    return env.CICADA_SESSIONS.get(
+      env.CICADA_SESSIONS.idFromName(SESSION_CONSTANTS.REGISTRY_DO_NAME)
+    );
+  };
+
+  return {
+    async listAuthorizedDevices(authorizationHeader: string) {
+      const registry = getRegistry();
+      if (!registry) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'registry_unavailable',
+          error: 'Device registry is unavailable.',
+        };
+      }
+
+      const rawResponse = await registry.fetch(
+        toDurableObjectRequest(
+          new Request('http://registry/registry/mcp/authorized-devices', {
+            method: 'POST',
+            headers: {
+              Authorization: authorizationHeader,
+              'X-Request-ID': requestId,
+            },
+          })
+        )
+      );
+      const response = await copyDurableObjectResponse(rawResponse);
+      const body = (await response.json()) as {
+        ok?: boolean;
+        devices?: AuthorizedDeviceEntry[];
+        code?: string;
+        error?: string;
+      };
+
+      if (!response.ok || body.ok === false) {
+        return {
+          ok: false,
+          status: response.status,
+          code: body.code ?? 'unauthorized',
+          error: body.error ?? 'Failed to list authorized devices.',
+        };
+      }
+
+      return {
+        ok: true,
+        devices: Array.isArray(body.devices) ? body.devices : [],
+      };
+    },
+
+    async dispatchCommand(authorizationHeader, payload) {
+      const registry = getRegistry();
+      if (!registry) {
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            code: 'agent_unavailable',
+            error: 'Device registry is unavailable.',
+          },
+        };
+      }
+
+      const rawResponse = await registry.fetch(
+        toDurableObjectRequest(
+          new Request('http://registry/v1/control/command', {
+            method: 'POST',
+            headers: {
+              Authorization: authorizationHeader,
+              'Content-Type': 'application/json',
+              'X-Request-ID': requestId,
+            },
+            body: JSON.stringify({
+              ...payload,
+              client_id: 'mcp',
+            }),
+          })
+        )
+      );
+      const response = await copyDurableObjectResponse(rawResponse);
+      const body = (await response.json()) as Record<string, unknown>;
+      return { status: response.status, body };
+    },
+  };
+}
+
+export async function handleMcpRoute(context: MiddlewareContext): Promise<Response> {
+  return handleMcpJsonRpcRequest(
+    context.request,
+    context.requestId,
+    createRegistryMcpBridge(context)
+  );
+}

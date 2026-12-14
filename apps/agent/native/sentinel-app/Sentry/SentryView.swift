@@ -3,7 +3,7 @@
 //  Sentry
 //
 //  Created by 秋星桥 on 5/24/25.
-//  P4 重构：用 CicadaUI 的 AlarmOverlayContent 组合，替换旧 texts/eye。
+//  升级为 660×316 切面光学玻璃板（Armed 熔岩琥珀威慑眼 ↔ Alarming 热力绯红告警态）。
 //
 
 import CicadaUI
@@ -12,8 +12,6 @@ import SwiftUI
 
 struct SentryView: View {
     @StateObject var sentry: Sentry
-    // P4：警戒窗口由 SkyLightOperator 创建在 SwiftUI Scene 之外，@EnvironmentObject 不可达，
-    // 故通过参数直传 AppModel.shared（由 Sentry.makeDefaultWindowController 注入）。
     @ObservedObject var appModel: AppModel
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -27,27 +25,58 @@ struct SentryView: View {
                     speed: .constant(reduceMotion ? 0 : 1),
                     noise: .constant(64)
                 )
-                    .transition(.opacity)
-                    .ignoresSafeArea()
-                Rectangle().fill(.ultraThinMaterial).opacity(0.5)
+                .transition(.opacity)
+                .ignoresSafeArea()
+                Rectangle().fill(.ultraThinMaterial).opacity(0.42)
                 AlarmOverlayContent(reason: appModel.alarm.reason) {
-                    // 停止链路：AlarmModel.stop() → controller.stop() → finishCurrentSession()。
                     Task { await appModel.alarm.stop() }
                 }
             } else {
-                // 非告警态：仅展示已激活监控占位，不暴露「停止警戒」（避免误中断监控）。
+                // Armed 非告警态：深黑切面玻璃 + 微弱熔岩琥珀辉光，不暴露停止按钮
+                ZStack {
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.92),
+                            Color(red: 0.11, green: 0.08, blue: 0.07).opacity(0.94),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    RadialGradient(
+                        colors: [
+                            Color(red: 0.94, green: 0.48, blue: 0.12).opacity(0.18),
+                            .clear,
+                        ],
+                        center: UnitPoint(x: 0.80, y: 0.50),
+                        startRadius: 12,
+                        endRadius: 220
+                    )
+                }
                 MonitoringOverlayContent()
             }
         }
-        .frame(width: 700, height: 400, alignment: .center)
-        .foregroundStyle(sentry.isAlrming ? .white : .primary)
+        .frame(width: 660, height: 316, alignment: .center)
+        .foregroundStyle(.white)
         .animation(.interactiveSpring(), value: sentry.isAlrming)
-        .background(.thinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 32))
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 34, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 34, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            .white.opacity(sentry.isAlrming ? 0.34 : 0.22),
+                            .white.opacity(0.05),
+                            (sentry.isAlrming ? Color.red : Color.orange).opacity(0.28),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.2
+                )
+        )
+        .shadow(color: .black.opacity(0.55), radius: 42, y: 18)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // 入场:Design.md §10 既定方案——spring(response: 0.4) + 轻微 scale + 淡入。
-        // 下一 runloop 启动(等 SkyLight 窗口上屏),替代原 0.25s 空等 + 1s easeInOut;
-        // 警报音与画面同帧到达。reduceMotion 退化为 0.2s 纯淡入。
         .opacity(appeared ? 1 : 0)
         .scaleEffect(reduceMotion ? 1 : (appeared ? 1 : 0.96))
         .onAppear {
@@ -63,6 +92,6 @@ struct SentryView: View {
 #Preview {
     let s = Sentry(configuration: .init(), onAlarmingActivaty: { _ in })
     SentryView(sentry: s, appModel: AppModel())
-        .onAppear { s.isAlrming = true }
-        .frame(width: 700, height: 400)
+        .onAppear { s.isAlrming = false }
+        .frame(width: 720, height: 380)
 }

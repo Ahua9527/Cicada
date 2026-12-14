@@ -7,7 +7,7 @@ enum CLICommandRoute: Equatable {
     case stop
     case restart
     case status([String])
-    case shortcut([String])
+    case grant([String])
     case run([String])
     case advanced([String])
     case help
@@ -27,7 +27,7 @@ enum CLICommandRouter {
         case "stop": return .stop
         case "restart": return .restart
         case "status": return .status(remaining)
-        case "shortcut": return .shortcut(remaining)
+        case "grant": return .grant(remaining)
         case "run": return .run(remaining)
         case "advanced": return .advanced(remaining)
         case "--help", "-h", "help": return .help
@@ -36,15 +36,15 @@ enum CLICommandRouter {
     }
 }
 
-struct ShortcutCreateArguments: Equatable {
+struct GrantCreateArguments: Equatable {
     let name: String
     let commands: [String]
     let ttlMs: Int64
 }
 
 enum CLIArgumentParser {
-    static func shortcutCreate(_ arguments: [String]) throws -> ShortcutCreateArguments {
-        var name = "Shortcut"
+    static func grantCreate(_ arguments: [String]) throws -> GrantCreateArguments {
+        var name = "Client"
         var commands = ["ping", "status"]
         var ttl: String?
         var index = 0
@@ -61,7 +61,7 @@ enum CLIArgumentParser {
                 guard index + 1 < arguments.count else {
                     throw CLIArgumentError.message("--commands 需要值")
                 }
-                commands = ShortcutGrantStore.normalizeCommands(
+                commands = ClientGrantStore.normalizeCommands(
                     arguments[index + 1].split(separator: ",").map(String.init)
                 )
                 index += 2
@@ -76,7 +76,7 @@ enum CLIArgumentParser {
             }
         }
 
-        return ShortcutCreateArguments(
+        return GrantCreateArguments(
             name: name,
             commands: commands,
             ttlMs: durationMilliseconds(ttl)
@@ -85,7 +85,7 @@ enum CLIArgumentParser {
 
     static func durationMilliseconds(_ raw: String?) -> Int64 {
         guard let raw, !raw.isEmpty else {
-            return ShortcutGrantStore.defaultTtlMs
+            return ClientGrantStore.defaultTtlMs
         }
         if let days = Int64(String(raw.dropLast())), raw.hasSuffix("d") {
             return days * 24 * 60 * 60 * 1000
@@ -96,7 +96,7 @@ enum CLIArgumentParser {
         if let minutes = Int64(String(raw.dropLast())), raw.hasSuffix("m") {
             return minutes * 60 * 1000
         }
-        return Int64(raw) ?? ShortcutGrantStore.defaultTtlMs
+        return Int64(raw) ?? ClientGrantStore.defaultTtlMs
     }
 
     static func optionalValue(_ arguments: [String], flag: String) throws -> String? {

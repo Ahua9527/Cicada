@@ -257,7 +257,7 @@ describe('WebSocket Integration Tests', () => {
       // 旧连接的 close 事件不能把新连接从房间里摘掉：命令仍然发给新连接。
       firstSocket.emit('close');
       const response = sessionManager.fetch(
-        new Request('http://session/shortcut/command', {
+        new Request('http://session/control/command', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ requestId: 'req-1', grantId: 'grant-1', command: 'ping' }),
@@ -265,11 +265,11 @@ describe('WebSocket Integration Tests', () => {
       );
       await new Promise(resolve => setTimeout(resolve, 0));
       const [dispatched] = secondSocket.send.mock.calls.map(([raw]) => JSON.parse(raw as string));
-      expect(dispatched).toMatchObject({ type: 'shortcut_command', data: { command: 'ping' } });
+      expect(dispatched).toMatchObject({ type: 'control_command', data: { command: 'ping' } });
       expect(firstSocket.send).not.toHaveBeenCalled();
       secondSocket.emit('message', {
         data: JSON.stringify({
-          type: 'shortcut_result',
+          type: 'control_result',
           id: dispatched.id,
           data: { requestId: dispatched.id, ok: true, success: true },
         }),
@@ -404,7 +404,7 @@ describe('WebSocket Integration Tests', () => {
 
       await sessionManager.addRelaySocket('test-session', socket as unknown as WebSocket);
       const response = await sessionManager.fetch(
-        new Request('http://session/shortcut/command', {
+        new Request('http://session/control/command', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ requestId: 'req-1', grantId: 'grant-1', command: 'ping' }),
@@ -472,7 +472,7 @@ describe('WebSocket Integration Tests', () => {
               connected: true,
               liveSessionId: 'session-1',
               agentIdentityPublicKey: 'agent-public-key',
-              shortcutGrants: [],
+              clientGrants: [],
               lastSeen: Date.now(),
             },
           ],
@@ -498,7 +498,7 @@ describe('WebSocket Integration Tests', () => {
           },
         ],
       });
-      expect(data.devices[0]).not.toHaveProperty('shortcutGrants');
+      expect(data.devices[0]).not.toHaveProperty('clientGrants');
       expect(data.devices[0]).not.toHaveProperty('agentIdentityPublicKey');
     });
 

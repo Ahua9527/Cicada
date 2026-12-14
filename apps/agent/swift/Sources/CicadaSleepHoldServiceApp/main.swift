@@ -6,21 +6,45 @@ struct SleepHoldServiceOptions {
     let socketPath: String
     let ownerUID: uid_t
     let ownerGID: gid_t
+    let socketMode: mode_t
 }
 
 final class SleepHoldControlServer {
     private let socketPath: String
     private let ownerUID: uid_t
     private let ownerGID: gid_t
+    private let socketMode: mode_t
     private let manager: SleepHoldSessionManager
     private var fd: Int32 = -1
+    private var lockFd: Int32 = -1
     private var running = false
 
-    init(socketPath: String, ownerUID: uid_t, ownerGID: gid_t, manager: SleepHoldSessionManager) {
+    init(
+        socketPath: String,
+        ownerUID: uid_t,
+        ownerGID: gid_t,
+        socketMode: mode_t = 0o600,
+        manager: SleepHoldSessionManager
+    ) {
         self.socketPath = socketPath
         self.ownerUID = ownerUID
         self.ownerGID = ownerGID
+        self.socketMode = socketMode
         self.manager = manager
+    }
+
+    func acquireInstanceLock() -> Bool {
+        let lockPath = socketPath + ".lock"
+        let parent = URL(fileURLWithPath: lockPath).deletingLastPathComponent().path
+        try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+        let candidate = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        guard candidate >= 0 else { return true }
+        if flock(candidate, LOCK_EX | LOCK_NB) != 0 {
+            close(candidate)
+            return false
+        }
+        lockFd = candidate
+        return true
     }
 
     func start() throws {
@@ -53,7 +77,7 @@ final class SleepHoldControlServer {
         }
 
         _ = chown(socketPath, ownerUID, ownerGID)
-        _ = chmod(socketPath, 0o600)
+        _ = chmod(socketPath, socketMode)
         fd = socketFd
         running = true
         manager.startCleanupTimer()
@@ -71,6 +95,10 @@ final class SleepHoldControlServer {
             fd = -1
         }
         _ = unlink(socketPath)
+        if lockFd >= 0 {
+            close(lockFd)
+            lockFd = -1
+        }
     }
 
     private func acceptLoop() {
@@ -171,6 +199,18 @@ private enum ServerError: Error, CustomStringConvertible {
 }
 
 private func parseOptions(_ args: [String]) throws -> SleepHoldServiceOptions {
+    // SMAppService.daemon 默认无参启动（或显式传 --system-daemon）：绑定系统级共享 socket（root:staff 0660），
+    // 免除命令行手动传 --uid/--gid，兼容当前登录用户下的 cicada-agent 与沙箱 Cicada.app。
+    if args.isEmpty || (args.count == 1 && args[0] == "--system-daemon") {
+        let staffGID: gid_t = getgrnam("staff")?.pointee.gr_gid ?? 20
+        return SleepHoldServiceOptions(
+            socketPath: "/var/tmp/cicada-sleephold.sock",
+            ownerUID: 0,
+            ownerGID: staffGID,
+            socketMode: 0o660
+        )
+    }
+
     var socketPath: String?
     var uid: uid_t?
     var gid: gid_t?
@@ -178,6 +218,14 @@ private func parseOptions(_ args: [String]) throws -> SleepHoldServiceOptions {
 
     while index < args.count {
         switch args[index] {
+        case "--system-daemon":
+            let staffGID: gid_t = getgrnam("staff")?.pointee.gr_gid ?? 20
+            return SleepHoldServiceOptions(
+                socketPath: "/var/tmp/cicada-sleephold.sock",
+                ownerUID: 0,
+                ownerGID: staffGID,
+                socketMode: 0o660
+            )
         case "--socket":
             guard index + 1 < args.count else { throw ServerError.message("--socket requires a value") }
             socketPath = args[index + 1]
@@ -203,7 +251,7 @@ private func parseOptions(_ args: [String]) throws -> SleepHoldServiceOptions {
         throw ServerError.message("--socket, --uid and --gid are required")
     }
 
-    return SleepHoldServiceOptions(socketPath: socketPath, ownerUID: uid, ownerGID: gid)
+    return SleepHoldServiceOptions(socketPath: socketPath, ownerUID: uid, ownerGID: gid, socketMode: 0o600)
 }
 
 private func copySocketPath(_ path: String, into addr: inout sockaddr_un) throws {
@@ -232,8 +280,12 @@ do {
         socketPath: options.socketPath,
         ownerUID: options.ownerUID,
         ownerGID: options.ownerGID,
+        socketMode: options.socketMode,
         manager: manager
     )
+    guard server.acquireInstanceLock() else {
+        exit(0)
+    }
     try server.start()
 
     signal(SIGINT, SIG_IGN)
@@ -251,8 +303,10 @@ do {
         exit(0)
     }
     int.resume()
-
-    RunLoop.main.run()
+    let retainedSignalSources = [term, int]
+    withExtendedLifetime(retainedSignalSources) {
+        RunLoop.main.run()
+    }
 } catch {
     fputs("cicada-sleephold failed: \(error)\n", stderr)
     exit(1)

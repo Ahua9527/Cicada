@@ -1,4 +1,13 @@
-export function shortcutFailureStatus(code?: string): number {
+import type { ClientGrantRecord } from '@cicada/shared';
+
+export type ControlCommandPayload = {
+  deviceId: string;
+  command: string;
+  requestId: string;
+  params?: Record<string, unknown>;
+};
+
+export function controlFailureStatus(code?: string): number {
   switch (code) {
     case 'grant_expired':
     case 'grant_revoked':
@@ -28,7 +37,7 @@ export function methodNotAllowed(allowed: string[]): Response {
   );
 }
 
-export function normalizeShortcutCommands(value?: string[]): string[] {
+export function normalizeGrantCommands(value?: string[]): string[] {
   if (!Array.isArray(value)) {
     return [];
   }
@@ -42,11 +51,11 @@ export function normalizeShortcutCommands(value?: string[]): string[] {
   );
 }
 
-export function normalizeShortcutGrant(
+export function normalizeClientGrant(
   deviceId: string,
-  value: Partial<ShortcutGrantRecord> | undefined,
+  value: Partial<ClientGrantRecord> | undefined,
   now: number
-): ShortcutGrantRecord | undefined {
+): ClientGrantRecord | undefined {
   if (!value || typeof value !== 'object') {
     return undefined;
   }
@@ -54,7 +63,7 @@ export function normalizeShortcutGrant(
   const name = typeof value.name === 'string' ? value.name.trim() : '';
   const tokenHash = typeof value.tokenHash === 'string' ? value.tokenHash.trim() : '';
   const tokenPreview = typeof value.tokenPreview === 'string' ? value.tokenPreview.trim() : '';
-  const allowedCommands = normalizeShortcutCommands(value.allowedCommands);
+  const allowedCommands = normalizeGrantCommands(value.allowedCommands);
   const expiresAt = typeof value.expiresAt === 'number' ? value.expiresAt : 0;
   const createdAt = typeof value.createdAt === 'number' ? value.createdAt : now;
   const updatedAt = typeof value.updatedAt === 'number' ? value.updatedAt : now;
@@ -75,16 +84,16 @@ export function normalizeShortcutGrant(
   };
 }
 
-export function extractShortcutToken(request: Request): string | undefined {
+export function extractCapabilityToken(request: Request): string | undefined {
   const authorization =
     request.headers.get('Authorization') ?? request.headers.get('authorization') ?? '';
-  return authorization.match(/^Bearer\s+(cicada_sc_[A-Za-z0-9_-]+)$/)?.[1];
+  return authorization.match(/^Bearer\s+(cicada_tk_[A-Za-z0-9_-]+)$/)?.[1];
 }
 
-export function parseShortcutCommandPayload(
+export function parseControlCommandPayload(
   payload: Record<string, unknown>,
   fallbackRequestId: string
-): ShortcutCommandPayload {
+): ControlCommandPayload {
   const deviceId = typeof payload.device_id === 'string' ? payload.device_id.trim() : '';
   const command = typeof payload.command === 'string' ? payload.command.trim() : '';
   const requestId =
@@ -98,7 +107,7 @@ export function parseShortcutCommandPayload(
   return { deviceId, command, requestId, params };
 }
 
-export function shortcutErrorResponse(
+export function controlErrorResponse(
   code: string,
   error: string,
   status: number,
@@ -132,11 +141,3 @@ export async function readJsonObject(
     return undefined;
   }
 }
-import type { ShortcutGrantRecord } from '@cicada/shared';
-
-export type ShortcutCommandPayload = {
-  deviceId: string;
-  command: string;
-  requestId: string;
-  params?: Record<string, unknown>;
-};

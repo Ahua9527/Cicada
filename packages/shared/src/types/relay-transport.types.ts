@@ -11,10 +11,10 @@ export type RelayCloseCode = (typeof RELAY_CLOSE_CODES)[keyof typeof RELAY_CLOSE
 
 export type RelayControlType =
   | 'hello'
-  | 'shortcut_grant_update'
-  | 'shortcut_grant_update_ack'
-  | 'shortcut_command'
-  | 'shortcut_result'
+  | 'grant_update'
+  | 'grant_update_ack'
+  | 'control_command'
+  | 'control_result'
   | 'ping'
   | 'pong'
   | 'error';
@@ -36,7 +36,7 @@ export interface RelayControlMessage extends RelayBaseMessage {
 
 export type RelayTransportMessage = RelayControlMessage;
 
-export interface ShortcutGrantRecord {
+export interface ClientGrantRecord {
   grantId: string;
   deviceId: DeviceId;
   name: string;
@@ -49,13 +49,14 @@ export interface ShortcutGrantRecord {
   updatedAt: Timestamp;
 }
 
-export interface ShortcutCommandRequest {
+export interface ControlCommandGatewayRequest {
   device_id: DeviceId;
   command: string;
   request_id?: string;
+  params?: Record<string, unknown>;
 }
 
-export interface ShortcutCommandResponse {
+export interface ControlCommandGatewayResponse {
   ok: boolean;
   request_id: string;
   command: string;

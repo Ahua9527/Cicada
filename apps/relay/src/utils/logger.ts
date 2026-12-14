@@ -151,11 +151,9 @@ export class SensitiveDataFilter {
     'pairingCode',
     'pairing_code',
     'payload',
-    'shortcut',
-    'shortcutToken',
     'tokenHash',
     'grantToken',
-    'cicada_sc',
+    'cicada_tk',
   ];
 
   /**

@@ -32,7 +32,7 @@ export function isValidDeviceId(value: string): boolean {
  * - ✅ 验证 device_id 格式
  * - ❌ 不验证业务逻辑（如设备状态、权限等）
  *
- * 这是 Shortcuts gateway 明文命令载荷的契约层验证器。
+ * 这是统一控制网关明文命令载荷的契约层验证器。
  * Cicada 执行层会进行额外的防御性验证。
  */
 export class CommandValidator extends BaseValidator<CommandRequest> {

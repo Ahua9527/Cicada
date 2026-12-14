@@ -16,6 +16,8 @@ struct MaintenancePane: View {
     @Environment(\.interfaceLanguageStore) private var languageStore
     @Environment(\.runStartupChecks) private var runStartupChecks
     @Environment(\.sleepHoldInstallCommand) private var sleepHoldInstallCommand
+    @Environment(\.launchSleepHoldInstaller) private var launchSleepHoldInstaller
+    @Environment(\.openSetupGuide) private var openSetupGuide
     @Environment(\.copyTextToPasteboard) private var copyTextToPasteboard
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("app.interfaceLanguage") private var fallbackInterfaceLanguage: String = "auto"
@@ -62,33 +64,48 @@ struct MaintenancePane: View {
                     .animation(.easeOut(duration: 0.2), value: appModel.sleepHold.diagnostic?.motionKey)
 
                     if let recoveryAction = appModel.sleepHold.recoveryAction {
-                        // 沙箱应用无法自动注册 root LaunchDaemon（issue #9），
-                        // 安装/修复退化为可复制命令 + 可选中文本。
                         SettingRow(
                             title: recoveryAction == .install
                                 ? String(localized: "安装 SleepHold 服务", bundle: .module)
                                 : String(localized: "重新安装 SleepHold 服务", bundle: .module),
-                            desc: recoveryAction == .install
-                                ? String(localized: "沙箱限制无法自动安装，请在终端执行命令：", bundle: .module)
-                                : String(localized: "服务已安装但无响应，请在终端执行命令重装：", bundle: .module)
+                            desc: launchSleepHoldInstaller != nil
+                                ? String(localized: "通过 macOS 原生系统守护一键启用，无需打开终端。", bundle: .module)
+                                : (recoveryAction == .install
+                                    ? String(localized: "沙箱限制无法自动安装，请在终端执行命令：", bundle: .module)
+                                    : String(localized: "服务已安装但无响应，请在终端执行命令重装：", bundle: .module))
                         ) {
-                            if let copyTextToPasteboard {
+                            if let launchSleepHoldInstaller {
+                                Button(String(localized: "一键启用守护", bundle: .module)) {
+                                    let outcome = launchSleepHoldInstaller()
+                                    switch outcome {
+                                    case .enabled:
+                                        Task { await appModel.sleepHold.refresh() }
+                                    case .requiresApproval:
+                                        openSetupGuide?()
+                                    case .failed:
+                                        openSetupGuide?()
+                                    }
+                                }
+                                .buttonStyle(PrimaryButtonStyle())
+                            } else if let copyTextToPasteboard {
                                 Button(String(localized: "复制命令", bundle: .module)) {
                                     copyTextToPasteboard(sleepHoldInstallCommand)
                                 }
                                 .buttonStyle(PrimaryButtonStyle())
                             }
                         }
-                        Text(sleepHoldInstallCommand)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.cicadaTextSecondary)
-                            .textSelection(.enabled)
-                            .padding(.horizontal, DesignMetrics.Spacing.s3)
-                            .padding(.vertical, DesignMetrics.Spacing.s2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.cicadaBgBase)
-                            .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm))
-                            .accessibilityLabel(sleepHoldInstallCommand)
+                        if launchSleepHoldInstaller == nil {
+                            Text(sleepHoldInstallCommand)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.cicadaTextSecondary)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, DesignMetrics.Spacing.s3)
+                                .padding(.vertical, DesignMetrics.Spacing.s2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.cicadaBgBase)
+                                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm))
+                                .accessibilityLabel(sleepHoldInstallCommand)
+                        }
                     }
                 }
 

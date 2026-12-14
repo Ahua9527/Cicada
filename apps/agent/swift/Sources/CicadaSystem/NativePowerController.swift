@@ -1,4 +1,3 @@
-import Carbon
 import Darwin
 import Foundation
 import IOKit.pwr_mgt
@@ -15,58 +14,6 @@ final class NativePowerController: NativePowerControlling {
         return assertionActive
     }
 
-    func sleepNow() -> Result<Void, NativeCommandError> {
-        let connect = IOPMFindPowerManagement(mach_port_t(MACH_PORT_NULL))
-        guard connect != 0 else {
-            return .failure(.message("无法连接系统电源管理服务"))
-        }
-        defer { IOServiceClose(connect) }
-
-        let result = IOPMSleepSystem(connect)
-        guard result == kIOReturnSuccess else {
-            return .failure(.message("原生休眠调用失败: \(describeIOStatus(result))"))
-        }
-
-        return .success(())
-    }
-
-    /// restart/shutdown 走 loginwindow 的 Finder 电源事件（kAEFinderEvents 套件），
-    /// 与系统菜单行为一致；守护进程运行在用户 Aqua session，无需 root。
-    func restartSystem() -> Result<Void, NativeCommandError> {
-        sendLoginWindowEvent(kAERestart, label: "重启")
-    }
-
-    func shutdownSystem() -> Result<Void, NativeCommandError> {
-        sendLoginWindowEvent(kAEShutDown, label: "关机")
-    }
-
-    /// 仅构造 loginwindow 电源事件描述符，不发送。
-    /// 抽出独立方法：单测可校验事件类别（FNDR）、事件 ID（rest/shut）与目标，
-    /// 而不真正触发重启/关机。
-    static func makeLoginWindowEvent(_ eventID: AEEventID) -> NSAppleEventDescriptor {
-        NSAppleEventDescriptor(
-            eventClass: AEEventClass(kAEFinderEvents),
-            eventID: eventID,
-            targetDescriptor: NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow"),
-            returnID: AEReturnID(kAutoGenerateReturnID),
-            transactionID: AETransactionID(kAnyTransactionID)
-        )
-    }
-
-    private func sendLoginWindowEvent(_ eventID: AEEventID, label: String) -> Result<Void, NativeCommandError> {
-        let descriptor = Self.makeLoginWindowEvent(eventID)
-        do {
-            // .noReply：事件送达 loginwindow 即返回，电源动作由系统立即执行。
-            _ = try descriptor.sendEvent(
-                options: [.noReply],
-                timeout: TimeInterval(kAEDefaultTimeout)
-            )
-            return .success(())
-        } catch {
-            return .failure(.message("\(label)失败: \(error.localizedDescription)"))
-        }
-    }
-
     func startNoSleepAssertion() -> Result<String, NativeCommandError> {
         lock.lock()
         defer { lock.unlock() }
@@ -79,7 +26,7 @@ final class NativePowerController: NativePowerControlling {
         let result = IOPMAssertionCreateWithDescription(
             kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
             "Cicada Prevent Sleep" as CFString,
-            "Cicada remote command requested no-sleep mode" as CFString,
+            "Cicada work session requested no-sleep mode" as CFString,
             "Cicada is keeping this Mac awake" as CFString,
             nil,
             0,

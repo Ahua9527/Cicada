@@ -9,12 +9,14 @@ public enum RelayURLBuilder {
     public static func buildAgentWebSocketRequest(
         config: CicadaConfig,
         liveSessionId: String,
-        identity: RelayIdentity
+        identity: RelayIdentity,
+        enrollmentCode: String? = nil
     ) -> URLRequest? {
         buildAgentWebSocketRequest(
             config: config,
             liveSessionId: liveSessionId,
             identity: identity,
+            enrollmentCode: enrollmentCode,
             signer: { try identity.signBase64($0) }
         )
     }
@@ -23,10 +25,15 @@ public enum RelayURLBuilder {
         config: CicadaConfig,
         liveSessionId: String,
         identity: RelayIdentity,
+        enrollmentCode: String? = nil,
         signer: (Data) throws -> String
     ) -> URLRequest? {
+        let trimmedEnrollmentCode = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeEnrollmentCode = (trimmedEnrollmentCode?.isEmpty == false) ? trimmedEnrollmentCode : nil
+
         guard !containsForbiddenHeaderControlBytes(config.deviceId),
               !containsForbiddenHeaderControlBytes(identity.signingPublicKeyBase64),
+              activeEnrollmentCode.map({ !containsForbiddenHeaderControlBytes($0) }) ?? true,
               let url = buildAgentWebSocketURL(config: config, liveSessionId: liveSessionId) else {
             return nil
         }
@@ -37,7 +44,8 @@ public enum RelayURLBuilder {
             sessionId: liveSessionId,
             agentIdentityPublicKey: identity.signingPublicKeyBase64,
             timestamp: timestamp,
-            nonce: nonce
+            nonce: nonce,
+            enrollmentCode: activeEnrollmentCode
         )
         guard let signature = try? signer(transcript),
               !signature.isEmpty,
@@ -47,6 +55,9 @@ public enum RelayURLBuilder {
         var request = URLRequest(url: url)
         request.setValue(config.deviceId, forHTTPHeaderField: "x-device-id")
         request.setValue(identity.signingPublicKeyBase64, forHTTPHeaderField: "x-agent-identity-public-key")
+        if let activeEnrollmentCode {
+            request.setValue(activeEnrollmentCode, forHTTPHeaderField: "x-agent-enrollment-code")
+        }
         request.setValue(String(timestamp), forHTTPHeaderField: "x-agent-registration-timestamp")
         request.setValue(nonce, forHTTPHeaderField: "x-agent-registration-nonce")
         request.setValue(signature, forHTTPHeaderField: "x-agent-registration-signature")

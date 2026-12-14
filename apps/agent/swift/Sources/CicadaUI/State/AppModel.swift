@@ -13,6 +13,8 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var config: ConfigModel
     @Published var sleepHold: SleepHoldModel
     @Published public private(set) var alarm: AlarmModel
+    @Published public private(set) var privacyShield: PrivacyShieldModel
+    @Published public private(set) var localInstrument: LocalInstrumentModel
     /// 启动检查诊断：宿主 `runStartupChecks` 后将失败项映射写入，供维护页诊断卡展示。
     @Published private(set) var startupDiagnostic: Diagnostic?
 
@@ -47,6 +49,19 @@ public final class AppModel: ObservableObject {
         self.config = configModel
         self.sleepHold = SleepHoldModel(client: sleepHoldClient)
         self.alarm = AlarmModel()
+        self.privacyShield = PrivacyShieldModel()
+        self.localInstrument = LocalInstrumentModel.live()
+    }
+
+    /// SleepHold 合盖防休眠守护是否已安装并正常响应（供宿主权限引导中心读取）。
+    public var isSleepHoldReady: Bool {
+        sleepHold.serviceInstalled && sleepHold.serviceResponding
+    }
+
+    /// 供宿主权限引导中心主动刷新 SleepHold 状态。
+    @discardableResult
+    public func refreshSleepHold() async -> Bool {
+        await sleepHold.refresh()
     }
 
     /// 启动轮询。周期稳定（sleep 不计入 IPC 耗时），连续失败时指数退避拉长间隔，
@@ -100,6 +115,7 @@ public final class AppModel: ObservableObject {
         async let s = sentinels.refresh()
         async let h = sleepHold.refresh()
         let (sentinelOk, _) = await (s, h)
+        localInstrument.refreshFromHost(deviceId: config.draft.deviceId)
         return sentinelOk
     }
 

@@ -24,9 +24,7 @@ public final class DaemonManager {
     }
 
     public func install(sourceBinaryPath: String? = nil) throws {
-        guard fm.fileExists(atPath: RuntimePaths.configPath) else {
-            throw CicadaError.io("缺少配置文件: \(RuntimePaths.configPath)。请先执行 cicada setup --relay-url <url>")
-        }
+        _ = try ConfigStore().initializeLocalDefaultIfNeeded()
 
         let source = resolveSourceBinaryPath(sourceBinaryPath)
         guard fm.fileExists(atPath: source) else {
@@ -78,7 +76,7 @@ public final class DaemonManager {
     }
 
     public func status() -> DaemonStatus {
-        let installed = fm.fileExists(atPath: RuntimePaths.daemonPlistPath) && fm.fileExists(atPath: RuntimePaths.daemonBinaryPath)
+        let installed = fm.fileExists(atPath: RuntimePaths.daemonPlistPath)
         let list = runner.run("/bin/launchctl", args: ["list"], timeoutMs: 5_000)
         let running = list.code == 0 && list.stdout.contains(RuntimePaths.daemonLabel)
 
@@ -86,7 +84,7 @@ public final class DaemonManager {
             installed: installed,
             running: running,
             plistPath: RuntimePaths.daemonPlistPath,
-            binaryPath: RuntimePaths.daemonBinaryPath
+            binaryPath: RuntimePaths.resolveDaemonSourceBinaryPath()
         )
     }
 

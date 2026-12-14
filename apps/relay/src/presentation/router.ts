@@ -9,9 +9,10 @@ import {
   handleStatusRoute,
   handleDeviceListRoute,
   handleHealthRoute,
-  handleShortcutCommandRoute,
   handleAdminDeviceResetRoute,
   handleAdminEnrollmentCodeRoute,
+  handleControlCommandRoute,
+  handleMcpRoute,
 } from './routes';
 import { sanitizeRequestUrl } from './request-url-sanitizer';
 import { createPublicServerErrorResponse } from './public-error-response';
@@ -39,7 +40,8 @@ export class Router {
       { pattern: /^\/$/, methods: ['GET'], handler: additionalHandlers.handleRoot },
       { pattern: /^\/favicon\.ico$/, methods: ['GET'], handler: additionalHandlers.handleFavicon },
       { pattern: /^\/relay\/[^/]+$/, methods: ['GET'], handler: handleWebSocketRoute },
-      { pattern: /^\/v1\/shortcuts\/command$/, methods: ['POST'], handler: handleShortcutCommandRoute },
+      { pattern: /^\/v1\/control\/command$/, methods: ['POST'], handler: handleControlCommandRoute },
+      { pattern: /^\/mcp$/, methods: ['POST'], handler: handleMcpRoute },
       { pattern: /^\/v1\/admin\/device-reset$/, methods: ['POST'], handler: handleAdminDeviceResetRoute },
       { pattern: /^\/v1\/admin\/enrollment-codes$/, methods: ['POST'], handler: handleAdminEnrollmentCodeRoute },
       { pattern: /^\/status$/, methods: ['GET'], handler: handleStatusRoute },

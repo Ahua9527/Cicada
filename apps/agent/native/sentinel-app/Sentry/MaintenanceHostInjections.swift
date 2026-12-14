@@ -18,7 +18,9 @@ import AppKit
 import AVFoundation
 import CicadaUI
 import LaunchAtLogin
+import ServiceManagement
 import SwiftUI
+import SystemSettingsKit
 
 enum MaintenanceHostInjections {
     /// 构建维护页 FolderGrid 的 4 个按钮行为：
@@ -98,6 +100,51 @@ enum MaintenanceHostInjections {
         "\"\(Bundle.main.bundlePath)/Contents/Helpers/cicada\" advanced sleep install"
     }
 
+    /// 首次启动本机后台控制服务（cicada-agent）的终端安装/启动命令。
+    static var daemonInstallCommand: String {
+        "\"\(Bundle.main.bundlePath)/Contents/Helpers/cicada\" advanced daemon install"
+    }
+
+    /// 通过 macOS 13+ 原生 `SMAppService.agent` 注册并拉起包内 `Contents/Helpers/cicada-agent`，
+    /// 彻底规避沙箱下写入 `.command` 被系统自动附加 `com.apple.quarantine` 导致无法执行的问题。
+    static func launchDaemonInstaller() -> DaemonServiceInstallOutcome {
+        registerSMService(SMAppService.agent(plistName: "com.cicada.agent.plist"))
+    }
+
+    /// 通过 macOS 13+ 原生 `SMAppService.daemon` 注册包内 `Contents/Helpers/cicada-sleephold`，
+    /// 实现免终端命令安装合盖防休眠特权守护。
+    static func launchSleepHoldInstaller() -> DaemonServiceInstallOutcome {
+        registerSMService(SMAppService.daemon(plistName: "com.cicada.sleephold.plist"))
+    }
+
+    private static func registerSMService(_ service: SMAppService) -> DaemonServiceInstallOutcome {
+        do {
+            if service.status == .enabled {
+                try? service.unregister()
+            }
+            try service.register()
+            switch service.status {
+            case .enabled:
+                return .enabled
+            case .requiresApproval:
+                Task { @MainActor in
+                    SystemSettings.open(.loginItems)
+                }
+                return .requiresApproval
+            default:
+                return .failed("服务状态为 \(service.status.rawValue)")
+            }
+        } catch {
+            if service.status == .requiresApproval {
+                Task { @MainActor in
+                    SystemSettings.open(.loginItems)
+                }
+                return .requiresApproval
+            }
+            return .failed(error.localizedDescription)
+        }
+    }
+
     /// 「复制命令」按钮行为：写入系统剪贴板。
     static func copyTextToPasteboard(_ text: String) {
         NSPasteboard.general.clearContents()
@@ -135,6 +182,12 @@ enum MaintenanceHostInjections {
 /// `.modifier(hostMaintenanceInjections(appDelegate: appDelegate))`。
 struct HostMaintenanceInjectionsModifier: ViewModifier {
     @ObservedObject var appDelegate: AppDelegate
+    @State private var showSetupGuide = false
+    @State private var didEvaluateAutoOnboarding = false
+
+    private var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
 
     func body(content: Content) -> some View {
         content
@@ -146,6 +199,14 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
                 await MaintenanceHostInjections.requestCameraPermission()
             }
             .environment(\.sleepHoldInstallCommand, MaintenanceHostInjections.sleepHoldInstallCommand)
+            .environment(\.daemonInstallCommand, MaintenanceHostInjections.daemonInstallCommand)
+            .environment(\.launchDaemonInstaller, MaintenanceHostInjections.launchDaemonInstaller)
+            .environment(\.launchSleepHoldInstaller, MaintenanceHostInjections.launchSleepHoldInstaller)
+            .environment(\.openSetupGuide) {
+                Task { @MainActor in
+                    showSetupGuide = true
+                }
+            }
             .environment(\.copyTextToPasteboard, MaintenanceHostInjections.copyTextToPasteboard)
             .environment(\.cameraOptions) {
                 MaintenanceHostInjections.availableCameraOptions()
@@ -160,6 +221,19 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
                     // （否则失败项只留在 AppDelegate.startupDiagnostics，UI 无任何读取者）。
                     let messages = appDelegate.startupDiagnostics.map(\.message).joined(separator: "\n")
                     AppModel.shared.setStartupDiagnostic(message: messages.isEmpty ? nil : messages)
+                }
+            }
+            .sheet(isPresented: $showSetupGuide) {
+                OnboardingPermissionsSheet(appModel: AppModel.shared) {
+                    showSetupGuide = false
+                }
+            }
+            .task {
+                guard !isRunningTests, !didEvaluateAutoOnboarding else { return }
+                didEvaluateAutoOnboarding = true
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                if !AppModel.shared.localInstrument.isLocalDaemonReady {
+                    showSetupGuide = true
                 }
             }
     }

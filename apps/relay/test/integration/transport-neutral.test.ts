@@ -4,8 +4,8 @@ import { SessionManagerDO } from '../../src/infrastructure/persistence';
 import { SESSION_CONSTANTS } from '../../src/config/constants';
 import type { Env } from '../../src/types';
 
-describe('Shortcuts-only relay transport', () => {
-  const token = 'cicada_sc_test_token';
+describe('Controls-only relay transport', () => {
+  const token = 'cicada_tk_test_token';
   const tokenHash = Buffer.from('token-hash').toString('base64url');
   const deviceId = 'MAC_1234567890ABCDEF1234567890ABCDEF';
   const digestBytes = (value: string): ArrayBuffer => {
@@ -130,7 +130,7 @@ describe('Shortcuts-only relay transport', () => {
       agentIdentityPublicKey: 'fixture-public-key',
     });
     const responsePromise = session.fetch(
-      new Request('http://session/shortcut/command', {
+      new Request('http://session/control/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -144,7 +144,7 @@ describe('Shortcuts-only relay transport', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     const command = agent.send.mock.calls
       .map(([raw]) => JSON.parse(raw as string))
-      .find((message) => message.type === 'shortcut_command');
+      .find((message) => message.type === 'control_command');
     agent.emit('message', {
       data: JSON.stringify({
         ...result,
@@ -155,10 +155,10 @@ describe('Shortcuts-only relay transport', () => {
     return { command, response: await responsePromise };
   };
 
-  it('emits the shared shortcut_command wire shape', async () => {
-    const fixture = loadTransportFixture('shortcut_command');
+  it('emits the shared control_command wire shape', async () => {
+    const fixture = loadTransportFixture('control_command');
     const { command, response } = await executeFixtureResult(
-      loadTransportFixture('shortcut_result_success')
+      loadTransportFixture('control_result_success')
     );
     expect(response.status).toBe(200);
     expect(command.id).toEqual(expect.any(String));
@@ -177,10 +177,10 @@ describe('Shortcuts-only relay transport', () => {
     ['success', 200],
     ['failure', 403],
   ] as const) {
-    it(`maps the shared shortcut_result ${name} to HTTP`, async () => {
-      const fixture = loadTransportFixture(`shortcut_result_${name}`);
+    it(`maps the shared control_result ${name} to HTTP`, async () => {
+      const fixture = loadTransportFixture(`control_result_${name}`);
       expectKeys(fixture, ['type', 'id', 'from', 'sent_at', 'data']);
-      expect(fixture.type).toBe('shortcut_result');
+      expect(fixture.type).toBe('control_result');
       expect(fixture.id).toBe(fixture.data.requestId);
       expect(fixture.from).toBe('agent');
       expect(fixture.sent_at).toEqual(expect.any(Number));
@@ -212,19 +212,19 @@ describe('Shortcuts-only relay transport', () => {
     });
   }
 
-  it('fails a shortcut_result without an explicit ok field', async () => {
-    const fixture = loadTransportFixture('shortcut_result_success');
+  it('fails a control_result without an explicit ok field', async () => {
+    const fixture = loadTransportFixture('control_result_success');
     delete fixture.data.ok;
     const { response } = await executeFixtureResult(fixture);
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ ok: false, success: true, message: 'pong' });
   });
 
-  it('accepts the shared shortcut_grant_update and emits the shared ack', async () => {
-    const fixture = loadTransportFixture('shortcut_grant_update');
-    const ackFixture = loadTransportFixture('shortcut_grant_update_ack');
+  it('accepts the shared grant_update and emits the shared ack', async () => {
+    const fixture = loadTransportFixture('grant_update');
+    const ackFixture = loadTransportFixture('grant_update_ack');
     expectKeys(fixture, ['type', 'from', 'sent_at', 'data']);
-    expect(fixture.type).toBe('shortcut_grant_update');
+    expect(fixture.type).toBe('grant_update');
     expect(fixture.from).toBe('agent');
     expect(fixture.sent_at).toEqual(expect.any(Number));
     expectKeys(fixture.data, ['state', 'grant']);
@@ -250,11 +250,11 @@ describe('Shortcuts-only relay transport', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     const ack = agent.send.mock.calls
       .map(([raw]) => JSON.parse(raw as string))
-      .find((message) => message.type === 'shortcut_grant_update_ack');
+      .find((message) => message.type === 'grant_update_ack');
     expect(ack.sent_at).toEqual(expect.any(Number));
     expect({ ...ack, sent_at: 1704067200000 }).toEqual(ackFixture);
     const records = storedValues[SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY];
-    expect(records.find((record: any) => record.deviceId === deviceId).shortcutGrants).toEqual([
+    expect(records.find((record: any) => record.deviceId === deviceId).clientGrants).toEqual([
       fixture.data.grant,
     ]);
   });
@@ -339,7 +339,7 @@ describe('Shortcuts-only relay transport', () => {
     expect((await registry.fetch(request)).status).toBe(404);
   });
 
-  it('executes a valid Shortcuts token through the online agent session', async () => {
+  it('executes a valid Controls token through the online agent session', async () => {
     const rooms = new Map<string, SessionManagerDO>();
     const registryRef: { current?: SessionManagerDO } = {};
     const env = createEnv(() => registryRef.current!, rooms);
@@ -352,16 +352,16 @@ describe('Shortcuts-only relay transport', () => {
 
     agent.emit('message', {
       data: JSON.stringify({
-        type: 'shortcut_grant_update',
+        type: 'grant_update',
         from: 'agent',
         data: {
           state: 'active',
           grant: {
             grantId: 'grant-1',
             deviceId,
-            name: 'iPhone Shortcut',
+            name: 'iPhone Control',
             tokenHash,
-            tokenPreview: 'cicada_sc_te...oken',
+            tokenPreview: 'cicada_tk_te...oken',
             allowedCommands: ['ping', 'status'],
             expiresAt: Date.now() + 60_000,
             createdAt: Date.now(),
@@ -374,7 +374,7 @@ describe('Shortcuts-only relay transport', () => {
 
     const app = new CicadaRelayApp(env);
     const requestPromise = app.handle(
-      new Request('http://localhost/v1/shortcuts/command', {
+      new Request('http://localhost/v1/control/command', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -393,12 +393,12 @@ describe('Shortcuts-only relay transport', () => {
 
     const [sentCommand] = agent.send.mock.calls
       .map(([raw]) => JSON.parse(raw as string))
-      .filter(message => message.type === 'shortcut_command');
+      .filter(message => message.type === 'control_command');
     const internalRequestId = sentCommand.data.requestId;
     expect(internalRequestId).not.toBe('req-1');
     agent.emit('message', {
       data: JSON.stringify({
-        type: 'shortcut_result',
+        type: 'control_result',
         id: internalRequestId,
         data: {
           requestId: internalRequestId,
@@ -421,7 +421,7 @@ describe('Shortcuts-only relay transport', () => {
     });
   });
 
-  it('keeps concurrent Shortcuts commands independent when clients reuse request_id', async () => {
+  it('keeps concurrent Controls commands independent when clients reuse request_id', async () => {
     const rooms = new Map<string, SessionManagerDO>();
     const registryRef: { current?: SessionManagerDO } = {};
     const env = createEnv(() => registryRef.current!, rooms);
@@ -434,16 +434,16 @@ describe('Shortcuts-only relay transport', () => {
 
     agent.emit('message', {
       data: JSON.stringify({
-        type: 'shortcut_grant_update',
+        type: 'grant_update',
         from: 'agent',
         data: {
           state: 'active',
           grant: {
             grantId: 'grant-1',
             deviceId,
-            name: 'iPhone Shortcut',
+            name: 'iPhone Control',
             tokenHash,
-            tokenPreview: 'cicada_sc_te...oken',
+            tokenPreview: 'cicada_tk_te...oken',
             allowedCommands: ['ping', 'status'],
             expiresAt: Date.now() + 60_000,
             createdAt: Date.now(),
@@ -455,9 +455,9 @@ describe('Shortcuts-only relay transport', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
 
     const app = new CicadaRelayApp(env);
-    const postShortcut = (command: string) =>
+    const postControl = (command: string) =>
       app.handle(
-        new Request('http://localhost/v1/shortcuts/command', {
+        new Request('http://localhost/v1/control/command', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -473,13 +473,13 @@ describe('Shortcuts-only relay transport', () => {
         { waitUntil: jest.fn(), passThroughOnException: jest.fn() } as any
       );
 
-    const firstRequest = postShortcut('ping');
-    const secondRequest = postShortcut('status');
+    const firstRequest = postControl('ping');
+    const secondRequest = postControl('status');
     await new Promise(resolve => setTimeout(resolve, 0));
 
     const sentCommands = agent.send.mock.calls
       .map(([raw]) => JSON.parse(raw as string))
-      .filter(message => message.type === 'shortcut_command');
+      .filter(message => message.type === 'control_command');
     expect(sentCommands).toHaveLength(2);
     const firstInternalId = sentCommands[0].data.requestId;
     const secondInternalId = sentCommands[1].data.requestId;
@@ -489,7 +489,7 @@ describe('Shortcuts-only relay transport', () => {
 
     agent.emit('message', {
       data: JSON.stringify({
-        type: 'shortcut_result',
+        type: 'control_result',
         id: secondInternalId,
         data: {
           requestId: secondInternalId,
@@ -502,7 +502,7 @@ describe('Shortcuts-only relay transport', () => {
     });
     agent.emit('message', {
       data: JSON.stringify({
-        type: 'shortcut_result',
+        type: 'control_result',
         id: firstInternalId,
         data: {
           requestId: firstInternalId,
@@ -532,11 +532,11 @@ describe('Shortcuts-only relay transport', () => {
     });
   });
 
-  it('rejects malformed public Shortcuts JSON as an invalid shortcut command', async () => {
+  it('rejects malformed public Controls JSON as an invalid control command', async () => {
     const env = createEnv();
     const app = new CicadaRelayApp(env);
     const response = await app.handle(
-      new Request('http://localhost/v1/shortcuts/command', {
+      new Request('http://localhost/v1/control/command', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -551,14 +551,14 @@ describe('Shortcuts-only relay transport', () => {
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({
       ok: false,
-      code: 'invalid_shortcut_command',
+      code: 'invalid_control_command',
     });
   });
 
-  it('rejects malformed internal shortcut dispatch JSON as an invalid shortcut command', async () => {
+  it('rejects malformed internal control dispatch JSON as an invalid control command', async () => {
     const session = new SessionManagerDO(createMockState('session-live-1'), {} as Env);
     const response = await session.fetch(
-      new Request('http://session/shortcut/command', {
+      new Request('http://session/control/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{',
@@ -568,33 +568,33 @@ describe('Shortcuts-only relay transport', () => {
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({
       ok: false,
-      code: 'invalid_shortcut_command',
+      code: 'invalid_control_command',
     });
   });
 
-  it('returns 504 when the online agent does not answer a shortcut command', async () => {
+  it('returns 504 when the online agent does not answer a control command', async () => {
     const rooms = new Map<string, SessionManagerDO>();
     const registryRef: { current?: SessionManagerDO } = {};
     const env = createEnv(() => registryRef.current!, rooms);
     registryRef.current = await createOnlineRegistry(env, 'session-live-1');
     const session = new SessionManagerDO(createMockState('session-live-1'), env, {
-      shortcutCommandTimeoutMs: 1,
+      controlCommandTimeoutMs: 1,
     });
     rooms.set('session-live-1', session);
     const agent = createMockSocket();
     await session.addRelaySocket('session-live-1', agent as unknown as WebSocket, { deviceId });
     agent.emit('message', {
       data: JSON.stringify({
-        type: 'shortcut_grant_update',
+        type: 'grant_update',
         from: 'agent',
         data: {
           state: 'active',
           grant: {
             grantId: 'grant-1',
             deviceId,
-            name: 'iPhone Shortcut',
+            name: 'iPhone Control',
             tokenHash,
-            tokenPreview: 'cicada_sc_te...oken',
+            tokenPreview: 'cicada_tk_te...oken',
             allowedCommands: ['ping'],
             expiresAt: Date.now() + 60_000,
             createdAt: Date.now(),
@@ -607,7 +607,7 @@ describe('Shortcuts-only relay transport', () => {
 
     const app = new CicadaRelayApp(env);
     const response = await app.handle(
-      new Request('http://localhost/v1/shortcuts/command', {
+      new Request('http://localhost/v1/control/command', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -619,7 +619,7 @@ describe('Shortcuts-only relay transport', () => {
       { waitUntil: jest.fn(), passThroughOnException: jest.fn() } as any
     );
 
-    expect(agent.send).toHaveBeenCalledWith(expect.stringContaining('"type":"shortcut_command"'));
+    expect(agent.send).toHaveBeenCalledWith(expect.stringContaining('"type":"control_command"'));
     expect(response.status).toBe(504);
     expect((await response.json()) as any).toMatchObject({
       ok: false,
@@ -628,7 +628,7 @@ describe('Shortcuts-only relay transport', () => {
     });
   });
 
-  it('rejects invalid, expired, revoked, unauthorized, and offline shortcut commands', async () => {
+  it('rejects invalid, expired, revoked, unauthorized, and offline control commands', async () => {
     const now = Date.now();
     const registryRef: { current?: SessionManagerDO } = {};
     const env = createEnv(() => registryRef.current!);
@@ -640,7 +640,7 @@ describe('Shortcuts-only relay transport', () => {
             connected: false,
             liveSessionId: 'session-live-1',
             lastSeen: now,
-            shortcutGrants: [
+            clientGrants: [
               {
                 grantId: 'grant-1',
                 deviceId,
@@ -689,7 +689,7 @@ describe('Shortcuts-only relay transport', () => {
     const post = async (hashBytes: string, command = 'ping') => {
       (global.crypto.subtle.digest as jest.Mock).mockResolvedValueOnce(digestBytes(hashBytes));
       return app.handle(
-        new Request('http://localhost/v1/shortcuts/command', {
+        new Request('http://localhost/v1/control/command', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

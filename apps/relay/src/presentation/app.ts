@@ -163,7 +163,8 @@ export class CicadaRelayApp {
       status: 'running',
       endpoints: {
         agent_websocket: '/relay/:liveSession',
-        shortcuts_command: '/v1/shortcuts/command',
+        control_command: '/v1/control/command',
+        mcp: '/mcp',
         status: '/status',
         devices: '/devices',
         health: '/health',

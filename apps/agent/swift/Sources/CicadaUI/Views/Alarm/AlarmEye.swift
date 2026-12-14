@@ -1,93 +1,144 @@
 import SwiftUI
 
-/// 警戒眼睛动画视图。
+/// 警戒眼睛动画视图（支持 `.armed` 熔岩琥珀警戒态 与 `.alarming` 热力绯红告警态）。
 ///
-/// 纯 SwiftUI 实现，用 `Canvas` 绘制 36 条外层径向黑线（20s 旋转）+ 24 条内层红色线
-/// （半径 75%）+ 瞳孔径向渐变（2s 缩放脉动）+ 反光点（2s 透明度闪烁）。
-/// `reduceMotion` 时三动画均传 `nil`，`.onAppear` guard，保留静态构图不消失。
-///
-/// 对照 Design.md §5.2 与现有 `EyeView.swift` 构图常量，不改动画数值。
-struct AlarmEye: View {
+/// 纯 SwiftUI 实现：外圈光学护环 + 径向虹膜渐变 + `Canvas` 36 条旋转径向细纹（20s/圈）
+/// + 24 条内圈微纹 + 脉动深邃瞳孔 + 蓝宝石凸面玻璃穹顶高光反光。
+/// `reduceMotion` 时全部动画返回 `nil`，`.onAppear` guard，保留静态构图不消失。
+public struct AlarmEye: View {
+    public enum Mode: Sendable, Equatable {
+        /// 已布防监控态（熔岩琥珀威慑眼，零荧光绿）
+        case armed
+        /// 告警触发态（热力绯红高警觉眼）
+        case alarming
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    // MARK: - 动画驱动值
+    public let mode: Mode
 
-    /// 外层 36 条径向线的整体旋转角度（20s 一圈）。
     @State private var rotation: Double = 0
-    /// 瞳孔 2s 缩放脉动开关。
     @State private var pulse: Bool = false
-    /// 反光点 2s 透明度闪烁开关。
     @State private var shimmer: Bool = false
 
-    // MARK: - 构图常量（对照 Design.md §5.2 + 现有 EyeView.swift，不改动效数值）
+    private let outerSize: CGFloat = 188
+    private let irisSize: CGFloat = 166
+    private let innerLineScale: CGFloat = 0.74
+    private let pupilSize: CGFloat = 52
+    private let reflectionSize: CGFloat = 9
 
-    /// 外层眼白边框直径。
-    private let outerSize: CGFloat = 200
-    /// 虹膜渐变直径。
-    private let irisSize: CGFloat = 180
-    /// 内层线半径相对外层的比例（75%）。
-    private let innerLineScale: CGFloat = 0.75
-    /// 瞳孔直径。
-    private let pupilSize: CGFloat = 50
-    /// 反光点直径。
-    private let reflectionSize: CGFloat = 8
+    public init(mode: Mode = .alarming) {
+        self.mode = mode
+    }
 
-    var body: some View {
+    public var body: some View {
         ZStack {
-            // ① 眼白边框：8px 橙色环
-            Circle()
-                .stroke(Color.orange.opacity(0.3), lineWidth: 8)
-                .frame(width: outerSize, height: outerSize)
-
-            // ② 虹膜渐变：radial red→orange→red
+            // ⓪ 柔和无边界外围光学光晕（置于 clipShape(Circle()) 之外，彻底杜绝方形边界裁切）
             Circle()
                 .fill(
                     RadialGradient(
-                        gradient: Gradient(colors: [
-                            Color.red.opacity(0.8),
-                            Color.orange,
-                            Color.red.opacity(0.9),
+                        gradient: Gradient(stops: [
+                            .init(color: glowColor.opacity(mode == .alarming ? 0.44 : 0.30), location: 0.44),
+                            .init(color: glowColor.opacity(mode == .alarming ? 0.16 : 0.10), location: 0.70),
+                            .init(color: glowColor.opacity(0.0), location: 1.0),
                         ]),
                         center: .center,
-                        startRadius: 30,
-                        endRadius: 90
+                        startRadius: outerSize * 0.36,
+                        endRadius: outerSize * 0.5 + 26
                     )
                 )
-                .frame(width: irisSize, height: irisSize)
+                .frame(width: outerSize + 52, height: outerSize + 52)
+                .allowsHitTesting(false)
 
-            // ③ 外层 36 条径向黑线（Canvas）+ 20s 旋转
-            outerLines
-                .rotationEffect(.degrees(rotation))
-                .animation(rotationAnimation, value: rotation)
+            ZStack {
+                // ① 光学外环与深邃底座
+                Circle()
+                    .fill(Color.black.opacity(0.72))
+                    .frame(width: outerSize, height: outerSize)
 
-            // ④ 内层 24 条红色线（Canvas，半径 75%）
-            innerLines
+                Circle()
+                    .stroke(outerRingColor, lineWidth: 6)
+                    .frame(width: outerSize - 3, height: outerSize - 3)
 
-            // ⑤ 瞳孔：black→red 径向 + 2s 缩放脉动
-            Circle()
-                .fill(
-                    RadialGradient(
-                        gradient: Gradient(colors: [Color.black, Color.red.opacity(0.2)]),
-                        center: .center,
-                        startRadius: 5,
-                        endRadius: 25
+                // ② 虹膜径向渐变（熔岩琥珀 / 热力绯红）
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            gradient: Gradient(colors: irisColors),
+                            center: .center,
+                            startRadius: 24,
+                            endRadius: irisSize / 2
+                        )
                     )
-                )
-                .frame(width: pupilSize, height: pupilSize)
-                .scaleEffect(reduceMotion ? 1 : (pulse ? 0.8 : 1))
-                .animation(pulseAnimation, value: pulse)
+                    .frame(width: irisSize, height: irisSize)
 
-            // ⑥ 反光点：2s 透明度闪烁
-            Circle()
-                .fill(Color.red.opacity(0.6))
-                .frame(width: reflectionSize, height: reflectionSize)
-                .opacity(reduceMotion ? 0.6 : (shimmer ? 0.8 : 0.3))
-                .animation(shimmerAnimation, value: shimmer)
+                // ③ 外层 36 条径向细纹（Canvas）+ 慢速光学旋转
+                outerLines
+                    .rotationEffect(.degrees(rotation))
+                    .animation(rotationAnimation, value: rotation)
+
+                // ④ 内层 24 条微光纹理（半径 74%）
+                innerLines
+
+                // ⑤ 深邃瞳孔 + 呼吸脉动
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            gradient: Gradient(colors: [
+                                Color.black,
+                                Color.black.opacity(0.95),
+                                pupilRimColor,
+                            ]),
+                            center: .center,
+                            startRadius: 4,
+                            endRadius: pupilSize / 2
+                        )
+                    )
+                    .frame(width: pupilSize, height: pupilSize)
+                    .scaleEffect(reduceMotion ? 1 : (pulse ? 0.84 : 1.0))
+                    .animation(pulseAnimation, value: pulse)
+
+                // ⑥ 蓝宝石凸面玻璃穹顶弧形反光（左上角光学高光）
+                Ellipse()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(mode == .alarming ? 0.34 : 0.28),
+                                Color.white.opacity(0.02),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: irisSize * 0.62, height: irisSize * 0.30)
+                    .offset(x: -10, y: -irisSize * 0.25)
+                    .rotationEffect(.degrees(-14))
+
+                // ⑦ 锐利针尖光学反光点
+                Circle()
+                    .fill(Color.white.opacity(0.85))
+                    .frame(width: reflectionSize, height: reflectionSize)
+                    .offset(x: -18, y: -18)
+                    .opacity(reduceMotion ? 0.72 : (shimmer ? 0.92 : 0.45))
+                    .animation(shimmerAnimation, value: shimmer)
+
+                // ⑧ 光学镜头内缘倒角高光
+                Circle()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.30), Color.white.opacity(0.04), glowColor.opacity(0.28)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.2
+                    )
+                    .frame(width: outerSize, height: outerSize)
+            }
+            .clipShape(Circle())
+            .frame(width: outerSize, height: outerSize)
         }
-        .clipShape(Circle())
-        .frame(width: outerSize, height: outerSize)
+        .frame(width: outerSize + 52, height: outerSize + 52)
         .onAppear {
-            // reduceMotion 时停在静态构图（rotation=0 / pulse=false / shimmer=false / opacity=0.6）
             guard !reduceMotion else { return }
             rotation = 360
             pulse = true
@@ -95,95 +146,120 @@ struct AlarmEye: View {
         }
     }
 
-    // MARK: - Canvas 层
+    // MARK: - Mode Palette
 
-    /// 外层 36 条径向黑线。
-    ///
-    /// 对照 Design.md §5.2「外层纹理线 36 条 conic 黑线，20s 旋转」。
-    /// 用 `Canvas` 按角度等分画线段（10°/条），整体 `rotationEffect` 驱动旋转，
-    /// 比 ForEach+Rectangle 少 36 个视图节点，性能更优。
+    private var outerRingColor: Color {
+        switch mode {
+        case .armed:
+            return Color(red: 0.92, green: 0.46, blue: 0.14).opacity(0.42)
+        case .alarming:
+            return Color(red: 0.95, green: 0.24, blue: 0.22).opacity(0.55)
+        }
+    }
+
+    private var glowColor: Color {
+        switch mode {
+        case .armed:
+            return Color(red: 0.94, green: 0.48, blue: 0.12)
+        case .alarming:
+            return Color(red: 0.95, green: 0.20, blue: 0.22)
+        }
+    }
+
+    private var irisColors: [Color] {
+        switch mode {
+        case .armed:
+            return [
+                Color(red: 0.98, green: 0.62, blue: 0.20),
+                Color(red: 0.86, green: 0.36, blue: 0.08),
+                Color(red: 0.36, green: 0.11, blue: 0.04),
+            ]
+        case .alarming:
+            return [
+                Color(red: 1.0, green: 0.42, blue: 0.16),
+                Color(red: 0.92, green: 0.16, blue: 0.16),
+                Color(red: 0.38, green: 0.02, blue: 0.05),
+            ]
+        }
+    }
+
+    private var pupilRimColor: Color {
+        switch mode {
+        case .armed:
+            return Color(red: 0.96, green: 0.56, blue: 0.16).opacity(0.32)
+        case .alarming:
+            return Color.red.opacity(0.38)
+        }
+    }
+
+    private var innerFilamentColor: Color {
+        switch mode {
+        case .armed:
+            return Color(red: 1.0, green: 0.78, blue: 0.42).opacity(0.38)
+        case .alarming:
+            return Color(red: 1.0, green: 0.45, blue: 0.35).opacity(0.45)
+        }
+    }
+
+    // MARK: - Canvas Layers
+
     private var outerLines: some View {
         Canvas { context, size in
             let center = CGPoint(x: size.width / 2, y: size.height / 2)
-            let lineLength: CGFloat = 80          // 对照 EyeView: height 80
-            let innerRadius: CGFloat = 0          // 从中心放射
+            let lineLength: CGFloat = irisSize * 0.46
             for i in 0..<36 {
-                let angle = Angle.degrees(Double(i) * 10).radians   // 36 等分 = 10°/条
+                let angle = Angle.degrees(Double(i) * 10).radians
                 let dx = cos(angle), dy = sin(angle)
-                let start = CGPoint(
-                    x: center.x + dx * innerRadius,
-                    y: center.y + dy * innerRadius
-                )
-                let end = CGPoint(
-                    x: center.x + dx * (innerRadius + lineLength),
-                    y: center.y + dy * (innerRadius + lineLength)
-                )
+                let end = CGPoint(x: center.x + dx * lineLength, y: center.y + dy * lineLength)
                 var path = Path()
-                path.move(to: start)
+                path.move(to: center)
                 path.addLine(to: end)
-                context.stroke(
-                    path,
-                    with: .color(Color.black.opacity(0.3)),
-                    lineWidth: 1
-                )
+                context.stroke(path, with: .color(Color.black.opacity(0.32)), lineWidth: 1)
             }
         }
         .frame(width: irisSize, height: irisSize)
     }
 
-    /// 内层 24 条红色线（半径 75%）。
-    ///
-    /// 对照 Design.md §5.2「内层纹理线 24 条红色线，半径缩小 25%」。
     private var innerLines: some View {
         Canvas { context, size in
             let center = CGPoint(x: size.width / 2, y: size.height / 2)
-            let lineLength: CGFloat = 50 * innerLineScale   // 50 * 0.75
+            let lineLength: CGFloat = 52 * innerLineScale
             for i in 0..<24 {
-                let angle = Angle.degrees(Double(i) * 15).radians   // 24 等分 = 15°/条
+                let angle = Angle.degrees(Double(i) * 15).radians
                 let dx = cos(angle), dy = sin(angle)
-                let start = center
-                let end = CGPoint(
-                    x: center.x + dx * lineLength,
-                    y: center.y + dy * lineLength
-                )
+                let end = CGPoint(x: center.x + dx * lineLength, y: center.y + dy * lineLength)
                 var path = Path()
-                path.move(to: start)
+                path.move(to: center)
                 path.addLine(to: end)
-                context.stroke(
-                    path,
-                    with: .color(Color.red.opacity(0.4)),
-                    lineWidth: 0.5
-                )
+                context.stroke(path, with: .color(innerFilamentColor), lineWidth: 0.6)
             }
         }
         .frame(width: irisSize, height: irisSize)
     }
 
-    // MARK: - 动画（reduceMotion 三态兜底）
+    // MARK: - Animations
 
-    /// 外层 20s 旋转动画。reduceMotion 时返回 `nil`，旋转停在 0°。
     private var rotationAnimation: Animation? {
-        reduceMotion ? nil : .linear(duration: 20).repeatForever(autoreverses: false)
+        reduceMotion ? nil : .linear(duration: mode == .alarming ? 16 : 24).repeatForever(autoreverses: false)
     }
 
-    /// 瞳孔 2s 缩放脉动动画。reduceMotion 时返回 `nil`，瞳孔固定 scaleEffect=1。
     private var pulseAnimation: Animation? {
-        reduceMotion ? nil : .easeInOut(duration: 2).repeatForever(autoreverses: true)
+        reduceMotion ? nil : .easeInOut(duration: mode == .alarming ? 1.6 : 2.6).repeatForever(autoreverses: true)
     }
 
-    /// 反光点 2s 透明度闪烁动画。reduceMotion 时返回 `nil`，反光点固定 opacity=0.6。
     private var shimmerAnimation: Animation? {
-        reduceMotion ? nil : .easeInOut(duration: 2).repeatForever(autoreverses: true)
+        reduceMotion ? nil : .easeInOut(duration: 2.2).repeatForever(autoreverses: true)
     }
 }
 
-#Preview {
-    AlarmEye()
-        .frame(width: 250, height: 250)
+#Preview("Armed") {
+    AlarmEye(mode: .armed)
+        .padding(32)
         .background(.black)
 }
 
-/// 注：`accessibilityReduceMotion` 是只读 `EnvironmentValue`（仅有 getter），
-/// 无法在 `#Preview` 中通过 `.environment(\\.accessibilityReduceMotion, true)` 注入。
-/// reduceMotion 代码路径（三动画 computed 返回 nil + `.onAppear` guard）由源码与单测覆盖，
-/// 实际减弱动态效果分支需在系统「辅助功能 → 减弱动态效果」开启后人工验证。
+#Preview("Alarming") {
+    AlarmEye(mode: .alarming)
+        .padding(32)
+        .background(.black)
+}

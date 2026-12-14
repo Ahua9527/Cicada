@@ -58,4 +58,8 @@ case let .block(message):
 let documentDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
 let videoClipDir = documentDir.appendingPathComponent("VideoClip")
 
+// 禁用 AppKit 崩溃后“是否重新打开窗口”模态恢复弹窗，避免后台自启时阻塞 applicationDidFinishLaunching 与 SentinelIPCServer。
+UserDefaults.standard.set(true, forKey: "ApplePersistenceIgnoreState")
+UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
+
 CicadaApp.main()

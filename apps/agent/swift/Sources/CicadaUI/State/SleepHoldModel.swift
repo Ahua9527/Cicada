@@ -52,9 +52,10 @@ final class SleepHoldModel: ObservableObject {
         self.isInstalledProvider = isInstalled
     }
 
-    /// 已安装判定：plist 落盘即视为已装（安装只走 CLI sudo 路径，见 issue #9）。
+    /// 已安装判定：兼容旧版 LaunchDaemon plist 与新版 SMAppService.daemon 系统级 socket。
     nonisolated static func defaultIsInstalled() -> Bool {
-        FileManager.default.fileExists(atPath: RuntimePaths.sleepHoldPlistPath)
+        FileManager.default.fileExists(atPath: RuntimePaths.systemSleepHoldSocketPath)
+            || FileManager.default.fileExists(atPath: RuntimePaths.sleepHoldPlistPath)
     }
 
     /// 轮询刷新状态。连接失败时设为 inactive 并生成诊断警告。
@@ -126,6 +127,6 @@ final class SleepHoldModel: ObservableObject {
     }
 
     private func describe(_ error: Error) -> String {
-        (error as? CustomStringConvertible)?.description ?? error.localizedDescription
+        String(describing: error)
     }
 }

@@ -97,23 +97,23 @@ private final class FakeSleepHoldManager: SleepHoldManaging {
 private final class FakeDaemonControlClient: DaemonControlClienting {
     var createCommands: [String] = []
     var sentryCommands: [String] = []
-    var createToken = "cicada_sc_secret"
+    var createToken = "cicada_tk_secret"
     var recordCall: ((String) -> Void)?
     var unavailable = false
 
-    func shortcutGrantCreate(name: String, commands: [String], ttlMs: Int64) throws -> DaemonControlResponse {
+    func grantCreate(name: String, commands: [String], ttlMs: Int64) throws -> DaemonControlResponse {
         if unavailable { throw DaemonControlError.unavailable("missing socket") }
         createCommands = commands
         return DaemonControlResponse(
             ok: true,
-            shortcutToken: createToken,
-            shortcutGrant: ShortcutGrant(
+            clientToken: createToken,
+            clientGrant: ClientGrant(
                 grantId: "grant-1",
                 deviceId: "MAC_0123456789ABCDEF0123456789ABCDEF",
                 name: name,
                 tokenHash: "hash",
-                tokenPreview: "cicada_sc_se...cret",
-                allowedCommands: ShortcutGrantStore.normalizeCommands(commands),
+                tokenPreview: "cicada_tk_se...cret",
+                allowedCommands: ClientGrantStore.normalizeCommands(commands),
                 expiresAt: 2,
                 createdAt: 1,
                 updatedAt: 1
@@ -121,11 +121,11 @@ private final class FakeDaemonControlClient: DaemonControlClienting {
         )
     }
 
-    func shortcutGrantList() throws -> DaemonControlResponse {
-        DaemonControlResponse(ok: true, shortcutGrants: [])
+    func grantList() throws -> DaemonControlResponse {
+        DaemonControlResponse(ok: true, clientGrants: [])
     }
 
-    func shortcutGrantRevoke(grantId: String) throws -> DaemonControlResponse {
+    func grantRevoke(grantId: String) throws -> DaemonControlResponse {
         DaemonControlResponse(ok: true)
     }
 
@@ -155,10 +155,6 @@ private final class FakeDaemonControlClient: DaemonControlClienting {
 
     func sentryUnlock() throws -> DaemonControlResponse {
         sentry("sentry_unlock")
-    }
-
-    func sentryOpen() throws -> DaemonControlResponse {
-        sentry("sentry_open")
     }
 
     private func sentry(_ command: String) -> DaemonControlResponse {
@@ -194,14 +190,14 @@ final class CicadaCLITests: XCTestCase {
         XCTAssertEqual(CLICommandRouter.route(arguments: ["stop"]), .stop)
         XCTAssertEqual(CLICommandRouter.route(arguments: ["restart"]), .restart)
         XCTAssertEqual(CLICommandRouter.route(arguments: ["status", "--json"]), .status(["--json"]))
-        XCTAssertEqual(CLICommandRouter.route(arguments: ["shortcut", "list"]), .shortcut(["list"]))
+        XCTAssertEqual(CLICommandRouter.route(arguments: ["grant", "list"]), .grant(["list"]))
         XCTAssertEqual(CLICommandRouter.route(arguments: ["run", "ping"]), .run(["ping"]))
         XCTAssertEqual(CLICommandRouter.route(arguments: ["advanced", "doctor"]), .advanced(["doctor"]))
         XCTAssertEqual(CLICommandRouter.route(arguments: ["bogus", "ignored"]), .unknown("bogus"))
     }
 
-    func testShortcutCreateParserPreservesFlagSemantics() throws {
-        let parsed = try CLIArgumentParser.shortcutCreate([
+    func testGrantCreateParserPreservesFlagSemantics() throws {
+        let parsed = try CLIArgumentParser.grantCreate([
             "--name", "Desk",
             "--commands", " ping,status,ping ",
             "--ttl", "2h",
@@ -212,14 +208,14 @@ final class CicadaCLITests: XCTestCase {
         XCTAssertEqual(parsed.ttlMs, 2 * 60 * 60 * 1000)
     }
 
-    func testShortcutCreateParserPreservesArgumentErrors() {
+    func testGrantCreateParserPreservesArgumentErrors() {
         for (arguments, message) in [
             (["--name"], "--name 需要值"),
             (["--commands"], "--commands 需要值"),
             (["--ttl"], "--ttl 需要值"),
             (["--unknown"], "未知参数: --unknown"),
         ] {
-            XCTAssertThrowsError(try CLIArgumentParser.shortcutCreate(arguments)) { error in
+            XCTAssertThrowsError(try CLIArgumentParser.grantCreate(arguments)) { error in
                 XCTAssertEqual(String(describing: error), message)
             }
         }
@@ -230,8 +226,8 @@ final class CicadaCLITests: XCTestCase {
         XCTAssertEqual(CLIArgumentParser.durationMilliseconds("3h"), 3 * 60 * 60 * 1000)
         XCTAssertEqual(CLIArgumentParser.durationMilliseconds("4m"), 4 * 60 * 1000)
         XCTAssertEqual(CLIArgumentParser.durationMilliseconds("5000"), 5000)
-        XCTAssertEqual(CLIArgumentParser.durationMilliseconds(nil), ShortcutGrantStore.defaultTtlMs)
-        XCTAssertEqual(CLIArgumentParser.durationMilliseconds("invalid"), ShortcutGrantStore.defaultTtlMs)
+        XCTAssertEqual(CLIArgumentParser.durationMilliseconds(nil), ClientGrantStore.defaultTtlMs)
+        XCTAssertEqual(CLIArgumentParser.durationMilliseconds("invalid"), ClientGrantStore.defaultTtlMs)
     }
 
     func testDefaultHelpShowsOnlyUserFacingCommands() {
@@ -241,9 +237,8 @@ final class CicadaCLITests: XCTestCase {
 
         XCTAssertEqual(result.exitCode, 0)
         XCTAssertTrue(result.stdout.contains("cicada setup --relay-url"))
-        XCTAssertTrue(result.stdout.contains("cicada shortcut create"))
+        XCTAssertTrue(result.stdout.contains("cicada grant create"))
         XCTAssertFalse(result.stdout.contains("daemon install|start"))
-        XCTAssertFalse(result.stdout.contains("relay shortcut grant"))
         XCTAssertFalse(result.stdout.contains("command run"))
     }
 
@@ -329,15 +324,15 @@ final class CicadaCLITests: XCTestCase {
         XCTAssertNotNil(object["sleepHold"])
     }
 
-    func testShortcutCreateDefaultsAndAllCommands() {
+    func testGrantCreateDefaultsAndAllCommands() {
         let fixture = CLIFixture()
 
-        let defaultResult = fixture.cli.run(arguments: ["shortcut", "create"])
+        let defaultResult = fixture.cli.run(arguments: ["grant", "create"])
         XCTAssertEqual(defaultResult.exitCode, 0)
         XCTAssertEqual(fixture.daemonControl.createCommands, ["ping", "status"])
-        XCTAssertTrue(defaultResult.stdout.contains("Authorization: Bearer cicada_sc_secret"))
+        XCTAssertTrue(defaultResult.stdout.contains("Authorization: Bearer cicada_tk_secret"))
 
-        let allResult = fixture.cli.run(arguments: ["shortcut", "create", "--commands", "all"])
+        let allResult = fixture.cli.run(arguments: ["grant", "create", "--commands", "all"])
         XCTAssertEqual(allResult.exitCode, 0)
         XCTAssertEqual(
             Set(fixture.daemonControl.createCommands),
@@ -355,10 +350,10 @@ final class CicadaCLITests: XCTestCase {
         XCTAssertTrue(result.stdout.contains("pong"))
     }
 
-    func testRunCaffeinateWithoutDaemonSuggestsStart() {
+    func testRunWorkSessionStartWithoutDaemonSuggestsStart() {
         let fixture = CLIFixture()
 
-        let result = fixture.cli.run(arguments: ["run", "caffeinate"])
+        let result = fixture.cli.run(arguments: ["run", "work_session_start"])
 
         XCTAssertEqual(result.exitCode, 1)
         XCTAssertTrue(result.stderr.contains("cicada start"))
@@ -366,7 +361,7 @@ final class CicadaCLITests: XCTestCase {
 
     func testRunSentryCommandsUseDaemonControl() {
         let fixture = CLIFixture()
-        let commands = ["sentry_start", "sentry_stop", "sentry_status", "sentry_unlock", "sentry_open"]
+        let commands = ["sentry_start", "sentry_stop", "sentry_status", "sentry_unlock"]
 
         for command in commands {
             let result = fixture.cli.run(arguments: ["run", command])
@@ -504,7 +499,6 @@ private final class CLIFixture {
             commandExecutor: commandExecutor,
             nativeCapabilities: {
                 [
-                    "bluetooth": "on",
                     "accessibilityTrusted": true,
                     "noSleepAssertionActive": false,
                 ]

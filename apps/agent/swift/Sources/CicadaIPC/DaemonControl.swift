@@ -3,16 +3,24 @@ import Foundation
 import CicadaCore
 
 public enum DaemonControlAction: String, Codable {
-    case shortcutGrantCreate = "shortcut_grant_create"
-    case shortcutGrantList = "shortcut_grant_list"
-    case shortcutGrantRevoke = "shortcut_grant_revoke"
+    case grantCreate = "grant_create"
+    case grantList = "grant_list"
+    case grantRevoke = "grant_revoke"
     case powerAssertionStart = "power_assertion_start"
     case powerAssertionStop = "power_assertion_stop"
     case sentryStart = "sentry_start"
     case sentryStop = "sentry_stop"
     case sentryStatus = "sentry_status"
     case sentryUnlock = "sentry_unlock"
-    case sentryOpen = "sentry_open"
+    case localPolicyGet = "local_policy_get"
+    case localPolicySet = "local_policy_set"
+    case pairingChallengeCreate = "pairing_challenge_create"
+    case pairingPendingList = "pairing_pending_list"
+    case pairingApprove = "pairing_approve"
+    case pairingReject = "pairing_reject"
+    case workSessionStart = "work_session_start"
+    case workSessionStop = "work_session_stop"
+    case workSessionStatus = "work_session_status"
 }
 
 public struct DaemonControlRequest: Codable {
@@ -21,19 +29,31 @@ public struct DaemonControlRequest: Codable {
     public let commands: [String]?
     public let ttlMs: Int64?
     public let grantId: String?
+    public let localPolicy: LocalPolicy?
+    public let pairingRequestId: String?
+    public let pairingScopes: [ControlScope]?
+    public let leaseMinutes: Int?
 
     public init(
         action: DaemonControlAction,
         name: String? = nil,
         commands: [String]? = nil,
         ttlMs: Int64? = nil,
-        grantId: String? = nil
+        grantId: String? = nil,
+        localPolicy: LocalPolicy? = nil,
+        pairingRequestId: String? = nil,
+        pairingScopes: [ControlScope]? = nil,
+        leaseMinutes: Int? = nil
     ) {
         self.action = action
         self.name = name
         self.commands = commands
         self.ttlMs = ttlMs
         self.grantId = grantId
+        self.localPolicy = localPolicy
+        self.pairingRequestId = pairingRequestId
+        self.pairingScopes = pairingScopes
+        self.leaseMinutes = leaseMinutes
     }
 }
 
@@ -41,27 +61,45 @@ public struct DaemonControlResponse: Codable {
     public let ok: Bool
     public let code: String?
     public let error: String?
-    public let shortcutToken: String?
-    public let shortcutGrant: ShortcutGrant?
-    public let shortcutGrants: [ShortcutGrant]?
+    public let clientToken: String?
+    public let clientGrant: ClientGrant?
+    public let clientGrants: [ClientGrant]?
     public let commandResult: CommandExecutionResult?
+    public let localPolicy: LocalPolicy?
+    public let pairingCode: String?
+    public let pairingExpiresAtMs: Int64?
+    public let pendingPairingRequests: [PendingPairingRequest]?
+    public let localControlPort: UInt16?
+    public let workSessionRemainingSeconds: Int?
 
     public init(
         ok: Bool,
         code: String? = nil,
         error: String? = nil,
-        shortcutToken: String? = nil,
-        shortcutGrant: ShortcutGrant? = nil,
-        shortcutGrants: [ShortcutGrant]? = nil,
-        commandResult: CommandExecutionResult? = nil
+        clientToken: String? = nil,
+        clientGrant: ClientGrant? = nil,
+        clientGrants: [ClientGrant]? = nil,
+        commandResult: CommandExecutionResult? = nil,
+        localPolicy: LocalPolicy? = nil,
+        pairingCode: String? = nil,
+        pairingExpiresAtMs: Int64? = nil,
+        pendingPairingRequests: [PendingPairingRequest]? = nil,
+        localControlPort: UInt16? = nil,
+        workSessionRemainingSeconds: Int? = nil
     ) {
         self.ok = ok
         self.code = code
         self.error = error
-        self.shortcutToken = shortcutToken
-        self.shortcutGrant = shortcutGrant
-        self.shortcutGrants = shortcutGrants
+        self.clientToken = clientToken
+        self.clientGrant = clientGrant
+        self.clientGrants = clientGrants
         self.commandResult = commandResult
+        self.localPolicy = localPolicy
+        self.pairingCode = pairingCode
+        self.pairingExpiresAtMs = pairingExpiresAtMs
+        self.pendingPairingRequests = pendingPairingRequests
+        self.localControlPort = localControlPort
+        self.workSessionRemainingSeconds = workSessionRemainingSeconds
     }
 }
 
@@ -91,14 +129,14 @@ public final class UdsDaemonControlClient {
         self.timeoutMs = timeoutMs
     }
 
-    public func shortcutGrantCreate(
+    public func grantCreate(
         name: String,
         commands: [String],
         ttlMs: Int64
     ) throws -> DaemonControlResponse {
         try request(
             DaemonControlRequest(
-                action: .shortcutGrantCreate,
+                action: .grantCreate,
                 name: name,
                 commands: commands,
                 ttlMs: ttlMs
@@ -106,12 +144,12 @@ public final class UdsDaemonControlClient {
         )
     }
 
-    public func shortcutGrantList() throws -> DaemonControlResponse {
-        try request(DaemonControlRequest(action: .shortcutGrantList))
+    public func grantList() throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .grantList))
     }
 
-    public func shortcutGrantRevoke(grantId: String) throws -> DaemonControlResponse {
-        try request(DaemonControlRequest(action: .shortcutGrantRevoke, grantId: grantId))
+    public func grantRevoke(grantId: String) throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .grantRevoke, grantId: grantId))
     }
 
     public func powerAssertionStart() throws -> DaemonControlResponse {
@@ -138,8 +176,40 @@ public final class UdsDaemonControlClient {
         try request(DaemonControlRequest(action: .sentryUnlock))
     }
 
-    public func sentryOpen() throws -> DaemonControlResponse {
-        try request(DaemonControlRequest(action: .sentryOpen))
+    public func localPolicyGet() throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .localPolicyGet))
+    }
+
+    public func localPolicySet(_ policy: LocalPolicy) throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .localPolicySet, localPolicy: policy))
+    }
+
+    public func pairingChallengeCreate() throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .pairingChallengeCreate))
+    }
+
+    public func pairingPendingList() throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .pairingPendingList))
+    }
+
+    public func pairingApprove(requestId: String, scopes: [ControlScope]? = nil) throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .pairingApprove, pairingRequestId: requestId, pairingScopes: scopes))
+    }
+
+    public func pairingReject(requestId: String) throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .pairingReject, pairingRequestId: requestId))
+    }
+
+    public func workSessionStart(leaseMinutes: Int) throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .workSessionStart, leaseMinutes: leaseMinutes))
+    }
+
+    public func workSessionStop() throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .workSessionStop))
+    }
+
+    public func workSessionStatus() throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .workSessionStatus))
     }
 
     public func request(_ request: DaemonControlRequest) throws -> DaemonControlResponse {

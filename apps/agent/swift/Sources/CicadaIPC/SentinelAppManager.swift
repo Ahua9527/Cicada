@@ -177,6 +177,47 @@ public final class SentinelAppManager {
         return false
     }
 
+    /// 确保 Sentinel UI 进程 (`Cicada.app`) 正在运行且 `sentinel.sock` 可连接。
+    /// 即使未安装 `com.cicada.sentinel.plist`（例如直接从 `/Applications/Cicada.app` 或桌面启动），
+    /// 也会优先通过当前所属 `.app` 包静默拉起 GUI 以响应隐私幕帘/警戒等 UI 指令。
+    public func ensureControlSocketReady() -> Bool {
+        if isSocketReady(paths.sentinelSocketPath) {
+            return true
+        }
+
+        let current = status()
+        if current.installed {
+            do {
+                try start()
+            } catch {
+                Logger.warn("SentinelAppManager", "launchctl start Sentinel failed, falling back to open", data: ["error": String(describing: error)])
+                launchAppBundleIfPresent()
+            }
+        } else {
+            launchAppBundleIfPresent()
+        }
+
+        for _ in 0 ..< max(waitForNotifierAttempts, 25) {
+            usleep(waitIntervalMicros)
+            if isSocketReady(paths.sentinelSocketPath) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func launchAppBundleIfPresent() {
+        let candidates = [
+            RuntimePaths.currentSentryAppPath(),
+            paths.sentinelAppPath,
+        ].compactMap { $0 }
+
+        for appPath in candidates where fm.fileExists(atPath: executablePath(appPath: appPath)) {
+            _ = runner.run("/usr/bin/open", args: ["-g", "-a", appPath], timeoutMs: 5_000)
+            return
+        }
+    }
+
     public func status() -> SentinelAppStatus {
         let installed = fm.fileExists(atPath: paths.sentinelPlistPath)
             && fm.fileExists(atPath: executablePath(appPath: paths.sentinelAppPath))

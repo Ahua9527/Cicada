@@ -7,6 +7,12 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Cicada 需要访问本地网络以通过 Bonjour 发现并与你的 iPhone 安全直连。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_cicada._tcp</string>
+	</array>
 	<key>NSSupportsAutomaticTermination</key>
 	<false/>
 	<key>NSSupportsSuddenTermination</key>

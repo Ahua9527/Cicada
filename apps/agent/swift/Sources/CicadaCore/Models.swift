@@ -59,46 +59,110 @@ public struct NotifyResponse: Codable {
 
 public enum RemoteCommand: String, CaseIterable {
     case lock
-    case btToggle = "bt_toggle"
     case ping
-    case volumeMute = "volume_mute"
-    case sleep
     case sleepDisplays = "sleep_displays"
-    case caffeinate
-    case decaffeinate
     case status
     case sentryStart = "sentry_start"
     case sentryStop = "sentry_stop"
     case sentryStatus = "sentry_status"
     case sentryUnlock = "sentry_unlock"
-    case sentryOpen = "sentry_open"
     case wake
-    case restart
-    case shutdown
-    case btOn = "bt_on"
-    case btOff = "bt_off"
-    case btStatus = "bt_status"
-    case brightnessUp = "brightness_up"
-    case brightnessDown = "brightness_down"
-    case brightnessSet = "brightness_set"
-    case screenshot
-    case mute
-    case unmute
-    case volumeUp = "volume_up"
-    case volumeDown = "volume_down"
-    case volumeSet = "volume_set"
-    case appOpen = "app_open"
-    case appClose = "app_close"
-    case appSwitch = "app_switch"
-    case appList = "app_list"
-    case daemonExit = "daemon_exit"
+    case workSessionStart = "work_session_start"
+    case workSessionStop = "work_session_stop"
+    case privacyShieldEnable = "privacy_shield_enable"
+    case privacyShieldDisable = "privacy_shield_disable"
+    case testRunStart = "test_run_start"
+    case testRunStatus = "test_run_status"
+    case testRunLogs = "test_run_logs"
+    case testRunCancel = "test_run_cancel"
+}
+
+public enum ControlScope: String, Codable, CaseIterable, Sendable {
+    case readStatus = "read:status"
+    case controlWorkSession = "control:work_session"
+    case controlPrivacyShield = "control:privacy_shield"
+    case runTests = "run:tests"
+    case readTestLogs = "read:test_logs"
+    case systemHighRisk = "system:high_risk"
+}
+
+public enum HeadlessTestProfile: String, Codable, CaseIterable, Sendable {
+    case swiftpm
+    case xcodebuild
+}
+
+public enum HeadlessTestRunState: String, Codable, Equatable, Sendable {
+    case queued
+    case running
+    case passed
+    case failed
+    case cancelled
+}
+
+public struct HeadlessTestSessionSnapshot: Codable, Equatable, Sendable {
+    public let testSessionId: String
+    public let profile: HeadlessTestProfile
+    public let state: HeadlessTestRunState
+    public let startedAtMs: Int64
+    public let finishedAtMs: Int64?
+    public let exitCode: Int32?
+    public let totalLogLines: Int
+    public let filter: String?
+
+    public init(
+        testSessionId: String,
+        profile: HeadlessTestProfile,
+        state: HeadlessTestRunState,
+        startedAtMs: Int64,
+        finishedAtMs: Int64? = nil,
+        exitCode: Int32? = nil,
+        totalLogLines: Int = 0,
+        filter: String? = nil
+    ) {
+        self.testSessionId = testSessionId
+        self.profile = profile
+        self.state = state
+        self.startedAtMs = startedAtMs
+        self.finishedAtMs = finishedAtMs
+        self.exitCode = exitCode
+        self.totalLogLines = totalLogLines
+        self.filter = filter
+    }
+}
+
+public struct ControlRequest: Codable, Equatable, Sendable {
+    public let requestId: String
+    public let deviceId: String
+    public let actorId: String
+    public let actorKind: String
+    public let action: String
+    public let scopes: [ControlScope]
+    public let timestampMs: Int64
+
+    public init(
+        requestId: String,
+        deviceId: String,
+        actorId: String,
+        actorKind: String,
+        action: String,
+        scopes: [ControlScope],
+        timestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        self.requestId = requestId
+        self.deviceId = deviceId
+        self.actorId = actorId
+        self.actorKind = actorKind
+        self.action = action
+        self.scopes = scopes
+        self.timestampMs = timestampMs
+    }
 }
 
 public extension RemoteCommand {
     /// `--commands all` 不包含高风险命令，需要逐个点名授权；须与 shared 的 HIGH_RISK_COMMANDS 一致。
     var isHighRisk: Bool {
         switch self {
-        case .sleep, .sentryStop, .sentryUnlock, .restart, .shutdown, .screenshot, .appClose, .daemonExit:
+        case .sentryStop, .sentryUnlock:
             return true
         default:
             return false
@@ -107,7 +171,7 @@ public extension RemoteCommand {
 
     var isSentryCommand: Bool {
         switch self {
-        case .sentryStart, .sentryStop, .sentryStatus, .sentryUnlock, .sentryOpen:
+        case .sentryStart, .sentryStop, .sentryStatus, .sentryUnlock:
             return true
         default:
             return false

@@ -23,6 +23,9 @@ apps/agent/swift/.swiftpm/
 apps/agent/native/notification-agent/.build/
 apps/agent/native/sentinel-app/.build/
 apps/agent/native/sentinel-app/build/
+apps/ios/.build/
+apps/ios/build/
+apps/ios/.swiftpm/
 *.pbxproj.bak
 
 # macOS and editors
@@ -38,8 +41,9 @@ xcuserdata/
 npm-debug.log*
 .workbuddy/
 
-# Local design previews
+# Local design previews & Open Artifacts prototypes
 design-previews/
+artifacts/
 
 # 排期、任务规划与一次性过程产物（只留本地，不入库）
 plans/

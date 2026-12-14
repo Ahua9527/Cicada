@@ -1,0 +1,274 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		C10000012F00000100000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000012F00000100000001 /* AppDelegate.swift */; };
+		C10000022F00000100000001 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000022F00000100000001 /* SceneDelegate.swift */; };
+		C10000032F00000100000001 /* CicadaClientCore in Frameworks */ = {isa = PBXBuildFile; productRef = C90000022F00000100000001 /* CicadaClientCore */; };
+		C10000042F00000100000001 /* CicadaIOSUI in Frameworks */ = {isa = PBXBuildFile; productRef = C90000032F00000100000001 /* CicadaIOSUI */; };
+		C10000052F00000100000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C20000052F00000100000001 /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		C20000012F00000100000001 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		C20000022F00000100000001 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
+		C20000032F00000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		C20000042F00000100000001 /* CicadaIOSApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CicadaIOSApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C20000052F00000100000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		C30000012F00000100000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C10000032F00000100000001 /* CicadaClientCore in Frameworks */,
+				C10000042F00000100000001 /* CicadaIOSUI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		C40000012F00000100000001 = {
+			isa = PBXGroup;
+			children = (
+				C40000022F00000100000001 /* App */,
+				C40000032F00000100000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		C40000022F00000100000001 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				C20000012F00000100000001 /* AppDelegate.swift */,
+				C20000022F00000100000001 /* SceneDelegate.swift */,
+				C20000032F00000100000001 /* Info.plist */,
+				C20000052F00000100000001 /* Assets.xcassets */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		C40000032F00000100000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				C20000042F00000100000001 /* CicadaIOSApp.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		C50000012F00000100000001 /* CicadaIOSApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C80000022F00000100000001 /* Build configuration list for PBXNativeTarget "CicadaIOSApp" */;
+			buildPhases = (
+				C60000012F00000100000001 /* Sources */,
+				C30000012F00000100000001 /* Frameworks */,
+				C60000022F00000100000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CicadaIOSApp;
+			packageProductDependencies = (
+				C90000022F00000100000001 /* CicadaClientCore */,
+				C90000032F00000100000001 /* CicadaIOSUI */,
+			);
+			productName = CicadaIOSApp;
+			productReference = C20000042F00000100000001 /* CicadaIOSApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		C70000012F00000100000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					C50000012F00000100000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = C80000012F00000100000001 /* Build configuration list for PBXProject "CicadaIOS" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				"zh-Hans",
+				en,
+				Base,
+			);
+			mainGroup = C40000012F00000100000001;
+			packageReferences = (
+				C90000012F00000100000001 /* XCLocalSwiftPackageReference "." */,
+			);
+			productRefGroup = C40000032F00000100000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C50000012F00000100000001 /* CicadaIOSApp */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		C60000022F00000100000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C10000052F00000100000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C60000012F00000100000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C10000012F00000100000001 /* AppDelegate.swift in Sources */,
+				C10000022F00000100000001 /* SceneDelegate.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		CA0000012F00000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		CA0000022F00000100000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		CA0000032F00000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.cicada.ios;
+				PRODUCT_NAME = Cicada;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		CA0000042F00000100000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.cicada.ios;
+				PRODUCT_NAME = Cicada;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		C80000012F00000100000001 /* Build configuration list for PBXProject "CicadaIOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CA0000012F00000100000001 /* Debug */,
+				CA0000022F00000100000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C80000022F00000100000001 /* Build configuration list for PBXNativeTarget "CicadaIOSApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CA0000032F00000100000001 /* Debug */,
+				CA0000042F00000100000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		C90000012F00000100000001 /* XCLocalSwiftPackageReference "." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = .;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		C90000022F00000100000001 /* CicadaClientCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C90000012F00000100000001 /* XCLocalSwiftPackageReference "." */;
+			productName = CicadaClientCore;
+		};
+		C90000032F00000100000001 /* CicadaIOSUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C90000012F00000100000001 /* XCLocalSwiftPackageReference "." */;
+			productName = CicadaIOSUI;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = C70000012F00000100000001 /* Project object */;
+}
