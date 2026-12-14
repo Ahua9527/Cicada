@@ -943,25 +943,54 @@ private struct RotatingClockGlyph: View {
 
     var body: some View {
         Canvas { context, size in
-            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-            let r = min(size.width, size.height) * 0.44
-            let circleRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-            context.stroke(Path(ellipseIn: circleRect), with: .color(.white.opacity(0.92)), lineWidth: 1.5)
-
-            // 时针随 30m ~ 4h 转动 120°
-            let hourAngle = -.pi / 2 + (0.5 + progress * 3.5) * (.pi / 6)
-            var hourPath = Path()
-            hourPath.move(to: center)
-            hourPath.addLine(to: CGPoint(x: center.x + cos(hourAngle) * r * 0.48, y: center.y + sin(hourAngle) * r * 0.48))
-            context.stroke(hourPath, with: .color(.white), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-
-            // 分针每 1h 旋转一圈
-            let minuteAngle = -.pi / 2 + progress * .pi * 7.0
-            var minPath = Path()
-            minPath.move(to: center)
-            minPath.addLine(to: CGPoint(x: center.x + cos(minuteAngle) * r * 0.72, y: center.y + sin(minuteAngle) * r * 0.72))
-            context.stroke(minPath, with: .color(.white.opacity(0.92)), style: StrokeStyle(lineWidth: 1.35, lineCap: .round))
+            drawClock(in: &context, size: size)
         }
+    }
+
+    private func drawClock(in context: inout GraphicsContext, size: CGSize) {
+        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        let radius: CGFloat = min(size.width, size.height) * 0.44
+        let circleRect = CGRect(
+            x: center.x - radius,
+            y: center.y - radius,
+            width: radius * 2,
+            height: radius * 2
+        )
+        context.stroke(
+            Path(ellipseIn: circleRect),
+            with: .color(Color.white.opacity(0.92)),
+            lineWidth: 1.5
+        )
+
+        // 时针随 30m ~ 4h 转动 120°
+        let hourAngle: Double = -Double.pi / 2.0 + (0.5 + progress * 3.5) * (Double.pi / 6.0)
+        let hourEnd = handEndpoint(center: center, angle: hourAngle, length: radius * 0.48)
+        var hourPath = Path()
+        hourPath.move(to: center)
+        hourPath.addLine(to: hourEnd)
+        context.stroke(
+            hourPath,
+            with: .color(Color.white),
+            style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+        )
+
+        // 分针每 1h 旋转一圈
+        let minuteAngle: Double = -Double.pi / 2.0 + progress * Double.pi * 7.0
+        let minuteEnd = handEndpoint(center: center, angle: minuteAngle, length: radius * 0.72)
+        var minPath = Path()
+        minPath.move(to: center)
+        minPath.addLine(to: minuteEnd)
+        context.stroke(
+            minPath,
+            with: .color(Color.white.opacity(0.92)),
+            style: StrokeStyle(lineWidth: 1.35, lineCap: .round)
+        )
+    }
+
+    private func handEndpoint(center: CGPoint, angle: Double, length: CGFloat) -> CGPoint {
+        let dx = CGFloat(cos(angle)) * length
+        let dy = CGFloat(sin(angle)) * length
+        return CGPoint(x: center.x + dx, y: center.y + dy)
     }
 }
 
