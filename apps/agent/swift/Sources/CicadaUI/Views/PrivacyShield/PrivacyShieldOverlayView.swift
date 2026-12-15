@@ -8,12 +8,14 @@ import SwiftUI
 struct BehindWindowBlurView: NSViewRepresentable {
     var material: NSVisualEffectView.Material
     var appearance: NSAppearance.Name?
+    var blurOpacity: CGFloat = 1.0
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.blendingMode = .behindWindow
         view.state = .active
         view.material = material
+        view.alphaValue = blurOpacity
         if let appearance {
             view.appearance = NSAppearance(named: appearance)
         }
@@ -22,6 +24,7 @@ struct BehindWindowBlurView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
         nsView.material = material
+        nsView.alphaValue = blurOpacity
         nsView.appearance = appearance.flatMap { NSAppearance(named: $0) }
     }
 }
@@ -64,11 +67,17 @@ public struct PrivacyShieldOverlayView: View {
                             .font(.system(size: 80, weight: .ultraLight))
                             .monospacedDigit()
                             .tracking(-2.8)
-                            .foregroundStyle(isDark ? Color(white: 0.97) : Color(white: 0.05))
+                            .foregroundStyle(
+                                (isDark || model.activeTheme == .sheerSilk)
+                                    ? Color(white: 0.98)
+                                    : Color(white: 0.08)
+                            )
                             .shadow(
-                                color: isDark ? .black.opacity(0.55) : .white.opacity(0.85),
-                                radius: 18,
-                                y: 4
+                                color: (isDark || model.activeTheme == .sheerSilk)
+                                    ? .black.opacity(0.42)
+                                    : .white.opacity(0.75),
+                                radius: 20,
+                                y: 3
                             )
 
                         if !model.isThemeHubOpen {
@@ -203,10 +212,13 @@ public struct PrivacyShieldOverlayView: View {
     private func metalOpticsBackdrop(isDark: Bool) -> some View {
         GeometryReader { geo in
             ZStack {
-                // 底层原生 macOS 窗口背后光学模糊（在白纱拉开、长虹 0V 透视镜、雨窗擦开处同步挖空通透）
+                // 底层原生 macOS 窗口背后光学模糊：
+                // 统一使用 .hudWindow + .darkAqua 中性纯净光学高斯模糊，彻底消除日间 .aqua 强制注入的 ~70% 死白雾墙导致的长虹过曝与白纱泛白；
+                // 白纱主题采用 0.42 轻柔丝网散射透度，让真实桌面窗口与色彩如隔白丝袜般清晰柔和显影。
                 BehindWindowBlurView(
-                    material: isDark ? .hudWindow : .underWindowBackground,
-                    appearance: isDark ? .darkAqua : .aqua
+                    material: .hudWindow,
+                    appearance: .darkAqua,
+                    blurOpacity: model.activeTheme == .sheerSilk ? 0.42 : 0.96
                 )
                 .mask {
                     ZStack {
@@ -259,6 +271,15 @@ public struct PrivacyShieldOverlayView: View {
                     Color.clear
                         .contentShape(Rectangle())
                         .padding(.bottom, 88)
+                        .onContinuousHover { phase in
+                            if case .active(let loc) = phase {
+                                let w = max(1, geo.size.width)
+                                let h = max(1, geo.size.height)
+                                let nx = max(0, min(1, loc.x / w))
+                                let ny = max(0, min(1, loc.y / h))
+                                cursorNormPoint = CGPoint(x: nx, y: ny)
+                            }
+                        }
                         .gesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { value in

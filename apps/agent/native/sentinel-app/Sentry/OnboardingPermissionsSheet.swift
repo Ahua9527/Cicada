@@ -327,7 +327,7 @@ struct OnboardingPermissionsSheet: View {
                         .foregroundStyle(inkPrimary)
                     Text(
                         isAgentReady
-                            ? "本机控制端口 :\(localInstrument.localControlPort ?? 8787) 响应正常，可随时接收局域网与 Relay 指令。"
+                            ? "本机控制端口 :\(localInstrument.localControlPort ?? 18787) 响应正常，可随时接收局域网与 Relay 指令。"
                             : "点击下方按钮注册 macOS 原生后台代理（SMAppService），无需打开终端。"
                     )
                     .font(.system(size: 12.5))
@@ -365,7 +365,8 @@ struct OnboardingPermissionsSheet: View {
                     .disabled(isInstallingAgent)
 
                     Button {
-                        copyTextToPasteboard?(daemonInstallCommand)
+                        let copy = copyTextToPasteboard ?? MaintenanceHostInjections.copyTextToPasteboard
+                        copy(daemonInstallCommand)
                         copiedFallbackCmd = true
                         actionFeedback = "已复制终端备用安装命令到剪贴板"
                     } label: {
@@ -673,17 +674,21 @@ struct OnboardingPermissionsSheet: View {
 
     private func enableAgentService() {
         isInstallingAgent = true
-        let outcome = launchDaemonInstaller?() ?? .failed("未接入宿主后台安装器")
-        switch outcome {
-        case .enabled:
-            actionFeedback = "后台守护已启用，正在同步本地控制端口…"
-        case .requiresApproval:
-            actionFeedback = "请在系统设置「登录项与扩展」中允许 Cicada 后台运行"
-            SystemSettings.open(.loginItems)
-        case let .failed(reason):
-            actionFeedback = "自动启用未完成（\(reason)），已支持使用终端备用命令"
-        }
+        actionFeedback = "正在启动本机后台守护…"
+        let installer = launchDaemonInstaller ?? MaintenanceHostInjections.launchDaemonInstaller
         Task {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                installer()
+            }.value
+            switch outcome {
+            case .enabled:
+                actionFeedback = "后台守护已启用，正在同步本地控制端口…"
+            case .requiresApproval:
+                actionFeedback = "请在系统设置「登录项与扩展」中允许 Cicada 后台运行"
+                SystemSettings.open(.loginItems)
+            case let .failed(reason):
+                actionFeedback = "自动启用未完成（\(reason)），已支持使用终端备用命令"
+            }
             try? await Task.sleep(nanoseconds: 800_000_000)
             await refreshAllStatuses()
             isInstallingAgent = false
@@ -692,7 +697,8 @@ struct OnboardingPermissionsSheet: View {
 
     private func enableSleepHoldService() {
         isInstallingSleepHold = true
-        let outcome = launchSleepHoldInstaller?() ?? .failed("未接入守护安装器")
+        let installer = launchSleepHoldInstaller ?? MaintenanceHostInjections.launchSleepHoldInstaller
+        let outcome = installer()
         switch outcome {
         case .enabled:
             actionFeedback = "\(hardware.onboardingSleepTitle)守护已启用"
@@ -727,11 +733,11 @@ struct OnboardingPermissionsSheet: View {
         if localInstrument.isLocalDaemonReady {
             localInstrument.ensurePairingChallenge()
         }
-        isDaemonPortReachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 8787))
+        isDaemonPortReachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 18787))
     }
 
     private func probeDaemonHealth(port: Int) async -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
+        guard let url = URL(string: "http://127.0.0.1:\(port)/v1/local/health") else { return false }
         var request = URLRequest(url: url)
         request.timeoutInterval = 1.0
         do {

@@ -40,6 +40,8 @@ public final class DaemonManager {
             try? fm.removeItem(atPath: legacyScriptPath)
         }
 
+        let plistDir = (RuntimePaths.daemonPlistPath as NSString).deletingLastPathComponent
+        try fm.createDirectory(atPath: plistDir, withIntermediateDirectories: true)
         let plist = daemonPlist(binaryPath: source)
         try plist.write(toFile: RuntimePaths.daemonPlistPath, atomically: true, encoding: .utf8)
 
