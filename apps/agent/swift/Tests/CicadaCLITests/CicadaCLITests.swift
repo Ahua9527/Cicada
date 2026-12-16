@@ -350,6 +350,17 @@ final class CicadaCLITests: XCTestCase {
         XCTAssertTrue(result.stdout.contains("pong"))
     }
 
+    /// 回归：Relay URL 以 `/` 结尾时，打印的统一控制 API 地址不能出现 `//v1`。
+    func testGrantCreatePrintsURLWithoutDoubleSlash() {
+        let fixture = CLIFixture()
+        XCTAssertEqual(fixture.cli.run(arguments: ["setup", "--relay-url", "https://relay.example.com/"]).exitCode, 0)
+
+        let result = fixture.cli.run(arguments: ["grant", "create"])
+
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertTrue(result.stdout.contains("URL: https://relay.example.com/v1/control/command"))
+    }
+
     func testRunWorkSessionStartWithoutDaemonSuggestsStart() {
         let fixture = CLIFixture()
 

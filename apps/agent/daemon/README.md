@@ -24,7 +24,6 @@
   "showNotifications": true,
   "enableAutoReconnect": true,
   "reconnectInterval": 5000,
-  "maxReconnectAttempts": 10,
   "heartbeatInterval": 30000,
   "connectionTimeout": 10000
 }
@@ -46,7 +45,7 @@ cicada run ping
 |---|---|
 | `cicada setup [--relay-url <url>]` | 创建或更新 `~/.cicada/config.json`，生成 `deviceId`，写入 Relay URL；不启动 daemon。 |
 | `cicada start` | 安装缺失的 daemon/Sentinel 并启动本机 agent 服务；daemon 自动连接 Relay。 |
-| `cicada stop` / `cicada restart` | 停止或重启 daemon/Sentinel。 |
+| `cicada stop` / `cicada restart` | 停止或重启 daemon/Sentinel（`stop` 会卸载当前会话的 LaunchAgent 任务，保留 plist，下次登录仍会自启）。 |
 | `cicada status [--json]` | 合并 config、daemon、Sentinel、runtime snapshot 和原生权限/能力摘要；不是完整端到端网络 smoke。 |
 | `cicada grant create [--name <name>] [--commands <csv|all>] [--ttl <duration>]` | 创建客户端能力 token（`cicada_tk_...`），默认授权 `ping,status`、30 天；`all` 不含高风险命令；完整 token 只显示一次。 |
 | `cicada grant list` / `cicada grant revoke <id>` | 查看或撤销客户端授权；通过 `~/.cicada/run/daemon.sock` 请求 daemon，daemon 不运行时失败。 |

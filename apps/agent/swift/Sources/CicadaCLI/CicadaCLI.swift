@@ -163,7 +163,7 @@ public final class CicadaCLI {
           cicada restart
           cicada status [--json]
           cicada grant create|list|revoke
-          cicada run <command>
+          cicada run <command> [key=value ...]
 
         Troubleshooting:
           cicada advanced --help
@@ -624,7 +624,8 @@ public final class CicadaCLI {
     }
 
     private func grantCreateText(token: String, grant: ClientGrant) -> String {
-        let relayURL = (try? configStore.load().relayURL) ?? "https://relay.example.com"
+        let relayURL = ((try? configStore.load().relayURL) ?? "https://relay.example.com")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return """
         Capability token:
         \(token)
@@ -662,7 +663,6 @@ public final class CicadaCLI {
             "showNotifications": config.showNotifications,
             "enableAutoReconnect": config.enableAutoReconnect,
             "reconnectInterval": config.reconnectInterval,
-            "maxReconnectAttempts": config.maxReconnectAttempts,
             "heartbeatInterval": config.heartbeatInterval,
             "connectionTimeout": config.connectionTimeout,
         ]
