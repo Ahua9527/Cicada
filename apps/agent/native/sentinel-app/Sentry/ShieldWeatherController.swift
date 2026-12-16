@@ -21,11 +21,11 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
                 task, "com.apple.developer.weatherkit" as CFString, nil
             ) as? Bool == true
         }
-        model.onRequestWeather = { [self] in begin() }
+        model.onRequestWeather = { [weak self] in self?.begin() }
         model.onStopWeather = { [weak self] in self?.stop() }
     }
 
-    private func stop() {
+    func stop() {
         manager?.delegate = nil
         manager?.stopUpdatingLocation()
         manager = nil
@@ -116,23 +116,23 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         }
 
         let location = CLLocation(latitude: latitude, longitude: longitude)
-        refresh = Task { [weak model] in
+        refresh = Task { [weak self, weak model] in
             var lastRain: Date?
             repeat {
                 do {
                     let sample = try await Self.fetch(for: location, previousRain: lastRain)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self != nil else { return }
                     lastRain = sample?.lastRain ?? lastRain
                     model?.environment.weather = sample
                     model?.environment.status = sample == nil ? "天气数据无效或已过期" : ""
                 } catch {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self != nil else { return }
                     // 错误详情可能带有位置或服务请求信息，不输出。
                     model?.environment.status = "天气服务不可用或离线"
                 }
                 let wait = model?.environment.weather?.expires.timeIntervalSinceNow ?? 600
                 try? await Task.sleep(for: .seconds(min(1800, max(300, wait))))
-            } while !Task.isCancelled && model != nil
+            } while !Task.isCancelled && self != nil && model != nil
         }
     }
 

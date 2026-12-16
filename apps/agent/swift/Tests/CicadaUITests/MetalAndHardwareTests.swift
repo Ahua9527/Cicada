@@ -138,4 +138,30 @@ final class MetalAndHardwareTests: XCTestCase {
             }
         }
     }
+
+    func testShieldEnvironmentSceneAtmosphereAndLiveSolarCalculation() {
+        let dayAtmo = CircadianAtmosphere.compute(environment: ShieldEnvironment(.day))
+        let nightAtmo = CircadianAtmosphere.compute(environment: ShieldEnvironment(.night))
+        let duskAtmo = CircadianAtmosphere.compute(environment: ShieldEnvironment(.dusk))
+        let rainAtmo = CircadianAtmosphere.compute(environment: ShieldEnvironment(.rain))
+
+        XCTAssertFalse(dayAtmo.isDark)
+        XCTAssertGreaterThan(dayAtmo.dayFactor, 0.9)
+        XCTAssertTrue(nightAtmo.isDark)
+        XCTAssertLessThan(nightAtmo.dayFactor, 0.1)
+        XCTAssertGreaterThan(duskAtmo.goldenFactor, 0.3)
+        XCTAssertGreaterThan(rainAtmo.dayFactor, 0.8)
+
+        // 夏至 UTC 04:00 = 北京 12:00（东经 116.4°、北纬 39.9°）太阳应高悬；UTC 16:00 = 北京 00:00 应为黑夜
+        let noonUTC = Date(timeIntervalSince1970: 1_782_014_400) // 2026-06-21T04:00:00Z
+        let midnightUTC = Date(timeIntervalSince1970: 1_782_057_600) // 2026-06-21T16:00:00Z
+        let beijing = ShieldEnvironment(latitude: 39.9, longitude: 116.4, status: "")
+
+        let beijingNoon = CircadianAtmosphere.compute(date: noonUTC, environment: beijing)
+        let beijingMidnight = CircadianAtmosphere.compute(date: midnightUTC, environment: beijing)
+        XCTAssertFalse(beijingNoon.isDark)
+        XCTAssertGreaterThan(beijingNoon.dayFactor, 0.9)
+        XCTAssertTrue(beijingMidnight.isDark)
+        XCTAssertLessThan(beijingMidnight.dayFactor, 0.1)
+    }
 }

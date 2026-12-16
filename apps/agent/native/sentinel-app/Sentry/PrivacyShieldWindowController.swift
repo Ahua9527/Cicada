@@ -16,13 +16,15 @@ final class PrivacyShieldWindowController {
 
     private var windows: [NSWindow] = []
     private weak var boundModel: PrivacyShieldModel?
+    private var weatherController: ShieldWeatherController?
     private var savedPresentationOptions: NSApplication.PresentationOptions?
 
     private init() {}
 
     func bind(to model: PrivacyShieldModel) {
+        weatherController?.stop()
         boundModel = model
-        _ = ShieldWeatherController(model: model)
+        weatherController = ShieldWeatherController(model: model)
         model.onEngageChanged = { [weak self] engaged in
             guard let self else { return }
             if engaged {
