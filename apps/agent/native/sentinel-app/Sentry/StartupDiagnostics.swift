@@ -49,9 +49,10 @@ enum StartupLaunchPolicy {
         isRunningTests: Bool,
         isDebugBuild: Bool,
         isSandboxEnabled: Bool,
-        allowsLocalUnsignedLaunch: Bool = false
+        allowsLocalUnsignedLaunch: Bool = false,
+        requiresSandbox: Bool = true
     ) -> StartupLaunchDecision {
-        guard !isRunningTests else { return .allow }
+        guard !isRunningTests, requiresSandbox else { return .allow }
         guard !isSandboxEnabled else { return .allow }
         guard isDebugBuild || allowsLocalUnsignedLaunch else {
             return .block(sandboxRequiredMessage)

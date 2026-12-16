@@ -72,6 +72,40 @@
           }
         }
       }
+    },
+    "NSLocationUsageDescription" : {
+      "comment" : "One-time location for local sunlight and Apple Weather",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If you choose local light, Cicada uses your approximate location once to calculate the sun’s position and request Apple Weather. Cicada does not save your location."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择所在地光影后，Cicada 将获取一次大致位置，在本机计算太阳方位，并向 Apple 天气查询当地天气。位置不会保存到磁盘。"
+          }
+        }
+      }
+    },
+    "NSLocationWhenInUseUsageDescription" : {
+      "comment" : "One-time location for local sunlight and Apple Weather",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If you choose local light, Cicada uses your approximate location once to calculate the sun’s position and request Apple Weather. Cicada does not save your location."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择所在地光影后，Cicada 将获取一次大致位置，在本机计算太阳方位，并向 Apple 天气查询当地天气。位置不会保存到磁盘。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

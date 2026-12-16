@@ -263,6 +263,22 @@ final class DaemonControlTests: XCTestCase {
         _ = notifierServer
         _ = sentinelServer
     }
+
+    func testSentinelStatusRecognizesDirectLaunchApplicationBundleIdentifier() throws {
+        let fixture = try SentinelAppManagerFixture()
+        fixture.runner.listStdout = "12345\t0\tapplication.com.ahua.cicada.999999.1000000"
+
+        let notifierServer = try UnixSocketServer(path: fixture.paths.notifierSocketPath)
+        let sentinelServer = try UnixSocketServer(path: fixture.paths.sentinelSocketPath)
+        let status = fixture.manager.status()
+
+        XCTAssertTrue(status.notifierSocketReady)
+        XCTAssertTrue(status.sentinelSocketReady)
+        XCTAssertTrue(status.running)
+
+        _ = notifierServer
+        _ = sentinelServer
+    }
 }
 
 private struct ProcessCall: Equatable {

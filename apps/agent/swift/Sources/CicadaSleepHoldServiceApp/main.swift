@@ -107,6 +107,8 @@ final class SleepHoldControlServer {
             if clientFd < 0 {
                 continue
             }
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             handleClient(clientFd)
             close(clientFd)
         }
@@ -288,6 +290,7 @@ do {
     }
     try server.start()
 
+    signal(SIGPIPE, SIG_IGN)
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
     let queue = DispatchQueue(label: "com.cicada.sleephold.signal")

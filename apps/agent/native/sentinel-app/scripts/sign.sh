@@ -32,20 +32,20 @@ fi
 echo "[sign] identity: $IDENTITY"
 echo "[sign] app: $APP_PATH"
 
-# 由内到外：先框架动态库，再 helpers，最后主程序（带沙箱 entitlements）。
+# 由内到外：先框架动态库，再 helpers，最后主程序（Hardened Runtime + entitlements）。
 if [ -d "$APP_PATH/Contents/Frameworks" ]; then
   find "$APP_PATH/Contents/Frameworks" -type f \( -name "*.dylib" -o -name "*.framework" \) | while read -r ITEM; do
-    codesign --force --sign "$IDENTITY" "$ITEM"
+    codesign --force --options runtime --sign "$IDENTITY" "$ITEM"
   done
 fi
 
 if [ -d "$APP_PATH/Contents/Helpers" ]; then
   for HELPER in "$APP_PATH/Contents/Helpers"/*; do
-    codesign --force --sign "$IDENTITY" "$HELPER"
+    codesign --force --options runtime --sign "$IDENTITY" "$HELPER"
   done
 fi
 
-codesign --force --sign "$IDENTITY" --entitlements "$APP_ENTITLEMENTS" "$APP_PATH"
+codesign --force --options runtime --sign "$IDENTITY" --entitlements "$APP_ENTITLEMENTS" "$APP_PATH"
 
 codesign --verify --deep --strict "$APP_PATH"
 echo "✅ 签名完成并通过 --deep --strict 校验"

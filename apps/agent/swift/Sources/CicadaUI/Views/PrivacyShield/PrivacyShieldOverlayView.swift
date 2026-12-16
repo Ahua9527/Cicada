@@ -3,42 +3,14 @@ import LocalAuthentication
 import LocalAuthenticationEmbeddedUI
 import SwiftUI
 
-/// 原生 macOS 窗口背后光学模糊材质桥接（`NSVisualEffectView.BlendingMode.behindWindow`），
-/// 保证在真实桌面上运行时，底层 Xcode 与窗口实时产生光学模糊且 WindowServer 保持活跃。
-struct BehindWindowBlurView: NSViewRepresentable {
-    var material: NSVisualEffectView.Material
-    var appearance: NSAppearance.Name?
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.blendingMode = .behindWindow
-        view.state = .active
-        view.material = material
-        if let appearance {
-            view.appearance = NSAppearance(named: appearance)
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.appearance = appearance.flatMap { NSAppearance(named: $0) }
-    }
-}
-
-/// Privacy Shield 全屏 Metal 物理光学覆层（日照白纱 / 长虹玻璃 / 擦雾雨窗）+ 内置液态玻璃「主题中心」。
-/// 全部 3 套材质均由 100% 全自动实时昼夜循环与 Metal GPU 物理着色器驱动，底部四角极简图标圆钮零文字干扰。
+/// 全屏幕帘只把内置窗景交给手势层。认证和系统锁屏仅由正式窗口挂载。
 public struct PrivacyShieldOverlayView: View {
     @ObservedObject public var model: PrivacyShieldModel
     public let enablePassiveTouchID: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var peekFraction: CGFloat = 0
-    @State private var cursorNormPoint: CGPoint = CGPoint(x: 0.42, y: 0.45)
     @State private var loupeNormPoint: CGPoint?
-    @State private var lastWipeNormPoint: CGPoint?
-    @State private var wipeSegment: (prev: CGPoint, curr: CGPoint, nonce: Int)?
-    @State private var wipeNonce: Int = 0
     @State private var recondenseNonce: Int = 0
     @State private var isUnlocking: Bool = false
     @State private var passiveTouchIDArmed: Bool = false
@@ -50,12 +22,17 @@ public struct PrivacyShieldOverlayView: View {
 
     public var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { timeline in
-            let atmosphere = CircadianAtmosphere.compute(date: timeline.date, slotOverride: model.solarSlot)
-            let isDark = atmosphere.isDark
+            let atmosphere = CircadianAtmosphere.compute(date: timeline.date, slotOverride: model.solarSlot, environment: model.environment)
+            let isDark = atmosphere.isDark || model.activeTheme == .rainFog
 
             ZStack {
-                // ========== LAYER 1：真实窗口背后光学模糊 + 100% Metal GPU 物理光学着色层 ==========
-                metalOpticsBackdrop(isDark: isDark)
+                PrivacyShieldSurface(model: model, peekFraction: $peekFraction, loupeNormPoint: $loupeNormPoint,
+                                     recondenseNonce: recondenseNonce, bottomInset: 88)
+                if let weather = model.environment.currentWeather(at: timeline.date) {
+                    WeatherCredit(weather: weather, shield: model)
+                        .padding(22)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                }
 
                 // ========== LAYER 2：极净居中时刻与状态胶囊 ==========
                 if peekFraction < 0.08 && loupeNormPoint == nil {
@@ -64,11 +41,17 @@ public struct PrivacyShieldOverlayView: View {
                             .font(.system(size: 80, weight: .ultraLight))
                             .monospacedDigit()
                             .tracking(-2.8)
-                            .foregroundStyle(isDark ? Color(white: 0.97) : Color(white: 0.05))
+                            .foregroundStyle(
+                                (isDark || model.activeTheme == .sheerSilk)
+                                    ? Color(white: 0.98)
+                                    : Color(white: 0.08)
+                            )
                             .shadow(
-                                color: isDark ? .black.opacity(0.55) : .white.opacity(0.85),
-                                radius: 18,
-                                y: 4
+                                color: (isDark || model.activeTheme == .sheerSilk)
+                                    ? .black.opacity(0.42)
+                                    : .white.opacity(0.75),
+                                radius: 20,
+                                y: 3
                             )
 
                         if !model.isThemeHubOpen {
@@ -80,7 +63,7 @@ public struct PrivacyShieldOverlayView: View {
                                         color: (model.authErrorMessage == nil ? CicadaPalette.jadeBright : CicadaPalette.crimsonMid).opacity(0.75),
                                         radius: 5
                                     )
-                                Text(statusCaption(atmosphere: atmosphere))
+                                Text(model.environment.summary(at: timeline.date))
                                     .font(.system(size: 12.5, weight: .medium))
                                     .foregroundStyle(isDark ? .white.opacity(0.82) : Color(white: 0.22))
                             }
@@ -198,111 +181,6 @@ public struct PrivacyShieldOverlayView: View {
         }
     }
 
-    // MARK: - Layer 1: BehindWindowBlur + 实时 Metal 物理渲染与手势桥接
-
-    private func metalOpticsBackdrop(isDark: Bool) -> some View {
-        GeometryReader { geo in
-            ZStack {
-                // 底层原生 macOS 窗口背后光学模糊（在白纱拉开、长虹 0V 透视镜、雨窗擦开处同步挖空通透）
-                BehindWindowBlurView(
-                    material: isDark ? .hudWindow : .underWindowBackground,
-                    appearance: isDark ? .darkAqua : .aqua
-                )
-                .mask {
-                    ZStack {
-                        Rectangle().fill(.white)
-                        if model.activeTheme == .sheerSilk && peekFraction > 0.01 {
-                            let gapW = geo.size.width * peekFraction * 0.92
-                            Rectangle()
-                                .fill(.black)
-                                .frame(width: gapW, height: geo.size.height)
-                                .blur(radius: 12)
-                                .blendMode(.destinationOut)
-                        } else if model.activeTheme == .flutedGlass, let pt = loupeNormPoint {
-                            let diameter = geo.size.height * 0.23
-                            Circle()
-                                .fill(.black)
-                                .frame(width: diameter, height: diameter)
-                                .blur(radius: 10)
-                                .position(x: pt.x * geo.size.width, y: pt.y * geo.size.height)
-                                .blendMode(.destinationOut)
-                        } else if model.activeTheme == .rainFog {
-                            ForEach(model.wipePoints) { pt in
-                                Circle()
-                                    .fill(.black)
-                                    .frame(width: pt.radius * 2, height: pt.radius * 2)
-                                    .blur(radius: 18)
-                                    .position(x: pt.x * geo.size.width, y: pt.y * geo.size.height)
-                                    .blendMode(.destinationOut)
-                            }
-                        }
-                    }
-                    .compositingGroup()
-                }
-
-                // 顶层 60fps Metal GPU 物理光学模拟
-                MetalPrivacyShieldView(
-                    activeTheme: model.activeTheme,
-                    solarSlot: model.solarSlot,
-                    peekFraction: peekFraction,
-                    cursorPoint: cursorNormPoint,
-                    loupePoint: loupeNormPoint,
-                    taskProgress: model.activeTaskProgress,
-                    reduceMotion: reduceMotion,
-                    wipeSegment: wipeSegment,
-                    recondenseNonce: recondenseNonce
-                )
-                .allowsHitTesting(false)
-
-                // 全屏物理交互热区（避开底部 88pt 图标圆钮与 Touch ID 胶囊）
-                if !model.isThemeHubOpen {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .padding(.bottom, 88)
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    let w = max(1, geo.size.width)
-                                    let h = max(1, geo.size.height)
-                                    let nx = max(0, min(1, value.location.x / w))
-                                    let ny = max(0, min(1, value.location.y / h))
-                                    cursorNormPoint = CGPoint(x: nx, y: ny)
-
-                                    switch model.activeTheme {
-                                    case .sheerSilk:
-                                        let dist = abs(value.translation.width)
-                                        if dist > 6 {
-                                            peekFraction = min(0.40, max(0.03, dist / (w * 0.5)))
-                                        }
-                                    case .flutedGlass:
-                                        loupeNormPoint = CGPoint(x: nx, y: ny)
-                                    case .rainFog:
-                                        let curr = CGPoint(x: nx, y: ny)
-                                        let prev = lastWipeNormPoint ?? curr
-                                        lastWipeNormPoint = curr
-                                        wipeNonce += 1
-                                        wipeSegment = (prev: prev, curr: curr, nonce: wipeNonce)
-                                        model.appendWipePoint(normalizedX: Double(nx), normalizedY: Double(ny))
-                                    }
-                                }
-                                .onEnded { _ in
-                                    switch model.activeTheme {
-                                    case .sheerSilk:
-                                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.58, dampingFraction: 0.80)) {
-                                            peekFraction = 0
-                                        }
-                                    case .flutedGlass:
-                                        loupeNormPoint = nil
-                                    case .rainFog:
-                                        lastWipeNormPoint = nil
-                                    }
-                                }
-                        )
-                }
-            }
-        }
-    }
-
     private var unlockCapsuleText: String {
         if isUnlocking {
             return "正在验证身份…"
@@ -400,19 +278,6 @@ public struct PrivacyShieldOverlayView: View {
         return formatter.string(from: date)
     }
 
-    private func statusCaption(atmosphere: CircadianAtmosphere) -> String {
-        switch model.activeTheme {
-        case .sheerSilk:
-            return atmosphere.goldenFactor > 0.45
-                ? "日照白纱已拉上 · 实时暖光"
-                : "日照白纱已拉上 · \(model.activeTaskSummary)"
-        case .flutedGlass:
-            return "长虹玻璃防窥 · \(model.activeTaskSummary)"
-        case .rainFog:
-            return model.wipePoints.isEmpty ? "擦雾雨窗防窥 · 拖动可擦雾偷看" : "已擦开清晰窗 · 即将自动复雾"
-        }
-    }
-
     private func glassBackground(isDark: Bool) -> some View {
         LinearGradient(
             colors: isDark
@@ -428,7 +293,97 @@ public struct PrivacyShieldOverlayView: View {
     }
 }
 
-/// 内置 Cut-Crystal 液态玻璃「主题中心」：三张光学材质卡片，全自动实时昼夜演进（零手动时间/风力/表面开关）。
+/// 生产和独立预览共用同一幅窗景、擦雾手势与 Metal 管线。
+struct PrivacyShieldSurface: View {
+    @ObservedObject var model: PrivacyShieldModel
+    @Binding var peekFraction: CGFloat
+    @Binding var loupeNormPoint: CGPoint?
+    let recondenseNonce: Int
+    let bottomInset: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var cursorNormPoint = CGPoint(x: 0.42, y: 0.45)
+    @State private var lastWipeNormPoint: CGPoint?
+    @State private var wipeSegment: (prev: CGPoint, curr: CGPoint, nonce: Int)?
+    @State private var wipeNonce: Int = 0
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                // 即使 Metal 初始化失败、切换材质或第一帧尚未提交，下面也只有不透明底色。
+                Color(red: 0.04, green: 0.06, blue: 0.09)
+                MetalPrivacyShieldView(
+                    activeTheme: model.activeTheme,
+                    solarSlot: model.solarSlot,
+                    peekFraction: peekFraction,
+                    cursorPoint: cursorNormPoint,
+                    loupePoint: loupeNormPoint,
+                    environment: model.environment,
+                    reduceMotion: reduceMotion,
+                    wipeSegment: wipeSegment,
+                    recondenseNonce: recondenseNonce
+                )
+                .allowsHitTesting(false)
+
+                // 全屏物理交互热区（避开底部 88pt 图标圆钮与 Touch ID 胶囊）
+                if !model.isThemeHubOpen {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .padding(.bottom, bottomInset)
+                        .onContinuousHover { phase in
+                            if model.activeTheme != .rainFog, case .active(let loc) = phase {
+                                let w = max(1, geo.size.width)
+                                let h = max(1, geo.size.height)
+                                let nx = max(0, min(1, loc.x / w))
+                                let ny = max(0, min(1, loc.y / h))
+                                cursorNormPoint = CGPoint(x: nx, y: ny)
+                            }
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let w = max(1, geo.size.width)
+                                    let h = max(1, geo.size.height)
+                                    let nx = max(0, min(1, value.location.x / w))
+                                    let ny = max(0, min(1, value.location.y / h))
+                                    cursorNormPoint = CGPoint(x: nx, y: ny)
+
+                                    switch model.activeTheme {
+                                    case .sheerSilk:
+                                        let dist = abs(value.translation.width)
+                                        if dist > 6 {
+                                            peekFraction = min(0.40, max(0.03, dist / (w * 0.5)))
+                                        }
+                                    case .flutedGlass:
+                                        loupeNormPoint = CGPoint(x: nx, y: ny)
+                                    case .rainFog:
+                                        let curr = CGPoint(x: nx, y: ny)
+                                        let prev = lastWipeNormPoint ?? curr
+                                        lastWipeNormPoint = curr
+                                        wipeNonce += 1
+                                        wipeSegment = (prev: prev, curr: curr, nonce: wipeNonce)
+                                        model.appendWipePoint(normalizedX: Double(nx), normalizedY: Double(ny))
+                                    }
+                                }
+                                .onEnded { _ in
+                                    switch model.activeTheme {
+                                    case .sheerSilk:
+                                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.58, dampingFraction: 0.80)) {
+                                            peekFraction = 0
+                                        }
+                                    case .flutedGlass:
+                                        loupeNormPoint = nil
+                                    case .rainFog:
+                                        lastWipeNormPoint = nil
+                                    }
+                                }
+                        )
+                }
+            }
+        }
+    }
+}
+
+/// 仅允许在幕帘内切换材质和样片。定位许可必须从未遮挡的控制中心主动申请。
 struct PrivacyShieldThemeHubView: View {
     @ObservedObject var model: PrivacyShieldModel
     let isDark: Bool
@@ -441,7 +396,7 @@ struct PrivacyShieldThemeHubView: View {
                         Text("光学材质")
                             .font(.system(size: 17, weight: .bold))
                             .foregroundStyle(inkPrimary)
-                        Text("Metal 物理模拟 · 昼夜自动")
+                        Text("隐私幕帘")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
                             .padding(.horizontal, 9)
@@ -449,7 +404,7 @@ struct PrivacyShieldThemeHubView: View {
                             .background(CicadaPalette.jadeMid.opacity(isDark ? 0.22 : 0.12))
                             .clipShape(Capsule())
                     }
-                    Text("实时同步自然日照与昼夜色温，后台 macOS 桌面与任务持续运行")
+                    Text("轻拉、按压或擦雾只会显露窗景。通过身份验证才能返回桌面。")
                         .font(.system(size: 12))
                         .foregroundStyle(inkSecondary)
                 }
@@ -469,6 +424,9 @@ struct PrivacyShieldThemeHubView: View {
                 ForEach(PrivacyShieldTheme.allCases) { theme in
                     themeCard(theme)
                 }
+            }
+            if model.environment.scene != .live {
+                ShieldScenePicker(model: model, offerLocation: false)
             }
         }
         .padding(22)
@@ -598,24 +556,13 @@ struct PrivacyShieldThemeHubView: View {
                 }
             }
         case .rainFog:
-            ZStack {
-                RadialGradient(
-                    colors: [Color(red: 0.32, green: 0.40, blue: 0.50), Color(red: 0.08, green: 0.12, blue: 0.18)],
-                    center: UnitPoint(x: 0.28, y: 0.30),
-                    startRadius: 6,
-                    endRadius: 150
-                )
-                RoundedRectangle(cornerRadius: 99)
-                    .fill(Color(red: 0.06, green: 0.09, blue: 0.14).opacity(0.84))
-                    .overlay(
-                        Capsule()
-                            .fill(Color(red: 0.06, green: 0.72, blue: 0.51))
-                            .frame(width: 58, height: 3.5)
-                            .padding(.leading, 10),
-                        alignment: .leading
-                    )
-                    .frame(width: 86, height: 22)
-                    .offset(x: 34, y: 24)
+            if let url = Bundle.module.url(forResource: "AfterRain", withExtension: "jpg"),
+               let image = NSImage(contentsOf: url) {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity)
+                    .clipped()
             }
         }
     }

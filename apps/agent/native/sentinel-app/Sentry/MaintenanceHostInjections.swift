@@ -105,10 +105,63 @@ enum MaintenanceHostInjections {
         "\"\(Bundle.main.bundlePath)/Contents/Helpers/cicada\" advanced daemon install"
     }
 
-    /// 通过 macOS 13+ 原生 `SMAppService.agent` 注册并拉起包内 `Contents/Helpers/cicada-agent`，
-    /// 彻底规避沙箱下写入 `.command` 被系统自动附加 `com.apple.quarantine` 导致无法执行的问题。
+    /// 优先通过 macOS 13+ 原生 `SMAppService.agent` 注册并拉起包内 `Contents/Helpers/cicada-agent`；
+    /// 若因旧版沙箱 App 在 macOS BTM 中残留 `[ sandboxed ]` 缓存或签名上下文导致 `SMAppService` 失败，
+    /// 自动回退为直接调用包内 `Contents/Helpers/cicada advanced daemon install` 安装并拉起用户级 LaunchAgent。
     static func launchDaemonInstaller() -> DaemonServiceInstallOutcome {
-        registerSMService(SMAppService.agent(plistName: "com.cicada.agent.plist"))
+        let smOutcome = registerSMService(SMAppService.agent(plistName: "com.cicada.agent.plist"))
+        switch smOutcome {
+        case .enabled, .requiresApproval:
+            return smOutcome
+        case let .failed(smReason):
+            return installDaemonViaBundledCLI(smReason: smReason)
+        }
+    }
+
+    private static func installDaemonViaBundledCLI(smReason: String) -> DaemonServiceInstallOutcome {
+        let cliPath = "\(Bundle.main.bundlePath)/Contents/Helpers/cicada"
+        guard FileManager.default.isExecutableFile(atPath: cliPath) else {
+            return .failed(smReason)
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cliPath)
+        process.arguments = ["advanced", "daemon", "install"]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        do {
+            try process.run()
+            var outData = Data()
+            var errData = Data()
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+            process.waitUntilExit()
+            group.wait()
+            if process.terminationStatus == 0 {
+                return .enabled
+            }
+            let errText = String(data: errData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let outText = String(data: outData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = errText.isEmpty ? outText : errText
+            if detail.isEmpty {
+                return .failed("\(smReason)（备用安装器退出码 \(process.terminationStatus)）")
+            }
+            return .failed(detail)
+        } catch {
+            return .failed("\(smReason)（\(error.localizedDescription)）")
+        }
     }
 
     /// 通过 macOS 13+ 原生 `SMAppService.daemon` 注册包内 `Contents/Helpers/cicada-sleephold`，
@@ -189,8 +242,8 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
-    func body(content: Content) -> some View {
-        content
+    private func applyingHostEnvironment<V: View>(to view: V) -> some View {
+        view
             .environment(\.folderActions, MaintenanceHostInjections.makeFolderActions())
             .environment(\.launchAtLoginToggle, MaintenanceHostInjections.makeLaunchAtLoginToggle())
             .environment(\.cameraAuthorizationStatus, MaintenanceHostInjections.cameraAuthorizationStatus)
@@ -223,19 +276,27 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
                     AppModel.shared.setStartupDiagnostic(message: messages.isEmpty ? nil : messages)
                 }
             }
-            .sheet(isPresented: $showSetupGuide) {
-                OnboardingPermissionsSheet(appModel: AppModel.shared) {
-                    showSetupGuide = false
+    }
+
+    func body(content: Content) -> some View {
+        applyingHostEnvironment(
+            to: content
+                .sheet(isPresented: $showSetupGuide) {
+                    applyingHostEnvironment(
+                        to: OnboardingPermissionsSheet(appModel: AppModel.shared) {
+                            showSetupGuide = false
+                        }
+                    )
                 }
-            }
-            .task {
-                guard !isRunningTests, !didEvaluateAutoOnboarding else { return }
-                didEvaluateAutoOnboarding = true
-                try? await Task.sleep(nanoseconds: 700_000_000)
-                if !AppModel.shared.localInstrument.isLocalDaemonReady {
-                    showSetupGuide = true
+                .task {
+                    guard !isRunningTests, !didEvaluateAutoOnboarding else { return }
+                    didEvaluateAutoOnboarding = true
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    if !AppModel.shared.localInstrument.isLocalDaemonReady {
+                        showSetupGuide = true
+                    }
                 }
-            }
+        )
     }
 }
 

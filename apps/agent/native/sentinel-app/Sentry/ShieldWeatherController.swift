@@ -1,0 +1,173 @@
+import AppKit
+import CicadaUI
+import CoreLocation
+import Security
+import WeatherKit
+
+/// 一次授权动作只取一次位置。各块屏幕共享同一份天气，离开实况时立即停止。
+@MainActor
+final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManagerDelegate {
+    private weak var model: PrivacyShieldModel?
+    private var manager: CLLocationManager?
+    private var requested = false
+    private var timeout: Task<Void, Never>?
+    private var refresh: Task<Void, Never>?
+
+    init(model: PrivacyShieldModel) {
+        self.model = model
+        super.init()
+        if let task = SecTaskCreateFromSelf(nil) {
+            model.supportsWeatherKit = SecTaskCopyValueForEntitlement(
+                task, "com.apple.developer.weatherkit" as CFString, nil
+            ) as? Bool == true
+        }
+        model.onRequestWeather = { [weak self] in self?.begin() }
+        model.onStopWeather = { [weak self] in self?.stop() }
+    }
+
+    func stop() {
+        manager?.delegate = nil
+        manager?.stopUpdatingLocation()
+        manager = nil
+        requested = false
+        NotificationCenter.default.removeObserver(self)
+        timeout?.cancel()
+        refresh?.cancel()
+    }
+
+    private func unavailable(_ reason: String) {
+        stop()
+        model?.environment = ShieldEnvironment(.live, status: reason)
+    }
+
+    private func begin() {
+        guard let model, !model.isEngaged, NSApp.isActive else { return }
+        stop()
+        model.environment = ShieldEnvironment(.live, status: "等待定位许可")
+        let manager = CLLocationManager()
+        self.manager = manager
+        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        manager.delegate = self
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(requestIfReady),
+            name: NSApplication.didBecomeActiveNotification, object: nil
+        )
+        timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(60))
+            guard !Task.isCancelled else { return }
+            self?.unavailable("定位超时")
+        }
+        if manager.authorizationStatus == .notDetermined {
+            manager.requestWhenInUseAuthorization()
+        } else {
+            requestIfReady()
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard manager === self.manager else { return }
+        requestIfReady()
+    }
+
+    @objc private func requestIfReady() {
+        guard let manager else { return }
+        switch manager.authorizationStatus {
+        case .authorizedAlways:
+            guard !requested, NSApp.isActive else { return }
+            requested = true
+            model?.environment.status = "正在获取大致位置"
+            manager.requestLocation()
+        case .denied, .restricted:
+            unavailable("定位未授权或服务已关闭")
+        case .notDetermined:
+            if requested { unavailable("定位授权已重置") }
+        @unknown default:
+            unavailable("定位不可用")
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        guard manager === self.manager else { return }
+        unavailable((error as? CLError)?.code == .denied ? "定位未授权" : "暂时无法定位")
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard manager === self.manager, let model else { return }
+        timeout?.cancel()
+        guard let fix = locations.last, (0...25_000).contains(fix.horizontalAccuracy),
+              (-1200...30).contains(fix.timestamp.timeIntervalSinceNow),
+              CLLocationCoordinate2DIsValid(fix.coordinate) else {
+            unavailable("定位无效或已过期")
+            return
+        }
+        // 约 5 km 网格；精确位置不传给着色层或天气服务。
+        let latitude = (fix.coordinate.latitude * 20).rounded() / 20
+        let longitude = (fix.coordinate.longitude * 20).rounded() / 20
+        model.environment = ShieldEnvironment(latitude: latitude, longitude: longitude, status: "正在获取天气")
+        // 打开选项后没有启用幕帘，也不长期保留位置。
+        timeout = Task { [weak model] in
+            try? await Task.sleep(for: .seconds(300))
+            guard !Task.isCancelled, let model, !model.isEngaged else { return }
+            model.selectScene(.clock)
+        }
+        guard model.supportsWeatherKit else {
+            model.environment.status = "当前构建没有 WeatherKit 权限"
+            return
+        }
+
+        let location = CLLocation(latitude: latitude, longitude: longitude)
+        refresh = Task { [weak self, weak model] in
+            var lastRain: Date?
+            repeat {
+                do {
+                    let sample = try await Self.fetch(for: location, previousRain: lastRain)
+                    guard !Task.isCancelled, self != nil else { return }
+                    lastRain = sample?.lastRain ?? lastRain
+                    model?.environment.weather = sample
+                    model?.environment.status = sample == nil ? "天气数据无效或已过期" : ""
+                } catch {
+                    guard !Task.isCancelled, self != nil else { return }
+                    // 错误详情可能带有位置或服务请求信息，不输出。
+                    model?.environment.status = "天气服务不可用或离线"
+                }
+                let wait = model?.environment.weather?.expires.timeIntervalSinceNow ?? 600
+                try? await Task.sleep(for: .seconds(min(1800, max(300, wait))))
+            } while !Task.isCancelled && self != nil && model != nil
+        }
+    }
+
+    private static func fetch(for location: CLLocation, previousRain: Date?) async throws -> ShieldWeather? {
+        let service = WeatherService.shared
+        let now = Date()
+        let start = now.addingTimeInterval(-6 * 3600)
+        async let attribution = service.attribution
+        let (current, hours) = try await service.weather(
+            for: location, including: .current, .hourly(startDate: start, endDate: now)
+        )
+        // WeatherKit 的速度 Measurement 转为 mm/h，不能照搬 REST 响应的单位。
+        let intensity = current.precipitationIntensity.converted(to: .metersPerSecond).value * 3_600_000
+        let kind: ShieldWeather.Kind
+        switch current.condition {
+        case .blizzard, .blowingSnow, .flurries, .heavySnow, .snow, .sunFlurries: kind = .snow
+        case .sleet, .wintryMix: kind = .mixed
+        case .hail: kind = .hail
+        case .rain, .drizzle, .freezingDrizzle, .freezingRain, .heavyRain, .sunShowers: kind = .rain
+        default: kind = intensity > 0 ? .rain : .dry
+        }
+        // 仅使用已经结束的整小时，不拿当前小时的预报或降雨概率当作历史。
+        let past = hours.filter { $0.date >= start && $0.date.addingTimeInterval(3600) <= now }
+        var lastRain = previousRain
+        for hour in past where hour.precipitation == .rain || hour.precipitation == .mixed {
+            guard hour.precipitationAmount.converted(to: .millimeters).value > 0 else { continue }
+            lastRain = max(lastRain ?? .distantPast, hour.date.addingTimeInterval(1800))
+        }
+        if kind == .rain || kind == .mixed { lastRain = current.date }
+        return try await ShieldWeather(
+            observed: current.date, expires: current.metadata.expirationDate,
+            clouds: current.cloudCover, kind: kind, millimetersPerHour: intensity,
+            wind: current.wind.speed.converted(to: .metersPerSecond).value,
+            celsius: current.temperature.converted(to: .celsius).value, humidity: current.humidity,
+            lastRain: lastRain, hasHistory: !past.isEmpty, credit: attribution, now: Date()
+        )
+    }
+}

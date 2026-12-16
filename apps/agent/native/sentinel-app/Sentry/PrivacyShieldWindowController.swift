@@ -6,7 +6,7 @@ import SwiftUI
 /// 原生 AppKit 全屏无边框 Privacy Shield 窗口控制器。
 ///
 /// 职责：
-/// - 在不锁定 macOS 会话的前提下，为每块外接/内建屏幕铺设 `.statusBar` 层级半透窗口，
+/// - 在不锁定 macOS 会话的前提下，为每块外接/内建屏幕铺设 `.screenSaver` 层级不透明窗口，
 ///   保持 WindowServer 活跃以支持 GUI 自动化测试继续运行。
 /// - 接入 `LAContext`（Touch ID / Apple Watch / 系统密码）鉴权解除幕帘。
 /// - 支持一键升级至真实系统锁屏（⌘⌃Q / `SentinelController.shared.start()`）。
@@ -16,12 +16,15 @@ final class PrivacyShieldWindowController {
 
     private var windows: [NSWindow] = []
     private weak var boundModel: PrivacyShieldModel?
+    private var weatherController: ShieldWeatherController?
     private var savedPresentationOptions: NSApplication.PresentationOptions?
 
     private init() {}
 
     func bind(to model: PrivacyShieldModel) {
+        weatherController?.stop()
         boundModel = model
+        weatherController = ShieldWeatherController(model: model)
         model.onEngageChanged = { [weak self] engaged in
             guard let self else { return }
             if engaged {
@@ -74,8 +77,8 @@ final class PrivacyShieldWindowController {
             )
             window.isReleasedWhenClosed = false
             window.level = .screenSaver
-            window.isOpaque = false
-            window.backgroundColor = .clear
+            window.isOpaque = true
+            window.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 1)
             window.hasShadow = false
             window.ignoresMouseEvents = false
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -124,7 +127,7 @@ final class PrivacyShieldWindowController {
         var authError: NSError?
         let policy: LAPolicy = .deviceOwnerAuthentication
         guard context.canEvaluatePolicy(policy, error: &authError) else {
-            return true
+            return false
         }
         return await withCheckedContinuation { continuation in
             context.evaluatePolicy(policy, localizedReason: "验证身份以解除 Cicada 隐私幕帘") { success, _ in

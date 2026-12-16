@@ -4,119 +4,12 @@ import MetalKit
 import simd
 import SwiftUI
 
-// MARK: - 实时昼夜大气与光学参数（全自动连续物理模型）
-
-/// 根据真实系统时钟连续演化的全自动昼夜大气参数：
-/// 驱动日照白纱太阳高度/色温、长虹玻璃冰晶白→暖烟茶→极夜灰过渡，以及擦雾雨窗昼夜光场与夜间飘雪。
-public struct CircadianAtmosphere: Equatable, Sendable {
-    /// 当天连续小时数 `0.0 ..< 24.0`。
-    public let hour: Float
-    /// 太阳/月亮在屏幕归一化坐标系中的位置 `(x, y)`。
-    public let lightPos: SIMD2<Float>
-    /// 太阳高度角归一化强度（`0` 为极夜，`1` 为正午）。
-    public let dayFactor: Float
-    /// 日出/日落黄金暖光权重（`0..1`）。
-    public let goldenFactor: Float
-    /// 夜间/寒暮飘雪与微霜权重（`0..1`，夜间与清晨自然飘雪）。
-    public let snowFactor: Float
-    /// 主光源 RGB 色温（清晨杏暖 / 正午日光白 / 日落琥珀 / 月夜银蓝）。
-    public let sunColor: SIMD3<Float>
-    /// 环境底色 RGB。
-    public let ambientColor: SIMD3<Float>
-    /// 长虹玻璃昼夜材质色：正午冰晶白 → 晨昏暖烟茶 → 深夜极夜灰。
-    public let flutedBaseTint: SIMD3<Float>
-    /// 当前整体是否处于深色夜间观感（用于自适应时钟与 HUD 图标颜色）。
-    public let isDark: Bool
-
-    public static func compute(date: Date = Date(), slotOverride: SolarSlot = .auto) -> CircadianAtmosphere {
-        let cal = Calendar.current
-        let comps = cal.dateComponents([.hour, .minute, .second], from: date)
-        let realHour = Float(comps.hour ?? 12) + Float(comps.minute ?? 0) / 60.0 + Float(comps.second ?? 0) / 3600.0
-        let h: Float
-        switch slotOverride {
-        case .auto: h = realHour
-        case .dawn: h = 7.25
-        case .noon: h = 12.75
-        case .sunset: h = 17.80
-        case .night: h = 22.40
-        }
-
-        // 太阳轨线：05:30 东升 → 12:30 天顶 → 19:30 西沉
-        let dayProgress = max(0, min(1, (h - 5.5) / 14.0))
-        let sunElevation = sin(dayProgress * .pi)
-        let dayFactor = max(0, min(1, smoothstep(0.02, 0.42, sunElevation)))
-
-        // 清晨 (6:00~8:30) 与 黄昏 (16:30~19:15) 黄金暖光包络
-        let dawnBell = exp(-pow((h - 7.1) / 1.35, 2))
-        let sunsetBell = exp(-pow((h - 17.7) / 1.45, 2))
-        let goldenFactor = max(0, min(1, max(dawnBell, sunsetBell)))
-
-        // 夜间 / 清冷暮色触发物理飘雪与冰晶微霜（20:00~07:00 最明显，阴雨午后也有极轻冷雾）
-        let nightness = 1.0 - dayFactor
-        let snowFactor = max(0, min(1, smoothstep(0.28, 0.85, nightness) * 0.92 + dawnBell * 0.25))
-
-        // 光源屏幕坐标
-        let lightX: Float
-        let lightY: Float
-        if dayFactor > 0.08 {
-            lightX = 0.14 + dayProgress * 0.72
-            lightY = 0.50 - sunElevation * 0.36
-        } else {
-            let nightWrap = h >= 19.5 ? (h - 19.5) / 10.0 : (h + 4.5) / 10.0
-            lightX = 0.22 + max(0, min(1, nightWrap)) * 0.56
-            lightY = 0.18 + abs(nightWrap - 0.5) * 0.18
-        }
-
-        // 光源色温混合
-        let noonSun = SIMD3<Float>(1.00, 0.99, 0.96)
-        let goldSun = SIMD3<Float>(1.00, 0.74, 0.44)
-        let moonLight = SIMD3<Float>(0.68, 0.80, 0.96)
-        let daySun = mix(noonSun, goldSun, goldenFactor * 0.88)
-        let sunColor = mix(moonLight, daySun, dayFactor)
-
-        let noonAmbient = SIMD3<Float>(0.93, 0.95, 0.98)
-        let goldAmbient = SIMD3<Float>(0.94, 0.85, 0.76)
-        let nightAmbient = SIMD3<Float>(0.07, 0.10, 0.16)
-        let ambientColor = mix(nightAmbient, mix(noonAmbient, goldAmbient, goldenFactor * 0.78), dayFactor)
-
-        // 长虹玻璃三态自动演化：冰晶白（日间）→ 暖烟茶（晨昏）→ 极夜灰（夜间）
-        let iceCrystal = SIMD3<Float>(0.93, 0.96, 0.99)
-        let warmSmokedTea = SIMD3<Float>(0.24, 0.18, 0.13)
-        let deepObsidian = SIMD3<Float>(0.06, 0.08, 0.12)
-        let dayFluted = mix(iceCrystal, warmSmokedTea, goldenFactor * 0.86)
-        let flutedBaseTint = mix(deepObsidian, dayFluted, smoothstep(0.15, 0.75, dayFactor))
-
-        let isDark = dayFactor < 0.38
-
-        return CircadianAtmosphere(
-            hour: h,
-            lightPos: SIMD2<Float>(lightX, lightY),
-            dayFactor: dayFactor,
-            goldenFactor: goldenFactor,
-            snowFactor: snowFactor,
-            sunColor: sunColor,
-            ambientColor: ambientColor,
-            flutedBaseTint: flutedBaseTint,
-            isDark: isDark
-        )
-    }
-
-    private static func smoothstep(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
-        let t = max(0, min(1, (x - edge0) / max(0.0001, edge1 - edge0)))
-        return t * t * (3 - 2 * t)
-    }
-
-    private static func mix(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ t: Float) -> SIMD3<Float> {
-        a + (b - a) * max(0, min(1, t))
-    }
-}
-
 // MARK: - GPU 物理结构体（与 MSL 内存布局严格对齐）
 
 struct ShieldUniforms {
     var resolution: SIMD2<Float>
     var time: Float
-    var themeIndex: UInt32
+    var wind: Float
     var lightPos: SIMD2<Float>
     var dayFactor: Float
     var goldenFactor: Float
@@ -125,14 +18,12 @@ struct ShieldUniforms {
     var cursorPos: SIMD2<Float>
     var loupePos: SIMD2<Float>
     var loupeActive: Float
-    var taskProgress: Float
+    var direct: Float
     var sunColor: SIMD4<Float>
-    var ambientColor: SIMD4<Float>
-    var flutedTint: SIMD4<Float>
-    var dropletCount: UInt32
-    var snowCount: UInt32
-    var reduceMotion: Float
-    var pad0: Float
+    var wetness: Float
+    var mist: Float
+    var rain: Float
+    var clouds: Float
 }
 
 /// 单颗物理仿真雨滴/滑动水珠（重力 + 表面张力粘滞-滑移 + 速度拉长 + 尾迹擦雾）。
@@ -174,104 +65,133 @@ public struct PhysicsSnowflake {
 }
 
 struct FogStepUniforms {
-    var prevWipe: SIMD2<Float>
-    var currWipe: SIMD2<Float>
-    var wipeRadius: Float
-    var wipeActive: Float
-    var recondenseRate: Float
-    var clearAll: Float
-    var dropletCount: UInt32
-    var pad0: UInt32
+    var aspect: Float
+    var wipeDecay: Float
+    var trailDecay: Float
+    var clearAll: UInt32
+    var wipeCount: UInt32
+    var trailCount: UInt32
+    var wetness: Float
 }
 
-// MARK: - 真实物理粒子仿真器（独立可单测）
-
-/// 管理擦雾雨窗的重力雨滴粘滞-滑移动力学与夜间飘雪湍流动力学。
+/// 前几颗为流动的水珠，其余由玻璃上的接触线钉住。半径用窗高表示。
 public final class PrivacyShieldPhysicsWorld {
     public private(set) var droplets: [PhysicsDroplet] = []
     public private(set) var snowflakes: [PhysicsSnowflake] = []
     private var rngState: UInt64 = 0xC1CADA_2026_0421
+    private let runnerCount: Int
+    private var nextDeposit: [Float] = []
+    private(set) var trails: [SIMD4<Float>] = []
 
-    public init(dropletCount: Int = 88, snowCount: Int = 64) {
-        droplets.reserveCapacity(dropletCount)
+    public init(dropletCount: Int = 96, snowCount: Int = 64) {
+        let origins: [SIMD2<Float>] = [[0.275, 0.26], [0.695, 0.49], [0.864, 0.13], [0.432, 0.68]]
+        runnerCount = min(origins.count, dropletCount)
         for i in 0 ..< dropletCount {
-            let isBigRunner = i < 24
-            let r = isBigRunner ? nextRange(0.0085, 0.0155) : nextRange(0.0032, 0.0078)
-            droplets.append(
-                PhysicsDroplet(
-                    position: SIMD2<Float>(nextRange(0.03, 0.97), nextRange(0.02, 0.98)),
-                    velocity: SIMD2<Float>(0, isBigRunner ? nextRange(0.03, 0.09) : 0),
-                    radius: r,
-                    stretch: 1.0,
-                    stickTimer: isBigRunner ? nextRange(0, 1.4) : nextRange(1.0, 7.0),
-                    wobblePhase: nextRange(0, .pi * 2)
-                )
-            )
+            let runner = i < runnerCount
+            var center = SIMD2<Float>(nextRange(0, 1), nextRange(0, 1))
+            var radius = 0.00120 + pow(nextUnit(), 3.65) * 0.0086
+            if runner {
+                center = origins[i]
+                radius = nextRange(0.010, 0.015)
+                nextDeposit.append(center.y + 0.021)
+            } else if i < 2 * runnerCount {
+                // 同一片积水下方的挂珠，接触时会被吸收。
+                center = origins[i - runnerCount] + SIMD2<Float>(nextRange(-0.003, 0.003), nextRange(0.12, 0.19))
+                radius = nextRange(0.006, 0.009)
+            } else if i % 4 == 0 {
+                center = droplets[i - 1].position + SIMD2<Float>(nextRange(-0.014, 0.014), nextRange(-0.024, 0.024))
+                radius *= 0.5
+            }
+            droplets.append(PhysicsDroplet(
+                position: center, velocity: .zero, radius: radius,
+                stretch: runner ? 1.14 : nextRange(0.8, 1.28),
+                stickTimer: runner && i > 1 ? nextRange(3, 14) : 0, wobblePhase: nextRange(0, 100)
+            ))
         }
-
-        snowflakes.reserveCapacity(snowCount)
         for _ in 0 ..< snowCount {
             let depth = nextRange(0.25, 1.0)
-            snowflakes.append(
-                PhysicsSnowflake(
-                    position: SIMD2<Float>(nextRange(0, 1), nextRange(0, 1)),
-                    velocity: SIMD2<Float>(nextRange(-0.028, 0.014) * depth, nextRange(0.022, 0.058) * depth),
-                    size: (0.0022 + depth * 0.0046),
-                    depth: depth,
-                    phase: nextRange(0, .pi * 2),
-                    spin: nextRange(-2.4, 2.4)
-                )
-            )
+            snowflakes.append(PhysicsSnowflake(
+                position: SIMD2<Float>(nextUnit(), nextUnit()),
+                velocity: SIMD2<Float>(nextRange(-0.028, 0.014) * depth, nextRange(0.022, 0.058) * depth),
+                size: (0.0022 + depth * 0.0046), depth: depth, phase: nextRange(0, .pi * 2), spin: nextRange(-2.4, 2.4)
+            ))
         }
     }
 
-    /// 推进一帧真实物理仿真（`dt` 限幅避免切后台后粒子飞跃）。
-    public func step(dt rawDt: Float, time: Float, windStrength: Float = 1.0) {
-        let dt = min(max(rawDt, 0.001), 0.05)
+    // 用相同的动力学预演，首帧已经有沿真实路径留下的湿痕。
+    func prime(aspect: Float) {
+        var history: [SIMD4<Float>] = []
+        for i in 0..<32 {
+            step(dt: 0.125, time: Float(i) * 0.125, aspect: aspect, snowfall: false)
+            history.append(contentsOf: trails)
+        }
+        trails = history
+    }
 
-        // 1. 雨滴重力 + 表面张力粘滞-滑移（stick-slip）动力学
-        for i in droplets.indices {
+    public func step(dt rawDt: Float, time: Float, windStrength: Float = 1, aspect: Float = 1.6,
+                     rain: Float = 0, wetness: Float = 1, snowfall: Bool = true) {
+        let dt = min(max(rawDt, 0), 0.125)
+        trails.removeAll(keepingCapacity: true)
+        guard dt > 0 else { return }
+        for i in 0..<runnerCount where wetness > 0.12 {
             var d = droplets[i]
-            let massFactor = pow(d.radius / 0.010, 2.2) // 体积质量 ∝ r³，接触周长 ∝ r → 净重/张力比 ∝ r²
+            let speed = dt * wetness
             if d.stickTimer > 0 {
-                d.stickTimer -= dt * (0.65 + massFactor * 0.55)
-                // 微水珠在粘滞期缓慢积聚冷凝增大，超过临界尺寸开始滑落
-                d.radius = min(0.0165, d.radius + dt * 0.00018)
-                d.velocity *= 0.85
-                d.stretch += (1.0 - d.stretch) * min(1, dt * 8)
+                d.stickTimer -= speed
+                d.radius = min(0.016, d.radius + speed * (0.000045 + rain * 0.0002))
+                d.velocity *= max(0, 1 - 10 * dt)
+                d.stretch += (1 - d.stretch) * min(1, dt * 5)
             } else {
-                // 重力加速度减去玻璃微粗糙摩擦，叠加随机横向表面张力微摆
-                let gravity: Float = 0.24 * massFactor
-                let drag: Float = 1.65 * d.velocity.y
-                d.velocity.y = max(0.025, min(0.46, d.velocity.y + (gravity - drag) * dt))
-                let wobble = sin(time * 5.2 + d.wobblePhase + d.position.y * 28.0) * 0.018
-                d.velocity.x = wobble * (0.4 + 0.6 * windStrength)
+                let from = d.position
+                let y = from.y
+                let phase = d.wobblePhase
+                let slope = sin(y * 91 + phase) * 0.18 + sin(y * 263 + phase * 2.7) * 0.13
+                    + cos(y * 37 + phase * 3.5) * 0.13
+                let terminal = min(0.055, 0.012 * pow(d.radius / 0.010, 2)) * (1 + rain * 0.6)
+                d.velocity.y += (terminal - d.velocity.y) * min(1, dt * 3.6)
+                d.velocity.x += (d.velocity.y * slope / aspect - d.velocity.x) * min(1, dt * 8)
+                d.position += d.velocity * speed
+                d.stretch += (1 + min(0.72, d.velocity.y * 12) - d.stretch) * min(1, dt * 8)
+                trails.append(SIMD4(from.x, from.y, d.position.x, d.position.y))
 
-                d.position += d.velocity * dt
-                let targetStretch = 1.0 + min(1.35, d.velocity.y * 3.8)
-                d.stretch += (targetStretch - d.stretch) * min(1, dt * 10)
-
-                // 偶发遇微尘/玻璃疏水点短暂卡顿（真实雨窗滑珠顿挫感）
-                if nextUnit() < dt * 0.55 && d.radius < 0.0115 {
-                    d.stickTimer = nextRange(0.25, 1.45)
+                // 接触时按体积合并，吸收小珠后暂时拉长。未接触的挂珠不会集体滑落。
+                for j in runnerCount..<droplets.count where droplets[j].radius > 0 {
+                    let delta = (droplets[j].position - d.position) * SIMD2<Float>(aspect, 1)
+                    let radius = droplets[j].radius
+                    guard delta.y >= 0, simd_length_squared(delta) < pow((d.radius + radius) * 0.95, 2) else { continue }
+                    d.position.x += delta.x / aspect * min(0.28, pow(radius / d.radius, 3))
+                    d.radius = min(0.016, cbrt(d.radius * d.radius * d.radius + radius * radius * radius))
+                    d.stretch += radius * 28
+                    droplets[j].radius = 0
                 }
+                // 毛细断裂，尾端不规则地留下一点水。
+                if y > nextDeposit[i] {
+                    let r = nextRange(0.0010, 0.0021)
+                    let bead = PhysicsDroplet(
+                        position: [from.x + nextRange(-0.0024, 0.0024), y - d.radius * 1.45],
+                        velocity: .zero, radius: r, stretch: nextRange(0.78, 1.25),
+                        stickTimer: 0, wobblePhase: nextRange(0, 100)
+                    )
+                    if let slot = droplets[runnerCount...].firstIndex(where: { $0.radius == 0 }) {
+                        droplets[slot] = bead
+                    } else if droplets.count < 512 {
+                        droplets.append(bead)
+                    }
+                    d.radius = max(0.005, d.radius - r * 0.07)
+                    nextDeposit[i] = y + nextRange(0.010, 0.032)
+                }
+                if nextUnit() < speed * 0.25 { d.stickTimer = nextRange(1, 7) }
             }
-
-            // 滑出底部边界后在顶部自然重新凝结
-            if d.position.y > 1.06 {
-                d.position = SIMD2<Float>(nextRange(0.03, 0.97), nextRange(-0.06, 0.04))
-                let runner = i < 24
-                d.radius = runner ? nextRange(0.0085, 0.0155) : nextRange(0.0036, 0.0082)
-                d.velocity = SIMD2<Float>(0, runner ? nextRange(0.02, 0.06) : 0)
-                d.stickTimer = runner ? nextRange(0.1, 1.2) : nextRange(1.2, 5.5)
-                d.stretch = 1.0
+            if d.position.y > 1.04 {
+                d.position = [nextRange(0.08, 0.96), -0.018]
+                d.radius = nextRange(0.007, 0.011)
+                nextDeposit[i] = 0.018
+                d.stickTimer = nextRange(2, 15)
+                d.velocity = .zero
             }
-            if d.position.x < 0.01 { d.position.x = 0.01 }
-            if d.position.x > 0.99 { d.position.x = 0.99 }
             droplets[i] = d
         }
-
-        // 2. 夜间/寒暮飘雪空气阻力 + 风场湍流动力学
+        guard snowfall else { return }
         let gust = sin(time * 0.72) * 0.032 + cos(time * 1.45) * 0.014
         for i in snowflakes.indices {
             var s = snowflakes[i]
@@ -314,7 +234,7 @@ using namespace metal;
 struct ShieldUniforms {
     float2 resolution;
     float time;
-    uint themeIndex;
+    float wind;
     float2 lightPos;
     float dayFactor;
     float goldenFactor;
@@ -323,14 +243,12 @@ struct ShieldUniforms {
     float2 cursorPos;
     float2 loupePos;
     float loupeActive;
-    float taskProgress;
+    float direct;
     float4 sunColor;
-    float4 ambientColor;
-    float4 flutedTint;
-    uint dropletCount;
-    uint snowCount;
-    float reduceMotion;
-    float pad0;
+    float wetness;
+    float mist;
+    float rain;
+    float clouds;
 };
 
 struct PhysicsDroplet {
@@ -352,14 +270,13 @@ struct PhysicsSnowflake {
 };
 
 struct FogStepUniforms {
-    float2 prevWipe;
-    float2 currWipe;
-    float wipeRadius;
-    float wipeActive;
-    float recondenseRate;
-    float clearAll;
-    uint dropletCount;
-    uint pad0;
+    float aspect;
+    float wipeDecay;
+    float trailDecay;
+    uint clearAll;
+    uint wipeCount;
+    uint trailCount;
+    float wetness;
 };
 
 struct VertexOut {
@@ -389,6 +306,12 @@ static float hash21(float2 p) {
     return fract(p.x * p.y);
 }
 
+static float2 hash22(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
 static float noise2D(float2 p) {
     float2 i = floor(p);
     float2 f = fract(p);
@@ -405,7 +328,7 @@ static float fbm(float2 p) {
     float amp = 0.5;
     for (int i = 0; i < 4; i++) {
         sum += amp * noise2D(p);
-        p = p * 2.04 + float2(13.7, 7.3);
+        p = p * 2.03 + float2(13.7, 7.3);
         amp *= 0.5;
     }
     return sum;
@@ -419,214 +342,270 @@ static float distToSegment(float2 p, float2 a, float2 b) {
     return length(pa - ba * h);
 }
 
-// 模拟玻璃后方的柔和自然环境光场（供长虹玻璃与雨滴球面透镜实时 Snell 折射）
-static float3 sampleRefractedEnvironment(float2 uv, constant ShieldUniforms& u) {
-    float2 p = uv;
-    // 昼夜天光垂直渐变
-    float3 skyTop = mix(float3(0.04, 0.07, 0.14), mix(float3(0.76, 0.86, 0.96), float3(0.95, 0.68, 0.44), u.goldenFactor * 0.78), u.dayFactor);
-    float3 skyBot = mix(float3(0.08, 0.12, 0.19), mix(float3(0.92, 0.95, 0.98), float3(0.86, 0.72, 0.58), u.goldenFactor * 0.70), u.dayFactor);
-    float3 col = mix(skyTop, skyBot, smoothstep(0.0, 1.0, p.y));
-
-    // 主太阳/月光光盘与散射光晕
-    float2 dSun = (p - u.lightPos) * float2(u.resolution.x / max(1.0, u.resolution.y), 1.0);
-    float sunDist = length(dSun);
-    float sunGlow = exp(-sunDist * sunDist * 4.2);
-    float sunCore = exp(-sunDist * sunDist * 28.0);
-    col += u.sunColor.rgb * (sunGlow * (0.42 + 0.30 * u.dayFactor) + sunCore * 0.55);
-
-    // 柔和城市/建筑散景光斑（雨窗与长虹折射时产生极强立体层次）
-    float2 bokeh1 = (p - float2(0.22, 0.34)) * float2(1.4, 1.0);
-    float2 bokeh2 = (p - float2(0.78, 0.28)) * float2(1.4, 1.0);
-    float2 bokeh3 = (p - float2(0.62, 0.72)) * float2(1.3, 1.0);
-    float b1 = exp(-dot(bokeh1, bokeh1) * 16.0);
-    float b2 = exp(-dot(bokeh2, bokeh2) * 14.0);
-    float b3 = exp(-dot(bokeh3, bokeh3) * 18.0);
-    float3 nightBokehA = float3(0.16, 0.74, 0.54); // 蝉翼翡翠微光
-    float3 nightBokehB = float3(0.96, 0.64, 0.30); // 暖室灯火
-    float3 dayBokeh = float3(1.0, 0.98, 0.94);
-    col += mix(nightBokehA, dayBokeh, u.dayFactor) * b1 * 0.24;
-    col += mix(nightBokehB, u.sunColor.rgb, u.dayFactor * 0.5) * b2 * (0.34 - 0.12 * u.dayFactor);
-    col += mix(float3(0.32, 0.58, 0.92), dayBokeh, u.dayFactor) * b3 * 0.20;
-
-    return col;
+// 柔和胶片高光肩部压缩（ACES/AgX 风格软滚降，彻底杜绝日间长虹玻璃与高光死白过曝）
+static float3 softHighlightRolloff(float3 c) {
+    float3 x = max(float3(0.0), c);
+    return x / (1.0 + max(float3(0.0), x - 0.56) * 0.92);
 }
 
-// MARK: - Compute Kernel: 物理水雾凝结与手指/雨滴尾迹擦除
-
+// R 是指尖擦过的雾，G 是水珠的湿道。两者复原的时间不同。
 kernel void fogStepKernel(
     texture2d<float, access::read> fogIn [[texture(0)]],
     texture2d<float, access::write> fogOut [[texture(1)]],
     constant FogStepUniforms& u [[buffer(0)]],
-    constant PhysicsDroplet* droplets [[buffer(1)]],
+    constant float4* wipes [[buffer(1)]],
+    constant float4* trails [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    uint w = fogOut.get_width();
-    uint h = fogOut.get_height();
-    if (gid.x >= w || gid.y >= h) return;
-
-    float2 uv = (float2(gid) + 0.5) / float2(w, h);
-    float aspect = float(w) / max(1.0, float(h));
-
-    // 一键复雾
-    if (u.clearAll > 0.5) {
-        fogOut.write(float4(1.0, 0.0, 0.0, 1.0), gid);
-        return;
-    }
-
-    float fog = fogIn.read(gid).r;
-
-    // 真实水汽缓慢重新凝结（向 1.0 指数回归）
-    fog = min(1.0, fog + (1.0 - fog) * u.recondenseRate);
-
-    // 1. 用户拖拽擦雾刷（柔和胶囊羽化）
-    if (u.wipeActive > 0.5) {
-        float2 pA = float2(uv.x * aspect, uv.y);
-        float2 a = float2(u.prevWipe.x * aspect, u.prevWipe.y);
-        float2 b = float2(u.currWipe.x * aspect, u.currWipe.y);
-        float d = distToSegment(pA, a, b);
-        float brush = 1.0 - smoothstep(u.wipeRadius * 0.35, u.wipeRadius, d);
-        fog = min(fog, 1.0 - brush * 0.96);
-    }
-
-    // 2. 滑动雨滴物理划开清晰尾迹（仅活跃滑落的大水滴擦开水雾）
-    uint count = min(u.dropletCount, 40u);
-    for (uint i = 0; i < count; i++) {
-        PhysicsDroplet drop = droplets[i];
-        if (drop.stickTimer > 0.0 || drop.velocity.y < 0.025) continue;
-        float2 dVec = (uv - drop.position) * float2(aspect, 1.0);
-        float dist = length(dVec);
-        float wakeR = drop.radius * 1.15;
-        if (dist < wakeR) {
-            float clear = 1.0 - smoothstep(wakeR * 0.25, wakeR, dist);
-            fog = min(fog, 1.0 - clear * 0.88);
+    uint2 size = uint2(fogOut.get_width(), fogOut.get_height());
+    if (any(gid >= size)) return;
+    float2 metric = float2(u.aspect, 1.0);
+    float2 p = (float2(gid) + 0.5) / float2(size) * metric;
+    float2 history = u.clearAll ? float2(0.0) : max(float2(0), fogIn.read(gid).rg - float2(u.wipeDecay, u.trailDecay));
+    if (u.wipeCount > 0) {
+        // 指腹略倾斜。沿整笔取最短距离，边缘变化固定在玻璃上，避免逐点盖圆章。
+        float2x2 pad = float2x2(float2(1.08, 0.0), float2(0.16, 0.91));
+        float d = 1.0;
+        for (uint i = 0; i < u.wipeCount; ++i) {
+            d = min(d, distToSegment(pad * p, pad * (wipes[i].xy * metric), pad * (wipes[i].zw * metric)));
+        }
+        if (d < 0.09) {
+            d += (noise2D(p * 22.0) - 0.5) * 0.016 + (noise2D(p * 107.0) - 0.5) * 0.004;
+            history.x = max(history.x, 1.0 - smoothstep(0.039, 0.075, d));
         }
     }
-
-    fogOut.write(float4(clamp(fog, 0.0, 1.0), 0.0, 0.0, 1.0), gid);
+    for (uint i = 0; i < u.trailCount; ++i) {
+        float4 track = trails[i];
+        if (abs(p.y - track.w) > 0.019 || abs(p.x - track.z * u.aspect) > 0.012) continue;
+        float d = distToSegment(p, track.xy * metric, track.zw * metric);
+        float radius = 0.0054 * u.wetness;
+        history.y = max(history.y, 1.0 - smoothstep(radius * 0.35, radius + 0.0015, d));
+    }
+    fogOut.write(float4(history, 0, 1), gid);
 }
 
-// MARK: - Theme 1: 日照透光白纱（真实强风布料动力学 + 次表面阳光散射）
+// MARK: - Theme 1: 真丝/欧根纱物理幕帘（Round 3 终极打磨：开窗微风大弧度飘拂曲线 + 逆光立体纱折 + 丝袜级清透显影）
 
-static float clothHeight(float2 uv, float t, float motionScale) {
-    // 顶部 y=0 锚定于窗帘轨道，越往下受大风吹拂振幅越大
-    float anchor = smoothstep(0.0, 0.32, uv.y) * (0.45 + 0.55 * uv.y);
+// 2D 流体微风场：顶部滑轨锚定垂直，中下段随窗外吹入的微风优雅向侧方大弧度飘扬、鼓荡浮动
+static float2 curtainBreezeOffset(float2 uv, float t, float motionScale, float2 cursorPos, float layerPhase) {
     float tm = t * motionScale;
+    float y = clamp(uv.y, 0.0, 1.0);
+    // 顶部 (y=0) 严格锚定，y > 0.12 后如柔软轻纱般顺风弯出优美大弧线
+    float hang = pow(y, 1.35);
 
-    // 强风阵风包络（可见的剧烈起伏，非微不可察的微风）
-    float gust = 0.72 + 0.42 * sin(tm * 0.95 - uv.x * 2.4) + 0.24 * cos(tm * 1.65 + uv.y * 1.8);
+    // 阵风呼吸节奏（微风一阵阵吹入室内，既有整体向一侧飘扬的主风向，又有柔和回落与涟漪）
+    float breezeBreath = 0.62 + 0.38 * sin(tm * 0.48 - uv.x * 1.15 + layerPhase * 0.5);
+    float gustFront = 0.64
+        + 0.36 * sin(uv.x * 2.20 + y * 1.35 - tm * 0.82 + layerPhase)
+        + 0.22 * cos(uv.x * 3.70 - y * 1.70 + tm * 1.12 + layerPhase * 0.7);
 
-    // 基础垂褶（优雅建筑褶皱）
-    float basePleats = sin(uv.x * 24.0 + sin(uv.y * 2.2 - tm * 1.1) * 1.45) * 0.48
-                     + sin(uv.x * 46.0 - tm * 1.7 + uv.y * 3.1) * 0.20;
+    // 核心“随风飘扬”弧线：主风力将纱帘中下部吹出柔和舒展的斜向大弯弧 (~0.18..0.26 屏幕宽度)，叠加灵动 S 形风波
+    float mainWindArc = (0.145 + 0.065 * sin(tm * 0.42 - uv.x * 1.1 + layerPhase)) * breezeBreath;
+    float flowingSCurve = sin(y * 2.15 - tm * 0.88 - uv.x * 1.75 + layerPhase) * 0.105
+        + sin(y * 4.10 - tm * 1.46 + uv.x * 2.90 - layerPhase * 0.8) * 0.036;
+    float swayX = (mainWindArc + flowingSCurve * gustFront) * hang;
 
-    // 大幅横向行波鼓荡（风灌入纱帘背后的物理波浪）
-    float billow1 = sin(uv.x * 9.5 - tm * 2.55 + uv.y * 3.8) * 0.95 * anchor * gust;
-    float billow2 = cos(uv.x * 15.0 + uv.y * 5.2 - tm * 3.25) * 0.45 * anchor;
-    // 下摆高频翻涌
-    float hemFlutter = sin(uv.x * 31.0 - tm * 4.4 + uv.y * 7.0) * 0.22 * pow(uv.y, 1.7);
+    // 微风从背后充盈托起白纱的轻盈上浮感
+    float liftY = (0.5 + 0.5 * sin(uv.x * 2.60 - tm * 0.90 + y * 2.20 + layerPhase))
+        * 0.054 * pow(y, 1.42) * gustFront;
 
-    return basePleats + billow1 + billow2 + hemFlutter;
+    // 鼠标轻拂白纱的连续丝柔推波
+    float2 dc = uv - cursorPos;
+    float cursorWave = dc.x * 13.0 * exp(-dot(dc, dc) * 14.5) * 0.032 * hang;
+    swayX += cursorWave;
+
+    return float2(swayX, liftY);
+}
+
+// 3D 落地轻纱曲面：顶部挂钩自然捏褶 + 顺风斜飘扇形散开 + S 折回叠切边 + 斜向风帆涟漪
+static float3 evaluateCurtainCloth(
+    float2 clothUV,
+    float t,
+    float motionScale,
+    float2 cursorPos,
+    float freqScale,
+    float layerPhase
+) {
+    float tm = t * motionScale;
+    float2 disp = curtainBreezeOffset(clothUV, t, motionScale, cursorPos, layerPhase);
+    float2 p = float2(clothUV.x - disp.x, clamp(clothUV.y - disp.y, 0.0, 1.0));
+
+    float y = p.y;
+    float hang = smoothstep(0.0, 0.14, y) * (0.18 + 0.82 * pow(y, 1.04));
+
+    // 随风扬起时纱裙向下方自然扇形舒展散开
+    float fanSpread = 1.0 / (1.0 + 0.22 * pow(y, 1.30));
+    float fannedX = (p.x - 0.46) * fanSpread + 0.46;
+
+    float hookWarp = (fbm(float2(fannedX * 2.30 + layerPhase, y * 0.32)) - 0.5) * 0.16;
+    float clusterEnv = 0.62 + 0.52 * noise2D(float2(fannedX * 3.0 + layerPhase * 0.7, y * 0.34));
+    float xCoord = fannedX + hookWarp;
+
+    // 1. 顶部挂钩精致收褶（仅在 y < 0.16 紧密，向下自然化入随风斜飘的大垂褶）
+    float topPinchEnv = exp(-y * 12.5);
+    float pinch1 = sin(xCoord * (102.0 * freqScale) + sin(xCoord * 24.0) * 0.65);
+    float pinch2 = sin(xCoord * (158.0 * freqScale) + 1.2) * 0.48;
+    float headerPinchZ = (pinch1 + pinch2) * 0.20 * topPinchEnv;
+
+    // 2. 随风弯曲的主垂褶 S 形回折（褶线随风呈优美斜弧线流动，不再垂直僵立！）
+    float swayPhase = sin(y * 2.40 - tm * 0.96 + p.x * 2.25 + layerPhase) * 1.55 * hang;
+    float th1 = xCoord * (35.0 * freqScale) + swayPhase;
+    float th2 = xCoord * (59.0 * freqScale) + swayPhase * 1.18 + 1.40;
+
+    float sFold1 = sin(th1 - 0.58 * sin(th1));
+    float sFold2 = sin(th2 - 0.40 * sin(th2)) * 0.46;
+    float mainDrapeZ = (sFold1 + sFold2) * (0.34 + 0.46 * smoothstep(0.02, 0.24, y)) * clusterEnv;
+
+    float foldTurn1 = smoothstep(0.36, 0.93, sFold1);
+    float foldTurn2 = smoothstep(0.32, 0.88, sFold2 * 2.0) * 0.52;
+    float overlapLayers = clamp((foldTurn1 * 0.80 + foldTurn2 + topPinchEnv * smoothstep(0.25, 0.9, pinch1) * 0.40) * clusterEnv, 0.0, 1.0);
+
+    // 3. 饱满风帆鼓荡 + 斜向悬链风纹（风从侧面吹起薄纱时特有的斜向飘逸波浪！）
+    float windSail = sin(p.x * 4.6 + y * 2.1 - tm * 1.08 + layerPhase) * 0.96 * hang
+        + cos(p.x * 8.2 - y * 3.4 - tm * 1.52 - layerPhase) * 0.42 * hang;
+    float catenaryRipple = sin(xCoord * (22.0 * freqScale) - y * 7.6 + tm * 2.05 + layerPhase) * 0.28 * hang
+        + sin(xCoord * (50.0 * freqScale) + y * 4.6 - tm * 1.58) * 0.12 * hang;
+    float skirtBillow = sin(xCoord * (13.5 * freqScale) - tm * 1.80 + y * 4.6 + layerPhase) * 0.38 * pow(y, 1.55);
+
+    float totalZ = headerPinchZ + mainDrapeZ + windSail + catenaryRipple + skirtBillow;
+    float billow = clamp((windSail + skirtBillow) * 0.42 + 0.50, 0.0, 1.0);
+    return float3(totalZ, overlapLayers, billow);
+}
+
+// 单层真丝欧根纱/白丝袜级薄纱着色（顺滑非周期真丝微光泽 + 阳光逆光透射 + 折峰/薄湾鲜明通透对比）
+static float4 shadeSheerLayer(
+    float2 clothUV,
+    constant ShieldUniforms& u,
+    float motionScale,
+    float freqScale,
+    float layerPhase,
+    float singlePlyAlpha,
+    float foldedPlyAlpha
+) {
+    float epsX = 0.0022;
+    float epsY = 0.0032;
+    float3 cC = evaluateCurtainCloth(clothUV, u.time, motionScale, u.cursorPos, freqScale, layerPhase);
+    float3 cX = evaluateCurtainCloth(clothUV + float2(epsX, 0.0), u.time, motionScale, u.cursorPos, freqScale, layerPhase);
+    float3 cY = evaluateCurtainCloth(clothUV + float2(0.0, epsY), u.time, motionScale, u.cursorPos, freqScale, layerPhase);
+
+    float dHdx = (cX.x - cC.x) / epsX;
+    float dHdy = (cY.x - cC.x) / epsY;
+    float3 N = normalize(float3(-dHdx * 0.038, -dHdy * 0.030, 1.0));
+    float3 V = float3(0.0, 0.0, 1.0);
+    float3 L = normalize(float3((u.lightPos.x - 0.5) * 2.5, u.lightPos.y - 0.6, 0.61));
+    float3 H = normalize(L + V);
+
+    float ndl = dot(N, L);
+    float smoothLight = clamp(ndl * 0.5 + 0.5, 0.0, 1.0);
+    float grazing = clamp(1.0 - N.z, 0.0, 1.0);
+    float grazingTurnback = smoothstep(0.08, 0.56, grazing);
+
+    // 100% 非周期顺滑真丝长纤微纹理（零摩尔纹）
+    float2 disp = curtainBreezeOffset(clothUV, u.time, motionScale, u.cursorPos, layerPhase);
+    float2 fabricP = float2(clothUV.x - disp.x, clothUV.y - disp.y);
+    float warpFiber = fbm(float2(fabricP.x * 115.0, fabricP.y * 5.2)) * 0.68
+        + noise2D(float2(fabricP.x * 230.0, fabricP.y * 9.5)) * 0.32;
+    float weftSlub = fbm(float2(fabricP.x * 7.5, fabricP.y * 82.0));
+    float silkFiberTex = warpFiber * 0.68 + weftSlub * 0.32;
+
+    // 昼夜真丝白纱色阶（引入真实多层叠纱背光自遮挡暗谷：即使底层是全屏纯白网页，背光折沟依然呈现清晰冷珍珠灰立体阴影，绝不糊成白板！）
+    float3 dayShadow = mix(float3(0.46, 0.53, 0.64), float3(0.60, 0.45, 0.35), u.goldenFactor * 0.82);
+    float3 dayMid    = mix(float3(0.84, 0.88, 0.93), float3(0.92, 0.80, 0.68), u.goldenFactor * 0.78);
+    float3 dayLight  = mix(float3(0.99, 0.994, 0.998), float3(0.996, 0.93, 0.83), u.goldenFactor * 0.76);
+
+    float3 nightShadow = float3(0.09, 0.14, 0.23);
+    float3 nightMid    = float3(0.28, 0.38, 0.53);
+    float3 nightLight  = float3(0.68, 0.79, 0.94);
+
+    float3 sCol = mix(nightShadow, dayShadow, u.dayFactor);
+    float3 mCol = mix(nightMid, dayMid, u.dayFactor);
+    float3 lCol = mix(nightLight, dayLight, u.dayFactor);
+
+    // 背光折叠槽自遮挡 (self-occlusion)：背向光源的折转侧壁阻挡光线穿透，形成真丝窗帘在亮白窗前标志性的柔润银灰折槽
+    float shadowTuck = clamp((1.0 - smoothLight) * (0.45 + 0.55 * grazingTurnback), 0.0, 1.0);
+    float shade = clamp(smoothLight * 0.64 + cC.y * 0.20 + cC.z * 0.16 - shadowTuck * 0.22, 0.0, 1.0);
+    float3 col = mix(sCol, mCol, smoothstep(0.06, 0.52, shade));
+    col = mix(col, lCol, smoothstep(0.44, 0.88, shade));
+
+    // 真丝受光侧折脊逆光银白透射边（仅在受光侧点亮，保留背光侧折槽立体暗影！）
+    float anisoSpec = pow(max(0.0, 1.0 - abs(dot(normalize(float3(N.x, N.y * 0.22, N.z)), L))), 4.0) * 0.12;
+    float silkSpec = pow(max(0.0, dot(N, H)), 16.0) * 0.15 + anisoSpec;
+    float3 rimTint = mix(float3(0.78, 0.88, 0.99), mix(float3(1.0, 0.997, 0.993), u.sunColor.rgb, u.goldenFactor * 0.50), u.dayFactor);
+    float litRim = grazingTurnback * smoothstep(0.28, 0.88, smoothLight) * 0.76;
+    col = mix(col, rimTint, clamp(litRim, 0.0, 0.78));
+    col += u.sunColor.rgb * silkSpec * (0.30 + 0.70 * u.dayFactor);
+
+    float2 lightVec = (clothUV - u.lightPos) * float2(u.resolution.x / max(1.0, u.resolution.y), 1.0);
+    float sunBrush = exp(-dot(lightVec, lightVec) * 1.40) * (0.25 + 0.75 * cC.z);
+    col += u.sunColor.rgb * sunBrush * (0.04 + 0.09 * u.direct);
+    col *= mix(0.978, 1.022, silkFiberTex);
+
+    // 平展单层纱湾保持极低 alpha (丝袜般透景)，而受光折脊与背光自遮挡折槽均具备真实多层叠纱密度
+    float clothPly = clamp(cC.y * 0.54 + grazingTurnback * 0.72 + shadowTuck * 0.24 + (silkFiberTex - 0.5) * 0.05, 0.0, 1.0);
+    float layerAlpha = mix(singlePlyAlpha, foldedPlyAlpha, clothPly);
+    layerAlpha = mix(layerAlpha, min(0.82, layerAlpha + 0.12 * cC.y), 1.0 - smoothstep(0.0, 0.07, clothUV.y));
+
+    return float4(clamp(col, 0.0, 1.0), clamp(layerAlpha, 0.0, 0.85));
 }
 
 fragment float4 sheerSilkFragment(
     VertexOut in [[stage_in]],
-    constant ShieldUniforms& u [[buffer(0)]]
+    constant ShieldUniforms& u [[buffer(0)]],
+    texture2d<float> exterior [[texture(0)]]
 ) {
     float2 uv = in.uv;
-    float motionScale = (u.reduceMotion > 0.5) ? 0.18 : 1.0;
+    constexpr sampler linearMip(address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float3 outside = exterior.sample(linearMip, uv, level(2.0)).rgb;
+    float motionScale = 0.36 + u.wind * 0.85;
 
-    // 左右双幅白纱支持中央 1:1 轻拉偷看（拉开后中间清晰透出桌面，两侧褶皱自然收拢）
     float halfGap = u.peekFraction * 0.46;
     float centerDist = abs(uv.x - 0.5);
-    if (halfGap > 0.002 && centerDist < halfGap) {
-        // 中央缝隙柔边过渡
-        float edgeFeather = smoothstep(halfGap - 0.018, halfGap, centerDist);
-        if (edgeFeather <= 0.001) {
-            return float4(0.0, 0.0, 0.0, 0.0);
-        }
+    if (halfGap > 0.002 && centerDist < halfGap - 0.020) {
+        return float4(outside, 1);
     }
 
-    // 映射布料局部坐标（拉开时布料向两侧压缩聚拢）
-    float side = (uv.x < 0.5) ? -1.0 : 1.0;
-    float wingSpan = max(0.08, 0.5 - halfGap);
-    float localWingX = (side < 0.0)
-        ? (uv.x / wingSpan)
-        : ((uv.x - (0.5 + halfGap)) / wingSpan);
-    float2 clothUV = float2(clamp(localWingX, 0.0, 1.0) * 0.5 + (side > 0.0 ? 0.5 : 0.0), uv.y);
-
-    // 有限差分求真实 3D 布料表面法线
-    float eps = 0.004;
-    float hC = clothHeight(clothUV, u.time, motionScale);
-    float hX = clothHeight(clothUV + float2(eps, 0.0), u.time, motionScale);
-    float hY = clothHeight(clothUV + float2(0.0, eps), u.time, motionScale);
-    float dHdx = (hX - hC) / eps;
-    float dHdy = (hY - hC) / eps;
-    float3 N = normalize(float3(-dHdx * 0.055, -dHdy * 0.042, 1.0));
-
-    // 光源方向（实时太阳方位角）
-    float2 toLight = u.lightPos - uv;
-    float3 L = normalize(float3(toLight.x, -toLight.y, 0.65));
-    float3 V = float3(0.0, 0.0, 1.0);
-    float3 H = normalize(L + V);
-
-    // 真丝微织纹（经纬线随布料位移真实起伏）
-    float2 weaveCoord = (clothUV * u.resolution * 0.45) + float2(hC * 4.2, hC * 2.1);
-    float warp = sin(weaveCoord.x * 1.45) * 0.5 + 0.5;
-    float weft = sin(weaveCoord.y * 1.45) * 0.5 + 0.5;
-    float silkGrain = mix(0.95, 1.05, warp * 0.6 + weft * 0.4);
-
-    // 漫反射 + 丝绸各向异性高光 + Schlick Fresnel 边缘亮泽
-    float NdotL = clamp(dot(N, L) * 0.5 + 0.5, 0.0, 1.0);
-    float spec = pow(max(0.0, dot(N, H)), 18.0) * (0.28 + 0.25 * u.dayFactor);
-    float fresnel = pow(1.0 - max(0.0, dot(N, V)), 3.2);
-
-    // 次表面透光散射（阳光从纱帘背后穿透，波峰鼓起处通透明亮，波谷深沉柔和）
-    float sunDist = length((uv - u.lightPos) * float2(u.resolution.x / max(1.0, u.resolution.y), 1.0));
-    float sunCone = exp(-sunDist * sunDist * 2.1);
-    float sss = (0.35 + 0.65 * clamp(hC * 0.38 + 0.5, 0.0, 1.0)) * sunCone;
-
-    // 窗外树影斑驳日照投射（随大风轻微摇曳）
-    float2 shadowUV = uv * float2(4.2, 2.8) + float2(sin(u.time * 0.55 * motionScale) * 0.16, cos(u.time * 0.42 * motionScale) * 0.09);
-    float dappled = smoothstep(0.32, 0.72, fbm(shadowUV));
-    float sunMask = mix(0.68, 1.18, dappled) * (0.25 + 0.75 * u.dayFactor);
-
-    // 昼夜基底白纱材质
-    float3 nightSilk = float3(0.11, 0.15, 0.24);
-    float3 daySilk = mix(float3(0.95, 0.96, 0.98), float3(0.99, 0.93, 0.85), u.goldenFactor * 0.78);
-    float3 baseSilk = mix(nightSilk, daySilk, u.dayFactor) * silkGrain;
-
-    // 波峰暖透光与波谷柔和冷影
-    float3 troughTint = mix(float3(0.05, 0.07, 0.13), mix(float3(0.82, 0.85, 0.90), float3(0.84, 0.75, 0.66), u.goldenFactor), u.dayFactor);
-    float3 lit = mix(troughTint, baseSilk, smoothstep(0.18, 0.92, NdotL));
-    lit += u.sunColor.rgb * (sss * (0.48 + 0.22 * u.goldenFactor) * sunMask);
-    lit += u.sunColor.rgb * spec * (0.55 + 0.45 * sunMask);
-    lit += mix(float3(0.60, 0.72, 0.90), float3(1.0, 0.98, 0.94), u.dayFactor) * fresnel * 0.26;
-
-    // 顶槽柔和建筑暗影（增加空间纵深）
-    float railShadow = smoothstep(0.0, 0.065, uv.y);
-    lit *= mix(0.72, 1.0, railShadow);
-
-    // 纱帘物理透明度：波谷略厚实防窥、受光鼓荡波峰透光轻盈
-    float alpha = mix(0.84, 0.66, clamp(sss * 0.8 + fresnel * 0.3, 0.0, 1.0));
+    float2 clothUV = uv;
     if (halfGap > 0.002) {
-        float edgeFeather = smoothstep(halfGap - 0.018, halfGap + 0.015, centerDist);
-        alpha *= edgeFeather;
+        float side = (uv.x < 0.5) ? -1.0 : 1.0;
+        float wingSpan = max(0.08, 0.5 - halfGap);
+        float localWingX = (side < 0.0)
+            ? (uv.x / wingSpan)
+            : ((uv.x - (0.5 + halfGap)) / wingSpan);
+        clothUV = float2(clamp(localWingX, 0.0, 1.0) * 0.5 + (side > 0.0 ? 0.5 : 0.0), uv.y);
     }
 
-    return float4(clamp(lit, 0.0, 1.0), alpha);
+    // 双层真丝按覆盖率与内置风景合成，最终画面始终不透明。
+    float4 backLayer = shadeSheerLayer(clothUV, u, motionScale, 0.72, 2.40, 0.05, 0.36);
+    float4 frontLayer = shadeSheerLayer(clothUV, u, motionScale, 1.0, 0.0, 0.09, 0.66);
+
+    float outAlpha = frontLayer.a + backLayer.a * (1.0 - frontLayer.a);
+    float3 outRGB = (frontLayer.rgb * frontLayer.a + backLayer.rgb * backLayer.a * (1.0 - frontLayer.a)) / max(0.001, outAlpha);
+    // 顶部暗装窗帘槽柔和微影
+    outRGB *= mix(0.93, 1.0, smoothstep(0.0, 0.038, uv.y));
+    outRGB = outRGB / (1.0 + max(float3(0.0), outRGB - 0.92) * 0.75);
+
+    if (halfGap > 0.002) {
+        float edgeFeather = smoothstep(halfGap - 0.018, halfGap + 0.014, centerDist);
+        outAlpha *= edgeFeather;
+    }
+
+    float coverage = saturate(outAlpha * 1.12 + 0.23);
+    if (halfGap > 0.002) coverage *= smoothstep(halfGap - 0.020, halfGap + 0.007, centerDist);
+    return float4(mix(outside, outRGB, coverage), 1);
 }
 
-// MARK: - Theme 2: 电致变色长虹玻璃（真实 Snell 柱面棱镜折射 + RGB 色散 + 自动昼夜演进）
+// MARK: - Theme 2: 超白建筑长虹玻璃（单柱内焦点倒像折射）
 
 fragment float4 flutedGlassFragment(
     VertexOut in [[stage_in]],
-    constant ShieldUniforms& u [[buffer(0)]]
+    constant ShieldUniforms& u [[buffer(0)]],
+    texture2d<float, access::sample> backdropTex [[texture(0)]]
 ) {
+    constexpr sampler mipSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     float2 uv = in.uv;
     float2 px = uv * u.resolution;
     float aspect = u.resolution.x / max(1.0, u.resolution.y);
 
-    // 1. 0V 局部光学透视玻璃镜（按住拖动处圆镜内瞬间通透，边缘保留厚玻璃折射光环）
     float loupeMask = 1.0;
     float loupeRim = 0.0;
     if (u.loupeActive > 0.5) {
@@ -634,463 +613,333 @@ fragment float4 flutedGlassFragment(
         float dist = length(dLoupe);
         float r = 0.115;
         loupeMask = smoothstep(r * 0.86, r * 1.03, dist);
-        loupeRim = exp(-pow((dist - r) / 0.008, 2.0));
+        loupeRim = exp(-pow((dist - r) / 0.007, 2.0));
     }
 
-    // 2. 28pt 真实柱面长虹棱镜几何法线（圆柱面截面 x ∈ [-1, 1]）
-    float pitchPx = max(18.0, u.resolution.x / 52.0);
-    float reedPhase = fract(px.x / pitchPx) * 2.0 - 1.0; // -1 .. +1
-    float nx = clamp(reedPhase * 0.92, -0.95, 0.95);
+    // 1. 精磨建筑柱面棱条几何（24~32px 棱宽 + 棱缝精密倒角）
+    float pitchPx = clamp(u.resolution.x / 56.0, 20.0, 34.0);
+    float uReed = fract(px.x / pitchPx) * 2.0 - 1.0;
+    float seamCrevice = smoothstep(0.85, 0.99, abs(uReed));
+    float nx = clamp(uReed * 0.92, -0.95, 0.95);
     float nz = sqrt(max(0.05, 1.0 - nx * nx));
 
-    // 磨砂玻璃微粗糙法线扰动（真实酸蚀长虹质感）
-    float microFrost = (noise2D(px * 0.28) - 0.5) * 0.065 + (noise2D(px * 0.65) - 0.5) * 0.035;
-    float3 N = normalize(float3(nx + microFrost, microFrost * 0.6, nz));
+    float verticalDraw = (noise2D(float2(px.x * 0.50, px.y * 0.014)) - 0.5) * 0.024;
+    float3 N = normalize(float3(nx + verticalDraw, verticalDraw * 0.25, nz));
     float3 V = float3(0.0, 0.0, 1.0);
 
-    // 3. 真实三通道 Snell 折射与 Cauchy 光学色散 (IOR: R=1.508 / G=1.520 / B=1.536)
-    float3 rR = refract(-V, N, 1.0 / 1.508);
-    float3 rG = refract(-V, N, 1.0 / 1.520);
-    float3 rB = refract(-V, N, 1.0 / 1.536);
+    // 2. 单柱内焦点横向倒像折射 + Cauchy RGB 棱边色散（每根竖玻璃柱内都呈现清透立体的S形横向光学折射层次！）
+    float3 rR = refract(-V, N, 1.0 / 1.504);
+    float3 rG = refract(-V, N, 1.0 / 1.522);
+    float3 rB = refract(-V, N, 1.0 / 1.544);
 
-    float dispScale = 0.048;
-    float2 uvR = clamp(uv + rR.xy * dispScale, 0.001, 0.999);
-    float2 uvG = clamp(uv + rG.xy * dispScale, 0.001, 0.999);
-    float2 uvB = clamp(uv + rB.xy * dispScale, 0.001, 0.999);
+    // 增强单棱横向聚光偏移 + 柱面透镜纵向微阶梯波折（使水平线条透过每根竖棱呈现真实建筑长虹玻璃的错位波折！）
+    float dispX = 0.21;
+    float dispY = 0.024;
+    float reedStepY = sin(uReed * 3.14159) * 0.011;
+    float2 uvR = clamp(uv + float2(rR.x * dispX, rR.y * dispY + reedStepY * 1.06), 0.002, 0.998);
+    float2 uvG = clamp(uv + float2(rG.x * dispX, rG.y * dispY + reedStepY), 0.002, 0.998);
+    float2 uvB = clamp(uv + float2(rB.x * dispX, rB.y * dispY + reedStepY * 0.94), 0.002, 0.998);
 
-    // 沿纵向柱面轻微拉伸散焦模拟真实长虹玻璃防窥畸变
-    float3 refracted;
-    refracted.r = sampleRefractedEnvironment(float2(uvR.x, uvR.y + sin(uvR.y * 8.0) * 0.006), u).r;
-    refracted.g = sampleRefractedEnvironment(float2(uvG.x, uvG.y), u).g;
-    refracted.b = sampleRefractedEnvironment(float2(uvB.x, uvB.y - sin(uvB.y * 8.0) * 0.006), u).b;
+    float3 wpRefracted;
+    wpRefracted.r = backdropTex.sample(mipSampler, uvR, level(1.4)).r;
+    wpRefracted.g = backdropTex.sample(mipSampler, uvG, level(1.4)).g;
+    wpRefracted.b = backdropTex.sample(mipSampler, uvB, level(1.4)).b;
 
-    // 4. 柱面边缘内部全反射高光 + 光标跟随动态焦散光带
-    float3 Lsun = normalize(float3(u.lightPos.x - uv.x, -(u.lightPos.y - uv.y), 0.72));
+    float3 refracted = wpRefracted;
+
+    // 3. 日间清透冰晶超白青玉 → 暮光暖琥珀烟茶 → 深夜黑曜石（三时段色彩性格鲜明，且日间清爽通透绝不过曝！）
+    float3 lowIronCore = mix(float3(0.56, 0.64, 0.68), float3(0.42, 0.27, 0.17), u.goldenFactor * 0.88);
+    float3 bodyTint = mix(float3(0.06, 0.09, 0.14), lowIronCore, smoothstep(0.12, 0.78, u.dayFactor));
+
+    float3 lowIronCrevice = mix(float3(0.10, 0.17, 0.22), float3(0.13, 0.07, 0.04), u.goldenFactor * 0.88);
+    float3 creviceTint = mix(float3(0.02, 0.03, 0.05), lowIronCrevice, smoothstep(0.12, 0.78, u.dayFactor));
+
+    float3 col = mix(refracted, bodyTint, 0.30);
+
+    // 每根柱体内部的晶透 S 形明暗雕塑感
+    float lightSide = (u.lightPos.x - 0.5) * 3.3;
+    float innerCylinderLuster = 0.90 + 0.22 * sin(uReed * 3.14159 * lightSide);
+    float grooveDepth = mix(0.44, 1.02, pow(nz, 0.58)) * innerCylinderLuster;
+    col *= grooveDepth;
+    col = mix(col, creviceTint, seamCrevice * 0.76);
+
+    // 4. 晶锐 1.2px 水晶玻璃高光脊 + 对侧微弱玻璃内壁二次反射丝
+    float3 Lsun = normalize(float3((u.lightPos.x - 0.5) * 0.9 + 0.42 * lightSide, -0.20, 0.70));
     float3 Hsun = normalize(Lsun + V);
-    float reedSpec = pow(max(0.0, dot(N, Hsun)), 26.0);
+    float crispSpec = pow(max(0.0, dot(N, Hsun)), 92.0);
+    float innerBounce = exp(-pow((uReed + 0.58 * lightSide) / 0.13, 2.0)) * 0.16;
 
     float cursorDist = abs(uv.x - u.cursorPos.x);
-    float cursorCaustic = exp(-cursorDist * cursorDist * 28.0) * (0.35 + 0.65 * pow(abs(nx), 1.6));
+    float cursorCaustic = exp(-cursorDist * cursorDist * 34.0) * pow(abs(nx), 2.0) * 0.13;
 
-    // 自动昼夜演进材质底色：正午冰晶白 / 晨昏暖烟茶 / 深夜极夜灰
-    float3 glassTint = u.flutedTint.rgb;
-    float3 col = mix(refracted, glassTint, mix(0.62, 0.44, u.dayFactor));
+    float3 specTint = mix(float3(0.76, 0.87, 0.99), mix(float3(0.97, 0.99, 1.0), u.sunColor.rgb, u.goldenFactor * 0.55), u.dayFactor);
+    col += specTint * (crispSpec * 0.58 + innerBounce);
+    col += u.sunColor.rgb * cursorCaustic;
 
-    // 柱面沟槽物理阴影 + 脊线折射亮丝
-    float grooveShade = mix(0.76, 1.12, nz);
-    col *= grooveShade;
-    float rimFresnel = pow(1.0 - max(0.0, dot(N, V)), 3.0);
-    col += mix(float3(0.76, 0.86, 0.98), float3(1.0, 0.97, 0.92), u.dayFactor) * (rimFresnel * 0.30 + reedSpec * 0.38);
-    col += u.sunColor.rgb * cursorCaustic * 0.28;
+    // 胶片高光软滚降（保证日间平均亮度 ~0.40，峰值 < 0.78，绝不过曝）
+    col = softHighlightRolloff(col);
 
-    // 底部 4pt 蝉翼翡翠青任务进度光学焦散丝
-    float barY = 1.0 - uv.y;
-    if (barY < 0.006 && uv.x <= u.taskProgress) {
-        float glow = smoothstep(0.006, 0.0, barY);
-        col = mix(col, float3(0.18, 0.82, 0.60), glow * 0.95);
-    } else if (barY < 0.032 && uv.x <= u.taskProgress) {
-        float halo = exp(-barY * 110.0) * (0.45 + 0.55 * abs(nx));
-        col += float3(0.10, 0.68, 0.48) * halo * 0.36;
-    }
-
-    // 0V 透视镜高光边框
-    col += float3(1.0, 0.99, 0.98) * loupeRim * 0.85;
-
-    float baseAlpha = mix(0.84, 0.72, u.dayFactor);
-    float alpha = mix(0.06, baseAlpha, loupeMask);
-    alpha = max(alpha, loupeRim * 0.85);
-
-    return float4(clamp(col, 0.0, 1.0), alpha);
+    float3 clearGlass = backdropTex.sample(mipSampler, uv, level(0.5)).rgb;
+    col = mix(clearGlass, col, loupeMask) + float3(0.94, 0.96, 0.98) * loupeRim * 0.25;
+    return float4(saturate(col), 1);
 }
 
-// MARK: - Theme 3: 擦雾雨窗（GPU 凝结水雾 + 物理雨滴折射 + 夜间飘雪冰晶）
-
-fragment float4 rainFogFragment(
-    VertexOut in [[stage_in]],
-    constant ShieldUniforms& u [[buffer(0)]],
-    constant PhysicsDroplet* droplets [[buffer(1)]],
-    constant PhysicsSnowflake* snowflakes [[buffer(2)]],
-    texture2d<float, access::sample> fogTex [[texture(0)]]
-) {
-    constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 uv = in.uv;
-    float aspect = u.resolution.x / max(1.0, u.resolution.y);
-
-    // 1. 采样实时 GPU 水雾凝结缓冲（0=完全擦净，1=浓密起雾）
-    float fog = fogTex.sample(linSampler, uv).r;
-
-    // 水雾细微水汽纹理与玻璃边缘自然凝霜
-    float vaporGrain = fbm(uv * float2(10.0, 6.5) + float2(u.time * 0.012, -u.time * 0.008));
-    float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    float edgeFrost = (1.0 - smoothstep(0.0, 0.14, edgeDist)) * u.snowFactor * (0.45 + 0.55 * vaporGrain);
-
-    // 2. 昼夜环境光场（雾面散射 vs 擦净后的通透湿玻璃）
-    float3 envClear = sampleRefractedEnvironment(uv, u);
-    float3 fogTint = mix(
-        float3(0.09, 0.14, 0.22), // 雨夜冷石板蓝
-        mix(float3(0.84, 0.89, 0.95), float3(0.46, 0.34, 0.26), u.goldenFactor * 0.72), // 日间微雾 / 黄昏暖窗
-        u.dayFactor
-    );
-    float3 frostedCol = mix(envClear * 0.62 + fogTint * 0.56, fogTint, 0.38 + vaporGrain * 0.16);
-    // 边缘微霜冰晶反光
-    frostedCol = mix(frostedCol, float3(0.88, 0.94, 1.0), edgeFrost * 0.34);
-
-    float3 col = mix(envClear * 0.85, frostedCol, fog);
-    float alpha = mix(0.12, mix(0.84, 0.74, u.dayFactor), fog);
-    alpha = min(0.92, alpha + edgeFrost * 0.18);
-
-    // 3. 物理飘雪 / 寒夜冰晶（在夜间与清冷晨昏自动出现，三层景深 + 晶面微闪）
-    if (u.snowFactor > 0.03) {
-        uint sCount = min(u.snowCount, 64u);
-        float3 snowAccum = float3(0.0);
-        float snowAlpha = 0.0;
-        for (uint i = 0; i < sCount; i++) {
-            PhysicsSnowflake s = snowflakes[i];
-            float2 d = (uv - s.position) * float2(aspect, 1.0);
-            float dist = length(d);
-            float r = s.size * 1.45;
-            if (dist < r * 2.2) {
-                // 六角冰晶核 + 柔焦散景光晕
-                float angle = atan2(d.y, d.x) + s.phase;
-                float hexStar = 0.72 + 0.28 * cos(angle * 6.0);
-                float core = 1.0 - smoothstep(r * 0.25, r * hexStar, dist);
-                float bokeh = exp(-pow(dist / max(0.001, r * 1.1), 2.0)) * 0.55;
-                float twinkle = 0.75 + 0.25 * sin(u.time * 3.0 + s.phase * 2.0);
-                float weight = (core * 0.85 + bokeh) * u.snowFactor * (0.35 + 0.65 * s.depth) * twinkle;
-                snowAccum += float3(0.92, 0.96, 1.0) * weight;
-                snowAlpha = max(snowAlpha, weight * 0.65);
-            }
-        }
-        col += snowAccum * 0.72;
-        alpha = max(alpha, snowAlpha);
-    }
-
-    // 4. 真实物理雨滴 & 滑动水珠（球面圆顶 IOR=1.333 倒像折射 + Fresnel 高光 + 内部焦散）
-    float3 lightDir = normalize(float3(u.lightPos.x - uv.x, -(u.lightPos.y - uv.y), 0.75));
-    float3 V = float3(0.0, 0.0, 1.0);
-    uint dCount = min(u.dropletCount, 96u);
-
-    for (uint i = 0; i < dCount; i++) {
-        PhysicsDroplet drop = droplets[i];
-        float2 rel = (uv - drop.position) * float2(aspect, 1.0);
-        // 快速包围盒剔除，确保 120Hz 流畅
-        float maxExtent = drop.radius * drop.stretch * 1.6;
-        if (abs(rel.x) > maxExtent || abs(rel.y) > maxExtent) continue;
-
-        // 泪滴形物理形变：上方拉长收尖，下方圆润饱满（重力沉坠）
-        float2 p = rel / max(0.001, drop.radius);
-        p.y /= drop.stretch;
-        float teardropTaper = 1.0 - clamp(-p.y, 0.0, 1.0) * 0.28 * (drop.stretch - 1.0);
-        p.x /= max(0.55, teardropTaper);
-
-        float r2 = dot(p, p);
-        // 柔和底影（雨滴贴附玻璃的接触阴影）
-        float2 shadowP = p - float2(0.14, 0.22);
-        float shadowDist = length(shadowP);
-        if (shadowDist < 1.25 && r2 >= 1.0) {
-            float sh = (1.0 - smoothstep(0.85, 1.25, shadowDist)) * 0.24;
-            col *= (1.0 - sh);
-            alpha = max(alpha, sh * 0.8);
-        }
-
-        if (r2 < 1.0) {
-            float z = sqrt(max(0.001, 1.0 - r2));
-            float3 N = normalize(float3(p.x, p.y, z * 0.82));
-
-            // 水滴真实 Snell 折射（IOR_water = 1.333，高曲率球面呈倒置环境光场）
-            float3 refrRay = refract(-V, N, 1.0 / 1.333);
-            float2 refrUV = clamp(uv + refrRay.xy * 0.095, 0.001, 0.999);
-            float3 dropEnv = sampleRefractedEnvironment(refrUV, u);
-
-            // Fresnel 镜面反射与顶部主高光点
-            float fres = pow(1.0 - max(0.0, dot(N, V)), 3.0);
-            float3 H = normalize(lightDir + V);
-            float specSharp = pow(max(0.0, dot(N, H)), 58.0);
-            // 底部内部全反射新月焦散（真实水珠最具辨识度的光学特征）
-            float bottomCaustic = pow(max(0.0, dot(N, normalize(float3(-lightDir.x, -lightDir.y, 0.35)))), 4.0) * (1.0 - z) * 1.15;
-
-            float3 dropColor = dropEnv * 1.12;
-            dropColor += u.sunColor.rgb * bottomCaustic * (0.55 + 0.35 * u.dayFactor);
-            dropColor += float3(1.0, 0.99, 0.98) * specSharp * 1.15;
-            dropColor = mix(dropColor, float3(0.95, 0.98, 1.0), fres * 0.42);
-
-            // 抗锯齿柔边融合
-            float edgeAA = 1.0 - smoothstep(0.86, 1.0, sqrt(r2));
-            col = mix(col, dropColor, edgeAA * 0.94);
-            // 水滴本身晶莹透亮，比周围雾气略清晰
-            alpha = mix(alpha, max(0.58, alpha * 0.85), edgeAA);
-        }
-    }
-
-    return float4(clamp(col, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
-}
-"""#
+"""# + rainWindowOptics
 }
 
-// MARK: - Metal 渲染协调器（60/120fps MTKViewDelegate + Compute/Fragment 管线）
+// MARK: - Metal 渲染协调器
 
 public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
     public let device: MTLDevice
     private let commandQueue: MTLCommandQueue
+    private let exteriorPipeline: MTLRenderPipelineState
     private let sheerPipeline: MTLRenderPipelineState
     private let flutedPipeline: MTLRenderPipelineState
     private let rainPipeline: MTLRenderPipelineState
+    private let beadPipeline: MTLRenderPipelineState
     private let fogComputePipeline: MTLComputePipelineState
-
-    private let dropletBuffer: MTLBuffer
-    private let snowBuffer: MTLBuffer
+    private let plate: MTLTexture
+    private let daylightPlate: MTLTexture
+    private let exterior: MTLTexture
     private var fogTexA: MTLTexture
     private var fogTexB: MTLTexture
 
-    public let physicsWorld = PrivacyShieldPhysicsWorld(dropletCount: 88, snowCount: 64)
-
-    // 动态交互状态
+    public private(set) var physicsWorld = PrivacyShieldPhysicsWorld(dropletCount: 310, snowCount: 32)
     public var activeTheme: PrivacyShieldTheme = .sheerSilk
     public var solarSlot: SolarSlot = .auto
+    public var environment = ShieldEnvironment(.clock) {
+        didSet {
+            if environment.scene != oldValue.scene {
+                elapsedTime = 0
+                physicsWorld = PrivacyShieldPhysicsWorld(dropletCount: 310, snowCount: 32)
+                needsPrime = true
+                pendingClearAllFog = true
+                triggerFullRecondense()
+            }
+        }
+    }
     public var peekFraction: Float = 0
-    public var cursorPos: SIMD2<Float> = SIMD2<Float>(0.42, 0.45)
-    public var loupePos: SIMD2<Float> = SIMD2<Float>(0.5, 0.5)
-    public var loupeActive: Bool = false
-    public var taskProgress: Float = 0.72
-    public var reduceMotion: Bool = false
+    public var cursorPos: SIMD2<Float> = [0.42, 0.45]
+    public var loupePos: SIMD2<Float> = [0.5, 0.5]
+    public var loupeActive = false
+    public var reduceMotion = false
 
-    // 擦雾刷交互状态
-    private var pendingWipeActive = false
-    private var prevWipePos = SIMD2<Float>(0.5, 0.5)
-    private var currWipePos = SIMD2<Float>(0.5, 0.5)
-    private var pendingClearAllFog = false
-
+    private var pendingWipes: [SIMD4<Float>] = []
+    private let recondenseDuration: Float = 4.2
+    private var wipeRemaining: Float = 0
+    fileprivate var needsAnimation: Bool {
+        activeTheme != .flutedGlass && (!reduceMotion || (activeTheme == .rainFog && wipeRemaining > 0))
+    }
+    private var pendingClearAllFog = true
+    private var needsPrime = true
     private var lastFrameTimestamp: CFTimeInterval = CACurrentMediaTime()
     private var elapsedTime: Float = 0
-    private var drawableSize: SIMD2<Float> = SIMD2<Float>(1440, 900)
 
-    /// 供单测与运行期验证：编译全部 3 套渲染管线 + 1 套计算内核。
     public init?(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) {
         self.device = device
-        guard let queue = device.makeCommandQueue() else { return nil }
-        self.commandQueue = queue
-
-        let library: MTLLibrary
+        guard let queue = device.makeCommandQueue(),
+              let url = Bundle.module.url(forResource: "AfterRain", withExtension: "jpg"),
+              let daylight = Bundle.module.url(forResource: "WindowDaylight", withExtension: "jpg") else { return nil }
+        commandQueue = queue
         do {
-            library = try device.makeLibrary(source: MetalPrivacyShieldShaders.source, options: nil)
+            let loader = MTKTextureLoader(device: device)
+            plate = try loader.newTexture(URL: url, options: [.SRGB: false])
+            daylightPlate = try loader.newTexture(URL: daylight, options: [.SRGB: false])
+            let library = try device.makeLibrary(source: MetalPrivacyShieldShaders.source, options: nil)
+            func pipeline(_ fragment: String, vertex: String = "fullscreenVertex", overlay: Bool = false) throws -> MTLRenderPipelineState {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = library.makeFunction(name: vertex)
+                desc.fragmentFunction = library.makeFunction(name: fragment)
+                let target = desc.colorAttachments[0]!
+                target.pixelFormat = pixelFormat
+                // 底图始终全覆盖。只有小水珠与已经不透明的玻璃混合。
+                if overlay {
+                    target.isBlendingEnabled = true
+                    target.sourceRGBBlendFactor = .sourceAlpha
+                    target.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                    target.sourceAlphaBlendFactor = .one
+                    target.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                }
+                return try device.makeRenderPipelineState(descriptor: desc)
+            }
+            exteriorPipeline = try pipeline("windowExterior")
+            sheerPipeline = try pipeline("sheerSilkFragment")
+            flutedPipeline = try pipeline("flutedGlassFragment")
+            rainPipeline = try pipeline("rainFogFragment")
+            beadPipeline = try pipeline("beadFragment", vertex: "beadVertex", overlay: true)
+            guard let kernel = library.makeFunction(name: "fogStepKernel") else { return nil }
+            fogComputePipeline = try device.makeComputePipelineState(function: kernel)
         } catch {
-            NSLog("Cicada MetalPrivacyShield shader compile failed: %@", String(describing: error))
+            NSLog("Cicada Metal: %@", String(describing: error))
             return nil
         }
 
-        guard let vs = library.makeFunction(name: "fullscreenVertex"),
-              let sheerFS = library.makeFunction(name: "sheerSilkFragment"),
-              let flutedFS = library.makeFunction(name: "flutedGlassFragment"),
-              let rainFS = library.makeFunction(name: "rainFogFragment"),
-              let fogKernel = library.makeFunction(name: "fogStepKernel")
-        else {
-            return nil
-        }
-
-        func makeRenderPipeline(fragment: MTLFunction) -> MTLRenderPipelineState? {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = vs
-            desc.fragmentFunction = fragment
-            desc.colorAttachments[0].pixelFormat = pixelFormat
-            desc.colorAttachments[0].isBlendingEnabled = true
-            desc.colorAttachments[0].rgbBlendOperation = .add
-            desc.colorAttachments[0].alphaBlendOperation = .add
-            desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            desc.colorAttachments[0].sourceAlphaBlendFactor = .one
-            desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            return try? device.makeRenderPipelineState(descriptor: desc)
-        }
-
-        guard let sheer = makeRenderPipeline(fragment: sheerFS),
-              let fluted = makeRenderPipeline(fragment: flutedFS),
-              let rain = makeRenderPipeline(fragment: rainFS),
-              let compute = try? device.makeComputePipelineState(function: fogKernel)
-        else {
-            return nil
-        }
-
-        self.sheerPipeline = sheer
-        self.flutedPipeline = fluted
-        self.rainPipeline = rain
-        self.fogComputePipeline = compute
-
-        guard let dBuf = device.makeBuffer(
-                length: MemoryLayout<PhysicsDroplet>.stride * max(1, physicsWorld.droplets.count),
-                options: .storageModeShared
-            ),
-            let sBuf = device.makeBuffer(
-                length: MemoryLayout<PhysicsSnowflake>.stride * max(1, physicsWorld.snowflakes.count),
-                options: .storageModeShared
-            )
-        else {
-            return nil
-        }
-        self.dropletBuffer = dBuf
-        self.snowBuffer = sBuf
-
-        // 双缓冲 GPU 水雾凝结贴图（512×320，足够细腻且显存占用极低）
-        let fogDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .r16Float,
-            width: 512,
-            height: 320,
-            mipmapped: false
-        )
-        fogDesc.usage = [.shaderRead, .shaderWrite]
-        fogDesc.storageMode = .private
-        guard let tA = device.makeTexture(descriptor: fogDesc),
-              let tB = device.makeTexture(descriptor: fogDesc)
-        else {
-            return nil
-        }
-        self.fogTexA = tA
-        self.fogTexB = tB
-        self.pendingClearAllFog = true
-
+        // 远景本身是失焦的。小分辨率的多级纹理可同时用于毛玻璃、清晰湿道和折射。
+        let scene = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: 1280, height: 800, mipmapped: true)
+        scene.usage = [.shaderRead, .renderTarget]
+        scene.storageMode = .private
+        let fog = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg16Float, width: 1024, height: 640, mipmapped: false)
+        fog.usage = [.shaderRead, .shaderWrite]
+        fog.storageMode = .private
+        guard let environmentTexture = device.makeTexture(descriptor: scene),
+              let a = device.makeTexture(descriptor: fog), let b = device.makeTexture(descriptor: fog) else { return nil }
+        exterior = environmentTexture
+        fogTexA = a
+        fogTexB = b
         super.init()
     }
 
     public func stampWipe(from prev: SIMD2<Float>, to curr: SIMD2<Float>) {
-        prevWipePos = prev
-        currWipePos = curr
-        pendingWipeActive = true
+        if pendingWipes.count == 32 { pendingWipes.removeFirst() }
+        pendingWipes.append(SIMD4(prev.x, prev.y, curr.x, curr.y))
+        wipeRemaining = recondenseDuration
     }
 
     public func triggerFullRecondense() {
-        pendingClearAllFog = true
+        pendingWipes.removeAll()
+        wipeRemaining = 0
     }
 
-    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        drawableSize = SIMD2<Float>(Float(max(2, size.width)), Float(max(2, size.height)))
-    }
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     public func draw(in view: MTKView) {
-        let currentSize = view.drawableSize
-        if currentSize.width >= 2 && currentSize.height >= 2 {
-            drawableSize = SIMD2<Float>(Float(currentSize.width), Float(currentSize.height))
-        }
+        guard view.isPaused || view.window?.occlusionState.contains(.visible) == true,
+              let command = commandQueue.makeCommandBuffer(),
+              let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable else { return }
         let now = CACurrentMediaTime()
-        let dt = Float(min(max(now - lastFrameTimestamp, 0.001), 0.05))
+        let dt = Float(min(now - lastFrameTimestamp, 5))
         lastFrameTimestamp = now
-        elapsedTime += dt
-
-        let atmosphere = CircadianAtmosphere.compute(date: Date(), slotOverride: solarSlot)
-
-        // 推进物理粒子仿真并同步到 GPU Shared Buffer
-        if activeTheme == .rainFog {
-            physicsWorld.step(dt: dt, time: elapsedTime, windStrength: reduceMotion ? 0.25 : 1.0)
-            physicsWorld.droplets.withUnsafeBytes { bytes in
-                if let base = bytes.baseAddress {
-                    memcpy(dropletBuffer.contents(), base, bytes.count)
-                }
-            }
-            physicsWorld.snowflakes.withUnsafeBytes { bytes in
-                if let base = bytes.baseAddress {
-                    memcpy(snowBuffer.contents(), base, bytes.count)
-                }
-            }
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.04, green: 0.06, blue: 0.09, alpha: 1)
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        guard encodeFrame(into: command, pass: pass, dt: dt) else { return }
+        command.present(drawable)
+        command.commit()
+        if !needsAnimation && !view.isPaused {
+            view.isPaused = true
+            view.enableSetNeedsDisplay = true
         }
-
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
-              let rpd = view.currentRenderPassDescriptor,
-              let drawable = view.currentDrawable
-        else { return }
-
-        // Step A: 若为擦雾雨窗，先调度 GPU Compute Pass 演进水雾凝结 + 手指擦除 + 雨滴尾迹
-        if activeTheme == .rainFog {
-            if let computeEnc = cmdBuf.makeComputeCommandEncoder() {
-                computeEnc.setComputePipelineState(fogComputePipeline)
-                computeEnc.setTexture(fogTexA, index: 0)
-                computeEnc.setTexture(fogTexB, index: 1)
-
-                var fogU = FogStepUniforms(
-                    prevWipe: prevWipePos,
-                    currWipe: currWipePos,
-                    wipeRadius: 0.095,
-                    wipeActive: pendingWipeActive ? 1.0 : 0.0,
-                    recondenseRate: dt * 0.16,
-                    clearAll: pendingClearAllFog ? 1.0 : 0.0,
-                    dropletCount: UInt32(physicsWorld.droplets.count),
-                    pad0: 0
-                )
-                computeEnc.setBytes(&fogU, length: MemoryLayout<FogStepUniforms>.stride, index: 0)
-                computeEnc.setBuffer(dropletBuffer, offset: 0, index: 1)
-
-                let tgSize = MTLSize(width: 16, height: 16, depth: 1)
-                let gridSize = MTLSize(
-                    width: (fogTexB.width + tgSize.width - 1) / tgSize.width,
-                    height: (fogTexB.height + tgSize.height - 1) / tgSize.height,
-                    depth: 1
-                )
-                computeEnc.dispatchThreadgroups(gridSize, threadsPerThreadgroup: tgSize)
-                computeEnc.endEncoding()
-                swap(&fogTexA, &fogTexB)
-            }
-            pendingWipeActive = false
-            pendingClearAllFog = false
-        }
-
-        // Step B: 全屏物理光学渲染 Pass
-        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        rpd.colorAttachments[0].loadAction = .clear
-        rpd.colorAttachments[0].storeAction = .store
-
-        if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) {
-            var uniforms = ShieldUniforms(
-                resolution: drawableSize,
-                time: elapsedTime,
-                themeIndex: themeIndex(activeTheme),
-                lightPos: atmosphere.lightPos,
-                dayFactor: atmosphere.dayFactor,
-                goldenFactor: atmosphere.goldenFactor,
-                snowFactor: atmosphere.snowFactor,
-                peekFraction: peekFraction,
-                cursorPos: cursorPos,
-                loupePos: loupePos,
-                loupeActive: loupeActive ? 1.0 : 0.0,
-                taskProgress: taskProgress,
-                sunColor: SIMD4<Float>(atmosphere.sunColor, 1),
-                ambientColor: SIMD4<Float>(atmosphere.ambientColor, 1),
-                flutedTint: SIMD4<Float>(atmosphere.flutedBaseTint, 1),
-                dropletCount: UInt32(physicsWorld.droplets.count),
-                snowCount: UInt32(physicsWorld.snowflakes.count),
-                reduceMotion: reduceMotion ? 1.0 : 0.0,
-                pad0: 0
-            )
-
-            switch activeTheme {
-            case .sheerSilk:
-                enc.setRenderPipelineState(sheerPipeline)
-                enc.setFragmentBytes(&uniforms, length: MemoryLayout<ShieldUniforms>.stride, index: 0)
-            case .flutedGlass:
-                enc.setRenderPipelineState(flutedPipeline)
-                enc.setFragmentBytes(&uniforms, length: MemoryLayout<ShieldUniforms>.stride, index: 0)
-            case .rainFog:
-                enc.setRenderPipelineState(rainPipeline)
-                enc.setFragmentBytes(&uniforms, length: MemoryLayout<ShieldUniforms>.stride, index: 0)
-                enc.setFragmentBuffer(dropletBuffer, offset: 0, index: 1)
-                enc.setFragmentBuffer(snowBuffer, offset: 0, index: 2)
-                enc.setFragmentTexture(fogTexA, index: 0)
-            }
-
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            enc.endEncoding()
-        }
-
-        cmdBuf.present(drawable)
-        cmdBuf.commit()
     }
 
-    private func themeIndex(_ theme: PrivacyShieldTheme) -> UInt32 {
-        switch theme {
-        case .sheerSilk: return 0
-        case .flutedGlass: return 1
-        case .rainFog: return 2
+    @discardableResult
+    public func renderOffscreen(
+        into texture: MTLTexture,
+        clearColor: MTLClearColor = MTLClearColor(red: 0.84, green: 0.84, blue: 0.85, alpha: 1),
+        dt: Float = 1.0 / 60
+    ) -> Bool {
+        guard let command = commandQueue.makeCommandBuffer() else { return false }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].clearColor = clearColor
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        guard encodeFrame(into: command, pass: pass, dt: dt) else { return false }
+        command.commit()
+        command.waitUntilCompleted()
+        return command.status == .completed
+    }
+
+    private func encodeFrame(into command: MTLCommandBuffer, pass: MTLRenderPassDescriptor, dt: Float) -> Bool {
+        guard let target = pass.colorAttachments[0].texture else { return false }
+        let size = SIMD2<Float>(Float(target.width), Float(target.height))
+        let aspect = size.x / size.y
+        let delta = reduceMotion ? 0 : min(max(dt, 0), 0.125)
+        elapsedTime += delta
+        let sky = CircadianAtmosphere.compute(slotOverride: solarSlot, environment: environment, elapsed: elapsedTime)
+        var u = ShieldUniforms(
+            resolution: size, time: elapsedTime, wind: sky.wind, lightPos: sky.lightPos, dayFactor: sky.dayFactor,
+            goldenFactor: sky.goldenFactor, snowFactor: sky.snowfall, peekFraction: peekFraction, cursorPos: cursorPos,
+            loupePos: loupePos, loupeActive: loupeActive ? 1 : 0, direct: sky.direct, sunColor: SIMD4(sky.sunColor, 1),
+            wetness: sky.wetness, mist: sky.mist, rain: sky.rain, clouds: sky.clouds
+        )
+        let uniformSize = MemoryLayout<ShieldUniforms>.stride
+        if activeTheme == .rainFog {
+            if needsPrime && sky.wetness > 0.12 {
+                physicsWorld.prime(aspect: aspect)
+                needsPrime = false
+            } else {
+                physicsWorld.step(dt: delta, time: elapsedTime, windStrength: sky.wind, aspect: aspect,
+                                  rain: sky.rain, wetness: sky.wetness, snowfall: sky.snowfall > 0)
+            }
+            guard encodeHistory(into: command, dt: dt, aspect: aspect, wetness: sky.wetness) else { return false }
         }
+
+        let background = MTLRenderPassDescriptor()
+        background.colorAttachments[0].texture = exterior
+        background.colorAttachments[0].loadAction = .dontCare
+        background.colorAttachments[0].storeAction = .store
+        guard let scene = command.makeRenderCommandEncoder(descriptor: background) else { return false }
+        scene.setRenderPipelineState(exteriorPipeline)
+        scene.setFragmentBytes(&u, length: uniformSize, index: 0)
+        physicsWorld.snowflakes.withUnsafeBytes { scene.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
+        scene.setFragmentTexture(plate, index: 0)
+        scene.setFragmentTexture(daylightPlate, index: 1)
+        scene.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        scene.endEncoding()
+        guard let blit = command.makeBlitCommandEncoder() else { return false }
+        blit.generateMipmaps(for: exterior)
+        blit.endEncoding()
+
+        guard let enc = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        switch activeTheme {
+        case .sheerSilk: enc.setRenderPipelineState(sheerPipeline)
+        case .flutedGlass: enc.setRenderPipelineState(flutedPipeline)
+        case .rainFog:
+            enc.setRenderPipelineState(rainPipeline)
+            enc.setFragmentTexture(fogTexA, index: 1)
+        }
+        enc.setFragmentTexture(exterior, index: 0)
+        enc.setFragmentBytes(&u, length: uniformSize, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+        if activeTheme == .rainFog && sky.wetness > 0.01 {
+            enc.setRenderPipelineState(beadPipeline)
+            enc.setVertexBytes(&u, length: uniformSize, index: 0)
+            // Metal 直接拷贝每批 < 4 KB 的数据，CPU 不会改写上一帧仍在使用的缓冲。
+            physicsWorld.droplets.withUnsafeBufferPointer { drops in
+                for i in stride(from: 0, to: drops.count, by: 96) {
+                    let count = min(96, drops.count - i)
+                    enc.setVertexBytes(drops.baseAddress! + i, length: count * MemoryLayout<PhysicsDroplet>.stride, index: 1)
+                    enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: count)
+                }
+            }
+        }
+        enc.endEncoding()
+        return true
+    }
+
+    private func encodeHistory(into command: MTLCommandBuffer, dt: Float, aspect: Float, wetness: Float) -> Bool {
+        guard let enc = command.makeComputeCommandEncoder() else { return false }
+        enc.setComputePipelineState(fogComputePipeline)
+        enc.setTexture(fogTexA, index: 0)
+        enc.setTexture(fogTexB, index: 1)
+        // 减少动态效果时仅在擦拭后短暂刷新内侧水汽。手动复雾也保留外侧湿道。
+        if pendingWipes.isEmpty { wipeRemaining = max(0, wipeRemaining - dt) }
+        var step = FogStepUniforms(
+            aspect: aspect, wipeDecay: wipeRemaining > 0 ? dt / recondenseDuration : 1,
+            trailDecay: reduceMotion ? 0 : dt / 26,
+            clearAll: pendingClearAllFog ? 1 : 0, wipeCount: UInt32(pendingWipes.count),
+            trailCount: UInt32(physicsWorld.trails.count), wetness: wetness
+        )
+        enc.setBytes(&step, length: MemoryLayout<FogStepUniforms>.stride, index: 0)
+        func bind(_ strokes: [SIMD4<Float>], at index: Int) {
+            (strokes.isEmpty ? [.zero] : strokes).withUnsafeBytes {
+                enc.setBytes($0.baseAddress!, length: $0.count, index: index)
+            }
+        }
+        bind(pendingWipes, at: 1)
+        bind(physicsWorld.trails, at: 2)
+        enc.dispatchThreadgroups(
+            MTLSize(width: fogTexB.width / 16, height: fogTexB.height / 16, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+        )
+        enc.endEncoding()
+        swap(&fogTexA, &fogTexB)
+        pendingWipes.removeAll(keepingCapacity: true)
+        pendingClearAllFog = false
+        return true
     }
 }
-
-// MARK: - SwiftUI 桥接：透明 60/120fps Metal 画布视图
 
 struct MetalPrivacyShieldView: NSViewRepresentable {
     var activeTheme: PrivacyShieldTheme
@@ -1098,7 +947,7 @@ struct MetalPrivacyShieldView: NSViewRepresentable {
     var peekFraction: CGFloat
     var cursorPoint: CGPoint
     var loupePoint: CGPoint?
-    var taskProgress: Double
+    var environment: ShieldEnvironment
     var reduceMotion: Bool
     var wipeSegment: (prev: CGPoint, curr: CGPoint, nonce: Int)?
     var recondenseNonce: Int
@@ -1120,27 +969,29 @@ struct MetalPrivacyShieldView: NSViewRepresentable {
             // 无 GPU 环境兜底（例如无头 CI 虚拟机）
             let fallback = NSView()
             fallback.wantsLayer = true
-            fallback.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.35).cgColor
+            fallback.layer?.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1).cgColor
             return fallback
         }
 
         let mtkView = MTKView(frame: .zero, device: device)
         mtkView.colorPixelFormat = .bgra8Unorm
-        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         mtkView.wantsLayer = true
-        mtkView.layer?.isOpaque = false
-        mtkView.preferredFramesPerSecond = 60
-        mtkView.enableSetNeedsDisplay = false
-        mtkView.isPaused = false
+        mtkView.layer?.isOpaque = true
         mtkView.delegate = renderer
         context.coordinator.renderer = renderer
-        syncRenderer(renderer, coordinator: context.coordinator)
+        updateNSView(mtkView, context: context)
         return mtkView
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        guard let renderer = context.coordinator.renderer else { return }
+        guard let renderer = context.coordinator.renderer, let view = nsView as? MTKView else { return }
         syncRenderer(renderer, coordinator: context.coordinator)
+        let still = !renderer.needsAnimation
+        view.preferredFramesPerSecond = ProcessInfo.processInfo.isLowPowerModeEnabled ? 10 : 20
+        view.enableSetNeedsDisplay = still
+        view.isPaused = still
+        if still { view.needsDisplay = true }
     }
 
     private func syncRenderer(_ renderer: MetalPrivacyShieldRenderer, coordinator: Coordinator) {
@@ -1154,7 +1005,7 @@ struct MetalPrivacyShieldView: NSViewRepresentable {
         } else {
             renderer.loupeActive = false
         }
-        renderer.taskProgress = Float(max(0, min(1, taskProgress)))
+        renderer.environment = environment
         renderer.reduceMotion = reduceMotion
 
         if let seg = wipeSegment, seg.nonce != coordinator.lastWipeNonce {

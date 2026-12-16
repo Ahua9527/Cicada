@@ -26,6 +26,7 @@ struct GalleryControlCenterView: View {
     private let hardware = MacHardwareProfile.current
 
     @State private var showLockConfirmSheet = false
+    @State private var showShieldLighting = false
     @State private var showBarkSheet = false
     @State private var showAdvancedSettingsSheet = false
     @State private var showMaintenanceSheet = false
@@ -213,6 +214,17 @@ struct GalleryControlCenterView: View {
                     .font(.system(size: 17, weight: .bold))
                     .tracking(-0.5)
                     .foregroundStyle(inkPrimary)
+                Button {
+                    showShieldLighting.toggle()
+                } label: {
+                    Label("幕帘光影", systemImage: "cloud.sun")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.plain)
+                .disabled(privacyShield.isEngaged)
+                .popover(isPresented: $showShieldLighting) {
+                    ShieldLightingOptions(model: privacyShield)
+                }
             }
             .frame(width: 210, alignment: .leading)
 
@@ -493,7 +505,9 @@ struct GalleryControlCenterView: View {
                 set: { mode in
                     switch mode {
                     case .awake:
-                        appModel.privacyShield.disengage()
+                        if privacyShield.isEngaged {
+                            Task { await privacyShield.requestUnlock() }
+                        }
                     case .privacyShield:
                         appModel.privacyShield.engage()
                     case .systemLock:

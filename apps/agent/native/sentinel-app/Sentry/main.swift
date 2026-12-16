@@ -39,11 +39,14 @@ if !isRunningTests, !SingleInstanceLaunchCoordinator.shouldLaunch(isManagedLaunc
     let allowsLocalUnsignedLaunch = false
 #endif
 
+// Cicada.app 以 Hardened Runtime 非沙箱方式分发，以便通过 SMAppService 注册非沙箱
+// cicada-agent / cicada-sleephold 守护进程（macOS BTM 禁止沙箱 App 注册非沙箱 SMAppService 目标）。
 let startupLaunchDecision = StartupLaunchPolicy.evaluate(
     isRunningTests: isRunningTests,
     isDebugBuild: isDebugBuild,
     isSandboxEnabled: isRunningTests ? true : SandboxEnvironmentProbe().isSandboxEnabled(),
-    allowsLocalUnsignedLaunch: allowsLocalUnsignedLaunch
+    allowsLocalUnsignedLaunch: allowsLocalUnsignedLaunch,
+    requiresSandbox: false
 )
 
 switch startupLaunchDecision {

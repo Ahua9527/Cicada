@@ -141,6 +141,18 @@ final class SentryStabilityTests: XCTestCase {
         XCTAssertEqual(decision, .allow)
     }
 
+    func testNonSandboxedDistributionAllowsUnsandboxedReleaseLaunch() {
+        let decision = StartupLaunchPolicy.evaluate(
+            isRunningTests: false,
+            isDebugBuild: false,
+            isSandboxEnabled: false,
+            allowsLocalUnsignedLaunch: false,
+            requiresSandbox: false
+        )
+
+        XCTAssertEqual(decision, .allow)
+    }
+
     func testSimplifiedChineseLocalizationCatalogsAreComplete() throws {
         let localizable = try loadStringCatalog(named: "Localizable")
         let infoPlist = try loadStringCatalog(named: "InfoPlist")

@@ -79,4 +79,89 @@ final class MetalAndHardwareTests: XCTestCase {
         let renderer = MetalPrivacyShieldRenderer(device: device, pixelFormat: .bgra8Unorm)
         XCTAssertNotNil(renderer, "All 3 Metal fragment shaders + fog compute kernel must compile cleanly")
     }
+
+    func testAllThreeMetalThemesRenderWithoutNoonOverexposure() {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let renderer = MetalPrivacyShieldRenderer(device: device, pixelFormat: .bgra8Unorm)
+        else {
+            return
+        }
+        let w = 320
+        let h = 200
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            XCTFail("Failed to allocate offscreen validation texture")
+            return
+        }
+
+        renderer.solarSlot = .noon
+        let brightDesktop = MTLClearColor(red: 0.84, green: 0.84, blue: 0.85, alpha: 1.0)
+
+        for theme in PrivacyShieldTheme.allCases {
+            renderer.activeTheme = theme
+            XCTAssertTrue(renderer.renderOffscreen(into: tex, clearColor: brightDesktop, dt: 0.5))
+
+            var bytes = [UInt8](repeating: 0, count: w * h * 4)
+            tex.getBytes(&bytes, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+
+            var sumLum: Double = 0
+            var minLum: Double = 1
+            var maxLum: Double = 0
+            var over97Count = 0
+            let pixelCount = w * h
+
+            for i in stride(from: 0, to: bytes.count, by: 4) {
+                let b = Double(bytes[i]) / 255.0
+                let g = Double(bytes[i + 1]) / 255.0
+                let r = Double(bytes[i + 2]) / 255.0
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                sumLum += lum
+                minLum = min(minLum, lum)
+                maxLum = max(maxLum, lum)
+                if lum > 0.97 { over97Count += 1 }
+            }
+
+            let meanLum = sumLum / Double(pixelCount)
+            let over97Ratio = Double(over97Count) / Double(pixelCount)
+
+            XCTAssertGreaterThan(maxLum - minLum, 0.08, "\(theme) must preserve visible sculptural contrast")
+            XCTAssertLessThan(over97Ratio, 0.01, "\(theme) must not clip/overexpose above 0.97 luminance")
+            if theme == .flutedGlass {
+                XCTAssertLessThan(meanLum, 0.76, "Noon flutedGlass over bright backdrop must stay well below overexposure")
+            }
+        }
+    }
+
+    func testShieldEnvironmentSceneAtmosphereAndLiveSolarCalculation() {
+        let dayAtmo = CircadianAtmosphere.compute(environment: ShieldEnvironment(.day))
+        let nightAtmo = CircadianAtmosphere.compute(environment: ShieldEnvironment(.night))
+        let duskAtmo = CircadianAtmosphere.compute(environment: ShieldEnvironment(.dusk))
+        let rainAtmo = CircadianAtmosphere.compute(environment: ShieldEnvironment(.rain))
+
+        XCTAssertFalse(dayAtmo.isDark)
+        XCTAssertGreaterThan(dayAtmo.dayFactor, 0.9)
+        XCTAssertTrue(nightAtmo.isDark)
+        XCTAssertLessThan(nightAtmo.dayFactor, 0.1)
+        XCTAssertGreaterThan(duskAtmo.goldenFactor, 0.3)
+        XCTAssertGreaterThan(rainAtmo.dayFactor, 0.8)
+
+        // 夏至 UTC 04:00 = 北京 12:00（东经 116.4°、北纬 39.9°）太阳应高悬；UTC 16:00 = 北京 00:00 应为黑夜
+        let noonUTC = Date(timeIntervalSince1970: 1_782_014_400) // 2026-06-21T04:00:00Z
+        let midnightUTC = Date(timeIntervalSince1970: 1_782_057_600) // 2026-06-21T16:00:00Z
+        let beijing = ShieldEnvironment(latitude: 39.9, longitude: 116.4, status: "")
+
+        let beijingNoon = CircadianAtmosphere.compute(date: noonUTC, environment: beijing)
+        let beijingMidnight = CircadianAtmosphere.compute(date: midnightUTC, environment: beijing)
+        XCTAssertFalse(beijingNoon.isDark)
+        XCTAssertGreaterThan(beijingNoon.dayFactor, 0.9)
+        XCTAssertTrue(beijingMidnight.isDark)
+        XCTAssertLessThan(beijingMidnight.dayFactor, 0.1)
+    }
 }

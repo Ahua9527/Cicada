@@ -43,6 +43,7 @@ struct OnboardingPermissionsSheet: View {
     @State private var sleepHoldSMStatus: SMAppService.Status = .notFound
     @State private var cameraAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var isDaemonPortReachable = false
+    @State private var isSleepHoldSocketReady = false
     @State private var isInstallingAgent = false
     @State private var isInstallingSleepHold = false
     @State private var actionFeedback: String?
@@ -69,7 +70,7 @@ struct OnboardingPermissionsSheet: View {
     }
 
     private var isSleepHoldReady: Bool {
-        sleepHoldSMStatus == .enabled
+        sleepHoldSMStatus == .enabled || isSleepHoldSocketReady
     }
 
     var body: some View {
@@ -327,7 +328,7 @@ struct OnboardingPermissionsSheet: View {
                         .foregroundStyle(inkPrimary)
                     Text(
                         isAgentReady
-                            ? "本机控制端口 :\(localInstrument.localControlPort ?? 8787) 响应正常，可随时接收局域网与 Relay 指令。"
+                            ? "本机控制端口 :\(localInstrument.localControlPort ?? 18787) 响应正常，可随时接收局域网与 Relay 指令。"
                             : "点击下方按钮注册 macOS 原生后台代理（SMAppService），无需打开终端。"
                     )
                     .font(.system(size: 12.5))
@@ -365,7 +366,8 @@ struct OnboardingPermissionsSheet: View {
                     .disabled(isInstallingAgent)
 
                     Button {
-                        copyTextToPasteboard?(daemonInstallCommand)
+                        let copy = copyTextToPasteboard ?? MaintenanceHostInjections.copyTextToPasteboard
+                        copy(daemonInstallCommand)
                         copiedFallbackCmd = true
                         actionFeedback = "已复制终端备用安装命令到剪贴板"
                     } label: {
@@ -673,17 +675,21 @@ struct OnboardingPermissionsSheet: View {
 
     private func enableAgentService() {
         isInstallingAgent = true
-        let outcome = launchDaemonInstaller?() ?? .failed("未接入宿主后台安装器")
-        switch outcome {
-        case .enabled:
-            actionFeedback = "后台守护已启用，正在同步本地控制端口…"
-        case .requiresApproval:
-            actionFeedback = "请在系统设置「登录项与扩展」中允许 Cicada 后台运行"
-            SystemSettings.open(.loginItems)
-        case let .failed(reason):
-            actionFeedback = "自动启用未完成（\(reason)），已支持使用终端备用命令"
-        }
+        actionFeedback = "正在启动本机后台守护…"
+        let installer = launchDaemonInstaller ?? MaintenanceHostInjections.launchDaemonInstaller
         Task {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                installer()
+            }.value
+            switch outcome {
+            case .enabled:
+                actionFeedback = "后台守护已启用，正在同步本地控制端口…"
+            case .requiresApproval:
+                actionFeedback = "请在系统设置「登录项与扩展」中允许 Cicada 后台运行"
+                SystemSettings.open(.loginItems)
+            case let .failed(reason):
+                actionFeedback = "自动启用未完成（\(reason)），已支持使用终端备用命令"
+            }
             try? await Task.sleep(nanoseconds: 800_000_000)
             await refreshAllStatuses()
             isInstallingAgent = false
@@ -692,18 +698,22 @@ struct OnboardingPermissionsSheet: View {
 
     private func enableSleepHoldService() {
         isInstallingSleepHold = true
-        let outcome = launchSleepHoldInstaller?() ?? .failed("未接入守护安装器")
-        switch outcome {
-        case .enabled:
-            actionFeedback = "\(hardware.onboardingSleepTitle)守护已启用"
-            _ = localInstrument.setLidSleepPrevention(enabled: true)
-        case .requiresApproval:
-            actionFeedback = "请在系统设置「登录项与扩展」中允许 Cicada 防休眠守护"
-            SystemSettings.open(.loginItems)
-        case let .failed(reason):
-            actionFeedback = "防休眠守护安装提示：\(reason)"
-        }
+        actionFeedback = "正在启用\(hardware.onboardingSleepTitle)守护…"
+        let installer = launchSleepHoldInstaller ?? MaintenanceHostInjections.launchSleepHoldInstaller
         Task {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                installer()
+            }.value
+            switch outcome {
+            case .enabled:
+                actionFeedback = "\(hardware.onboardingSleepTitle)守护已启用"
+                _ = localInstrument.setLidSleepPrevention(enabled: true)
+            case .requiresApproval:
+                actionFeedback = "请在系统设置「登录项与扩展」中允许 Cicada 防休眠守护"
+                SystemSettings.open(.loginItems)
+            case let .failed(reason):
+                actionFeedback = "防休眠守护安装提示：\(reason)"
+            }
             try? await Task.sleep(nanoseconds: 800_000_000)
             await refreshAllStatuses()
             isInstallingSleepHold = false
@@ -727,11 +737,63 @@ struct OnboardingPermissionsSheet: View {
         if localInstrument.isLocalDaemonReady {
             localInstrument.ensurePairingChallenge()
         }
-        isDaemonPortReachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 8787))
+        isDaemonPortReachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 18787))
+        let sleepHoldSocketPath = RuntimePaths.sleepHoldSocketPath
+        isSleepHoldSocketReady = await Task.detached(priority: .utility) {
+            Self.probeSleepHoldPing(path: sleepHoldSocketPath)
+        }.value
+    }
+
+    private nonisolated static func probeSleepHoldPing(path: String) -> Bool {
+        guard FileManager.default.fileExists(atPath: path) else { return false }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = path.utf8CString
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard bytes.count <= maxLen else { return false }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dst in
+                for i in 0 ..< bytes.count { dst[i] = bytes[i] }
+            }
+        }
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
+        guard connected else { return false }
+
+        let pingPayload = Data("{\"action\":\"ping\"}\n".utf8)
+        let sent = pingPayload.withUnsafeBytes {
+            Darwin.send(fd, $0.baseAddress, pingPayload.count, 0)
+        }
+        guard sent == pingPayload.count else { return false }
+
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        let readSize = recv(fd, &buffer, buffer.count, 0)
+        guard readSize > 0 else { return false }
+        let raw = Data(buffer.prefix(Int(readSize)))
+        struct PingReply: Decodable { let ok: Bool }
+        if let line = String(decoding: raw, as: UTF8.self).split(separator: "\n", maxSplits: 1).first,
+           let lineData = line.data(using: .utf8),
+           let reply = try? JSONDecoder().decode(PingReply.self, from: lineData) {
+            return reply.ok
+        }
+        return false
     }
 
     private func probeDaemonHealth(port: Int) async -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
+        guard let url = URL(string: "http://127.0.0.1:\(port)/v1/local/health") else { return false }
         var request = URLRequest(url: url)
         request.timeoutInterval = 1.0
         do {
