@@ -18,7 +18,6 @@ public struct ControlCenterRoot: View {
             sentinels: appModel.sentinels,
             sleepHold: appModel.sleepHold
         )
-        .frame(minWidth: 880, minHeight: 600)
     }
 }
 

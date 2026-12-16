@@ -53,6 +53,51 @@ final class DaemonControlTests: XCTestCase {
         XCTAssertTrue(try patient.grantList().ok)
     }
 
+    /// 回归：服务端在 accept 后立刻关闭连接，客户端带 SO_NOSIGPIPE 写入不能被 SIGPIPE 杀掉。
+    func testClientSurvivesPeerClosingImmediatelyAfterAccept() throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cicada-eof-\(UUID().uuidString.prefix(8)).sock")
+            .path
+        _ = unlink(path)
+
+        let listenFd = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFd, 0)
+        defer {
+            close(listenFd)
+            _ = unlink(path)
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buffer in
+            buffer.initializeMemory(as: CChar.self, repeating: 0)
+            _ = path.withCString { src in
+                strncpy(buffer.baseAddress?.assumingMemoryBound(to: CChar.self), src, maxLen - 1)
+            }
+        }
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(listenFd, 4), 0)
+
+        let accepted = expectation(description: "peer accepted and closed")
+        DispatchQueue.global().async {
+            let clientFd = accept(listenFd, nil, nil)
+            if clientFd >= 0 {
+                close(clientFd)
+            }
+            accepted.fulfill()
+        }
+
+        let client = UdsDaemonControlClient(socketPath: path, timeoutMs: 300)
+        XCTAssertThrowsError(try client.powerAssertionStop())
+        wait(for: [accepted], timeout: 2.0)
+    }
+
     /// 回归：授权记录多了以后回包超过一次读取的大小（8192 字节），客户端必须读完整。
     func testClientReadsReplyLargerThanOneBuffer() throws {
         let path = FileManager.default.temporaryDirectory

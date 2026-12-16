@@ -1,4 +1,5 @@
 import CicadaCore
+import CicadaIPC
 import CicadaUI
 import XCTest
 
@@ -183,5 +184,62 @@ final class PrivacyShieldTests: XCTestCase {
             )
         )
         XCTAssertEqual(model.authorizedClients.count, 1)
+    }
+
+    func testSetLidSleepPreventionAsyncHandlesSuccessAndFailureOffMainThread() async throws {
+        let socketPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cicada-ui-lid-\(UUID().uuidString.prefix(8)).sock")
+            .path
+        let server = UdsDaemonControlServer(socketPath: socketPath)
+        var receivedActions: [DaemonControlAction] = []
+        let actionLock = NSLock()
+        try server.start { request in
+            actionLock.lock()
+            receivedActions.append(request.action)
+            actionLock.unlock()
+            return DaemonControlResponse(ok: true)
+        }
+        defer { server.stop() }
+
+        let client = UdsDaemonControlClient(socketPath: socketPath, timeoutMs: 1000)
+        let model = LocalInstrumentModel(daemonClient: client)
+
+        let started = await model.setLidSleepPreventionAsync(enabled: true)
+        XCTAssertTrue(started)
+        XCTAssertFalse(model.isTogglingLidSleepPrevention)
+        XCTAssertEqual(model.toastMessage, "已开启防合盖防休眠保护")
+
+        let stopped = await model.setLidSleepPreventionAsync(enabled: false)
+        XCTAssertTrue(stopped)
+        XCTAssertFalse(model.isTogglingLidSleepPrevention)
+        XCTAssertEqual(model.toastMessage, "已关闭防合盖保护，恢复系统休眠")
+
+        let captured = actionLock.withLock { receivedActions }
+        XCTAssertEqual(captured, [.powerAssertionStart, .powerAssertionStop])
+
+        let missingClient = UdsDaemonControlClient(
+            socketPath: FileManager.default.temporaryDirectory
+                .appendingPathComponent("missing-\(UUID().uuidString.prefix(8)).sock")
+                .path,
+            timeoutMs: 100
+        )
+        let offlineModel = LocalInstrumentModel(daemonClient: missingClient)
+        let failed = await offlineModel.setLidSleepPreventionAsync(enabled: true)
+        XCTAssertFalse(failed)
+        XCTAssertFalse(offlineModel.isTogglingLidSleepPrevention)
+        XCTAssertTrue(offlineModel.toastMessage?.contains("无法连接") == true)
+    }
+
+    func testSelectSceneDoesNotOverrideActiveTheme() {
+        let model = PrivacyShieldModel()
+        model.activeTheme = .flutedGlass
+        model.selectScene(.dusk)
+        XCTAssertEqual(model.environment.scene, .dusk)
+        XCTAssertEqual(model.activeTheme, .flutedGlass)
+
+        model.activeTheme = .sheerSilk
+        model.selectScene(.rain)
+        XCTAssertEqual(model.environment.scene, .rain)
+        XCTAssertEqual(model.activeTheme, .sheerSilk)
     }
 }

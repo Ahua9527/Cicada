@@ -40,10 +40,20 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         model?.environment = ShieldEnvironment(.live, status: reason)
     }
 
-    private func begin() {
-        guard let model, !model.isEngaged, NSApp.isActive else { return }
+    /// 若用户已在引导页或系统设置中授予过定位权限，静默启动一次本地日照与天气获取（绝不触发系统弹窗）。
+    func beginIfAlreadyAuthorized() {
+        guard CLLocationManager().authorizationStatus == .authorizedAlways else { return }
+        begin(allowWhenEngaged: true)
+    }
+
+    private func begin(allowWhenEngaged: Bool = false) {
+        guard let model else { return }
+        let currentStatus = CLLocationManager().authorizationStatus
+        let isAuthorized = currentStatus == .authorizedAlways
+        if model.isEngaged && !(allowWhenEngaged && isAuthorized) { return }
+        if !NSApp.isActive && !isAuthorized { return }
         stop()
-        model.environment = ShieldEnvironment(.live, status: "等待定位许可")
+        model.environment = ShieldEnvironment(.live, status: isAuthorized ? "正在获取大致位置" : "等待定位许可")
         let manager = CLLocationManager()
         self.manager = manager
         manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
@@ -73,7 +83,7 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         guard let manager else { return }
         switch manager.authorizationStatus {
         case .authorizedAlways:
-            guard !requested, NSApp.isActive else { return }
+            guard !requested else { return }
             requested = true
             model?.environment.status = "正在获取大致位置"
             manager.requestLocation()

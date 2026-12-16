@@ -1,10 +1,8 @@
 name: CI
 
+# 自动 CI/CD 已关闭，仅保留手动触发入口。
 on:
-  pull_request:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 jobs:
   relay:

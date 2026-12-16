@@ -11,8 +11,12 @@ struct ShieldScenePicker: View {
             ForEach(ShieldScene.allCases.filter { offerLocation || $0 != .live }, id: \.self) { scene in
                 let selected = scene == model.environment.scene
                 Button {
-                    if !selected { model.selectScene(scene) }
-                    if scene == .dusk { model.activeTheme = .rainFog }
+                    if !selected {
+                        model.selectScene(scene)
+                        if scene == .live, offerLocation {
+                            model.onRequestWeather?()
+                        }
+                    }
                 } label: {
                     Text(scene == .dusk ? "雨后傍晚" : scene.title)
                         .font(.system(size: 12, weight: selected ? .semibold : .regular))
@@ -115,7 +119,12 @@ struct ShieldLightingOptions: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                ShieldScenePicker(model: model)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("窗外天光（三种材质共用）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ShieldScenePicker(model: model)
+                }
                 if model.environment.scene == .live {
                     LocalLightOptions(model: model, date: timeline.date)
                     if let weather = model.environment.currentWeather(at: timeline.date) {

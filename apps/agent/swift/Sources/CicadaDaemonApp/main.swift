@@ -35,6 +35,7 @@ final class DaemonRuntime {
     }
 
     func start() -> Int32 {
+        signal(SIGPIPE, SIG_IGN)
         guard acquireInstanceLock() else {
             Logger.info("Daemon", "cicada-agent already running (lock held), exiting duplicate instance")
             return 0
@@ -188,7 +189,8 @@ final class DaemonRuntime {
                         )
                     }
                 case .powerAssertionStart:
-                    let result = relayService.executeLocalCommand(RemoteCommand.workSessionStart.rawValue)
+                    let result = self.commandGateway?.execute(command: RemoteCommand.workSessionStart.rawValue)
+                        ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     return DaemonControlResponse(
                         ok: result.success,
                         code: result.success ? nil : "power_assertion_start_failed",
@@ -196,7 +198,10 @@ final class DaemonRuntime {
                         commandResult: result
                     )
                 case .powerAssertionStop:
-                    let result = relayService.executeLocalCommand(RemoteCommand.workSessionStop.rawValue)
+                    let result = self.commandGateway?.execute(
+                        command: RemoteCommand.workSessionStop.rawValue,
+                        params: ["disable_privacy_shield": false]
+                    ) ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     return DaemonControlResponse(
                         ok: result.success,
                         code: result.success ? nil : "power_assertion_stop_failed",
@@ -356,6 +361,7 @@ final class DaemonRuntime {
     }
 
     private func setupSignalHandlers() {
+        signal(SIGPIPE, SIG_IGN)
         signal(SIGINT, SIG_IGN)
         signal(SIGTERM, SIG_IGN)
 

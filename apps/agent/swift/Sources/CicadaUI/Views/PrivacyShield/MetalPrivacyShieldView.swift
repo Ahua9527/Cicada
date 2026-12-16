@@ -728,7 +728,15 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
     private let recondenseDuration: Float = 4.2
     private var wipeRemaining: Float = 0
     fileprivate var needsAnimation: Bool {
-        activeTheme != .flutedGlass && (!reduceMotion || (activeTheme == .rainFog && wipeRemaining > 0))
+        if reduceMotion {
+            return activeTheme == .rainFog && wipeRemaining > 0
+        }
+        if activeTheme != .flutedGlass {
+            return true
+        }
+        // 长虹玻璃在窗外有降水或实况天光变化时同样保持窗景动态，静止晴/夜则自动停帧省电。
+        let sky = CircadianAtmosphere.compute(slotOverride: solarSlot, environment: environment, elapsed: elapsedTime)
+        return sky.rain > 0.01 || sky.snowfall > 0 || sky.clouds > 0.25
     }
     private var pendingClearAllFog = true
     private var needsPrime = true

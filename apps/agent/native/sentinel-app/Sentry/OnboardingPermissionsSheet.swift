@@ -10,10 +10,71 @@ import AVFoundation
 import CicadaCore
 import CicadaUI
 import CoreImage.CIFilterBuiltins
+import CoreLocation
 import PermissionFlow
 import ServiceManagement
 import SwiftUI
 import SystemSettingsKit
+
+/// 引导页专用定位权限控制器：发起系统定位授权弹窗并实时同步权限状态，
+/// 授权通过后可立即预热隐私幕帘的本地日照与 Apple Weather 实况引擎。
+@MainActor
+private final class OnboardingLocationPermissionController: NSObject, ObservableObject, @preconcurrency CLLocationManagerDelegate {
+    @Published private(set) var authorizationStatus: CLAuthorizationStatus
+    var onAuthorized: (() -> Void)?
+
+    private let manager = CLLocationManager()
+    private var didNotifyAuthorized = false
+
+    override init() {
+        let initial = manager.authorizationStatus
+        self.authorizationStatus = initial
+        self.didNotifyAuthorized = (initial == .authorizedAlways)
+        super.init()
+        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        manager.delegate = self
+    }
+
+    var isAuthorized: Bool {
+        authorizationStatus == .authorizedAlways
+    }
+
+    func refreshStatus() {
+        let current = manager.authorizationStatus
+        if authorizationStatus != current {
+            authorizationStatus = current
+        }
+        if isAuthorized, !didNotifyAuthorized {
+            didNotifyAuthorized = true
+            onAuthorized?()
+        }
+    }
+
+    func requestAuthorization() {
+        NSApp.activate(ignoringOtherApps: true)
+        authorizationStatus = manager.authorizationStatus
+        if authorizationStatus == .notDetermined {
+            manager.requestWhenInUseAuthorization()
+        } else if isAuthorized, !didNotifyAuthorized {
+            didNotifyAuthorized = true
+            onAuthorized?()
+        }
+    }
+
+    func openSystemSettings() {
+        SystemSettings.open(.privacy(anchor: .privacyLocationServices))
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        authorizationStatus = manager.authorizationStatus
+        if isAuthorized, !didNotifyAuthorized {
+            didNotifyAuthorized = true
+            onAuthorized?()
+        } else if !isAuthorized {
+            didNotifyAuthorized = false
+        }
+    }
+}
 
 private enum OnboardingStep: Int, CaseIterable, Identifiable {
     case welcome = 0
@@ -51,6 +112,7 @@ struct OnboardingPermissionsSheet: View {
     @State private var copiedFallbackCmd = false
     @State private var sleepToggleEnabled = true
     @State private var sentryToggleEnabled = true
+    @StateObject private var locationPermission = OnboardingLocationPermissionController()
 
     init(appModel: AppModel, onClose: @escaping () -> Void) {
         self.appModel = appModel
@@ -122,6 +184,11 @@ struct OnboardingPermissionsSheet: View {
             }
         }
         .frame(width: 920, height: 600)
+        .onAppear {
+            locationPermission.onAuthorized = { [weak appModel] in
+                appModel?.privacyShield.onRequestWeather?()
+            }
+        }
         .task {
             await refreshAllStatuses()
             while !Task.isCancelled {
@@ -416,7 +483,9 @@ struct OnboardingPermissionsSheet: View {
                         width: 52,
                         height: 28
                     ) { enabled in
-                        _ = localInstrument.setLidSleepPrevention(enabled: enabled)
+                        Task {
+                            _ = await localInstrument.setLidSleepPreventionAsync(enabled: enabled)
+                        }
                     }
                 } else {
                     Button {
@@ -429,11 +498,52 @@ struct OnboardingPermissionsSheet: View {
                     .disabled(isInstallingSleepHold)
                 }
             }
-            .padding(.vertical, 18)
+            .padding(.vertical, 14)
 
             Divider().opacity(0.6)
 
-            // Row 2: 摄像头异常抓拍权限（PermissionFlow）
+            // Row 2: 实况日照与天气定位权限（供隐私幕帘太阳高度角与 Apple Weather 使用）
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("实况日照与天气定位")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(inkPrimary)
+                    Text("用于隐私幕帘计算当地太阳角度并获取 Apple 天气，仅读取粗略位置且不保存坐标")
+                        .font(.system(size: 12))
+                        .foregroundStyle(inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 16)
+                if locationPermission.isAuthorized {
+                    readyBadge("已授权")
+                } else if locationPermission.authorizationStatus == .notDetermined {
+                    Button {
+                        locationPermission.requestAuthorization()
+                    } label: {
+                        Text("请求授权").padding(.horizontal, 16)
+                    }
+                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
+                } else {
+                    Button {
+                        locationPermission.openSystemSettings()
+                    } label: {
+                        Text("前往设置")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(inkPrimary)
+                            .padding(.horizontal, 14)
+                            .frame(height: 34)
+                            .background(canvasBg)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().strokeBorder(hairline, lineWidth: 1))
+                    }
+                    .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.95, hoverScale: 1.02))
+                }
+            }
+            .padding(.vertical, 14)
+
+            Divider().opacity(0.6)
+
+            // Row 3: 摄像头异常抓拍权限（PermissionFlow）
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("摄像头异常抓拍（可选）")
@@ -468,11 +578,11 @@ struct OnboardingPermissionsSheet: View {
                     .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.95, hoverScale: 1.02))
                 }
             }
-            .padding(.vertical, 18)
+            .padding(.vertical, 14)
 
             Divider().opacity(0.6)
 
-            // Row 3: 异常离席哨兵开关
+            // Row 4: 异常离席哨兵开关
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(hardware.barkTriggerTitle)
@@ -495,7 +605,7 @@ struct OnboardingPermissionsSheet: View {
                     appModel.config.sentry.sentryTriggersPowerEnabled = enabled
                 }
             }
-            .padding(.vertical, 18)
+            .padding(.vertical, 14)
 
             Spacer()
         }
@@ -707,7 +817,7 @@ struct OnboardingPermissionsSheet: View {
             switch outcome {
             case .enabled:
                 actionFeedback = "\(hardware.onboardingSleepTitle)守护已启用"
-                _ = localInstrument.setLidSleepPrevention(enabled: true)
+                _ = await localInstrument.setLidSleepPreventionAsync(enabled: true)
             case .requiresApproval:
                 actionFeedback = "请在系统设置「登录项与扩展」中允许 Cicada 防休眠守护"
                 SystemSettings.open(.loginItems)
@@ -731,6 +841,7 @@ struct OnboardingPermissionsSheet: View {
         agentSMStatus = SMAppService.agent(plistName: "com.cicada.agent.plist").status
         sleepHoldSMStatus = SMAppService.daemon(plistName: "com.cicada.sleephold.plist").status
         cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        locationPermission.refreshStatus()
 
         appModel.config.load()
         localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)

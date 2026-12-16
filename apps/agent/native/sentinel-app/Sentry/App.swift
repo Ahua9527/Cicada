@@ -48,6 +48,7 @@ struct CicadaApp: SwiftUI.App {
             }
         }
         .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 920, height: 600)
         .windowResizability(.contentMinSize)
 
         MenuBarExtra {
