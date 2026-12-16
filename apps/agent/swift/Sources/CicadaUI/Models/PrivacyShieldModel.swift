@@ -2,7 +2,7 @@ import Foundation
 
 /// Privacy Shield 三大物理光学材质主题。
 public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sendable {
-    /// 日照透光白纱（时区太阳光影 + 多相位风动 + 1:1 轻拉偷看）
+    /// 日照透光白纱（轻拉可看到内置窗景）
     case sheerSilk = "sheer_silk"
     /// 电致变色长虹玻璃（32pt 建筑柱面棱镜 + 通电波 + 0V 按压局部透视）
     case flutedGlass = "fluted_glass"
@@ -21,8 +21,8 @@ public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sen
 
     public var shortSubtitle: String {
         switch self {
-        case .sheerSilk: return "时区日照 · 风动轻拉"
-        case .flutedGlass: return "柱面折射 · 按压透视"
+        case .sheerSilk: return "风动光影 · 轻拉看景"
+        case .flutedGlass: return "柱面折射 · 按压看景"
         case .rainFog: return "指尖擦雾 · 4 秒复愈"
         }
     }
@@ -217,9 +217,16 @@ public final class PrivacyShieldModel: ObservableObject {
     @Published public private(set) var failedUnlockAttempts: Int = 0
     public let maxFailedUnlocksBeforeEscalation: Int
 
-    /// 后台活跃测试进度提示（用于状态胶囊与底部长虹焦散丝，不暴露代码细节）。
-    @Published public var activeTaskSummary: String = "后台任务运行中"
-    @Published public var activeTaskProgress: Double = 0.78
+    @Published public var environment = ShieldEnvironment(.clock)
+    public var supportsWeatherKit = false
+    public var onRequestWeather: (() -> Void)?
+    public var onStopWeather: (() -> Void)?
+
+    public func selectScene(_ scene: ShieldScene) {
+        onStopWeather?()
+        environment = ShieldEnvironment(scene)
+        clearWipes()
+    }
 
     /// 宿主挂载钩子：开启/关闭全屏无边框窗口。
     public var onEngageChanged: ((Bool) -> Void)?
@@ -250,6 +257,7 @@ public final class PrivacyShieldModel: ObservableObject {
 
     /// 解除 Privacy Shield。
     public func disengage() {
+        if environment.scene == .live { selectScene(.clock) }
         healTask?.cancel()
         healTask = nil
         wipePoints = []
@@ -262,7 +270,7 @@ public final class PrivacyShieldModel: ObservableObject {
 
     public func toggle() {
         if isEngaged {
-            disengage()
+            Task { await requestUnlock() }
         } else {
             engage()
         }
@@ -290,7 +298,7 @@ public final class PrivacyShieldModel: ObservableObject {
     public func requestUnlock() async {
         authErrorMessage = nil
         guard let authenticate = onAuthenticateUnlock else {
-            disengage()
+            authErrorMessage = "暂时无法验证身份，请使用系统锁屏"
             return
         }
         let ok = await authenticate()

@@ -61,7 +61,7 @@ if [ -d "$HELPERS_SOURCE_DIR" ]; then
   <string>Contents/Helpers/cicada-agent</string>
   <key>AssociatedBundleIdentifiers</key>
   <array>
-    <string>com.cicada.sentinel</string>
+    <string>com.ahua.cicada</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -86,7 +86,7 @@ EOF
   <string>Contents/Helpers/cicada-sleephold</string>
   <key>AssociatedBundleIdentifiers</key>
   <array>
-    <string>com.cicada.sentinel</string>
+    <string>com.ahua.cicada</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

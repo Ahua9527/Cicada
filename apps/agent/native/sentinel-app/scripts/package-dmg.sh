@@ -17,9 +17,9 @@ HELPERS=(cicada cicada-agent cicada-sleephold)
 IDENTITY="Apple Development"
 ENTITLEMENTS="$ROOT_DIR/Sentry/Sentry.entitlements"
 
-DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-$(security find-certificate -c 'Apple Development' -a -p 2>/dev/null | openssl x509 -noout -subject 2>/dev/null | sed -n 's/.*OU=\([^,]*\).*/\1/p' | head -1)}"
+DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-87F5LQP837}"
 if [ -z "$DEVELOPMENT_TEAM" ]; then
-  echo "❌ no Apple Development certificate found in keychain"
+  echo "❌ no Apple Development team configured"
   exit 1
 fi
 echo "[dmg] signing team: $DEVELOPMENT_TEAM"
@@ -38,6 +38,7 @@ xcodebuild \
   -configuration "$CONFIGURATION" \
   -destination "platform=macOS" \
   -derivedDataPath "$BUILD_DIR/DerivedData" \
+  -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
   CODE_SIGN_IDENTITY="$IDENTITY" \
   CODE_SIGNING_ALLOWED=YES \
@@ -54,7 +55,17 @@ for HELPER in "${HELPERS[@]}"; do
 done
 
 echo "[dmg] re-signing bundle after helper embedding..."
-codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$APP_PATH"
+SIGN_ID="${CICADA_SIGN_IDENTITY:-$(codesign -dvv "$APP_PATH" 2>&1 | sed -n 's/^Authority=\(.*\)$/\1/p' | head -1)}"
+if [ -n "$SIGN_ID" ]; then
+  SIGN_HASH="$(security find-identity -v -p codesigning | grep -F "\"$SIGN_ID\"" | awk '{print $2}' | head -1)"
+  SIGN_ID="${SIGN_HASH:-$SIGN_ID}"
+else
+  SIGN_ID="$IDENTITY"
+fi
+for HELPER in "${HELPERS[@]}"; do
+  codesign --force --options runtime --sign "$SIGN_ID" "$APP_PATH/Contents/Helpers/$HELPER"
+done
+codesign --force --options runtime --preserve-metadata=entitlements --sign "$SIGN_ID" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
 
 mkdir -p "$DMG_DIR"
