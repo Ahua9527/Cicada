@@ -54,6 +54,49 @@ for HELPER in "${HELPERS[@]}"; do
   chmod +x "$APP_PATH/Contents/Helpers/$HELPER"
 done
 
+echo "[dmg] embedding SMAppService plists..."
+mkdir -p "$APP_PATH/Contents/Library/LaunchAgents" "$APP_PATH/Contents/Library/LaunchDaemons"
+cat > "$APP_PATH/Contents/Library/LaunchAgents/com.cicada.agent.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.cicada.agent</string>
+  <key>BundleProgram</key>
+  <string>Contents/Helpers/cicada-agent</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.ahua.cicada</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+EOF
+cat > "$APP_PATH/Contents/Library/LaunchDaemons/com.cicada.sleephold.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.cicada.sleephold</string>
+  <key>BundleProgram</key>
+  <string>Contents/Helpers/cicada-sleephold</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.ahua.cicada</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
 echo "[dmg] re-signing bundle after helper embedding..."
 SIGN_ID="${CICADA_SIGN_IDENTITY:-$(codesign -dvv "$APP_PATH" 2>&1 | sed -n 's/^Authority=\(.*\)$/\1/p' | head -1)}"
 if [ -n "$SIGN_ID" ]; then

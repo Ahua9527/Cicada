@@ -222,7 +222,9 @@ public final class SentinelAppManager {
         let installed = fm.fileExists(atPath: paths.sentinelPlistPath)
             && fm.fileExists(atPath: executablePath(appPath: paths.sentinelAppPath))
         let listResult = runner.run("/bin/launchctl", args: ["list"], timeoutMs: 5_000)
-        let listed = listResult.code == 0 && listResult.stdout.contains(paths.sentinelLabel)
+        let listed = listResult.code == 0
+            && (listResult.stdout.contains(paths.sentinelLabel)
+                || listResult.stdout.contains("application.com.ahua.cicada."))
         let notifierSocketReady = isSocketReady(paths.notifierSocketPath)
         let sentinelSocketReady = isSocketReady(paths.sentinelSocketPath)
 

@@ -43,6 +43,7 @@ struct OnboardingPermissionsSheet: View {
     @State private var sleepHoldSMStatus: SMAppService.Status = .notFound
     @State private var cameraAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var isDaemonPortReachable = false
+    @State private var isSleepHoldSocketReady = false
     @State private var isInstallingAgent = false
     @State private var isInstallingSleepHold = false
     @State private var actionFeedback: String?
@@ -69,7 +70,7 @@ struct OnboardingPermissionsSheet: View {
     }
 
     private var isSleepHoldReady: Bool {
-        sleepHoldSMStatus == .enabled
+        sleepHoldSMStatus == .enabled || isSleepHoldSocketReady
     }
 
     var body: some View {
@@ -734,6 +735,29 @@ struct OnboardingPermissionsSheet: View {
             localInstrument.ensurePairingChallenge()
         }
         isDaemonPortReachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 18787))
+        isSleepHoldSocketReady = Self.probeUnixSocket(path: RuntimePaths.sleepHoldSocketPath)
+    }
+
+    private static func probeUnixSocket(path: String) -> Bool {
+        guard FileManager.default.fileExists(atPath: path) else { return false }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = path.utf8CString
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard bytes.count <= maxLen else { return false }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dst in
+                for i in 0 ..< bytes.count { dst[i] = bytes[i] }
+            }
+        }
+        return withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
     }
 
     private func probeDaemonHealth(port: Int) async -> Bool {
