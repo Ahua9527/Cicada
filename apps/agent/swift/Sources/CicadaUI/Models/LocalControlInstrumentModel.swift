@@ -118,6 +118,8 @@ public final class LocalInstrumentModel: ObservableObject {
     @Published public private(set) var activeLeaseRemainingSeconds: Int = 0
     /// 一次性操作反馈微提示。
     @Published public var toastMessage: String?
+    /// 防合盖/防休眠开关 IPC 正在执行中（防止主线程重入或连点并发）。
+    @Published public private(set) var isTogglingLidSleepPrevention: Bool = false
 
     private let policyStore: LocalPolicyStore?
     private let grantStore: ClientGrantStore?
@@ -363,16 +365,42 @@ public final class LocalInstrumentModel: ObservableObject {
         }
         do {
             let resp = enabled ? try daemonClient.powerAssertionStart() : try daemonClient.powerAssertionStop()
-            if resp.ok {
-                toastMessage = enabled ? "已开启防合盖防休眠保护" : "已关闭防合盖保护，恢复系统休眠"
-                return true
-            }
-            toastMessage = resp.error ?? "切换防合盖失败"
-            return false
+            return applyLidSleepPreventionResponse(resp, enabled: enabled)
         } catch {
             toastMessage = "无法连接 cicada-agent：\(error)"
             return false
         }
+    }
+
+    /// 异步切换防合盖/防休眠电源断言：将 UDS socket I/O 移出主线程，避免与 daemon 回调互锁或阻塞 UI 布局周期。
+    @discardableResult
+    public func setLidSleepPreventionAsync(enabled: Bool) async -> Bool {
+        guard !isTogglingLidSleepPrevention else { return false }
+        guard let daemonClient else {
+            toastMessage = "未连接到 cicada-agent 后台服务"
+            return false
+        }
+        isTogglingLidSleepPrevention = true
+        defer { isTogglingLidSleepPrevention = false }
+
+        do {
+            let resp = try await Task.detached(priority: .userInitiated) {
+                enabled ? try daemonClient.powerAssertionStart() : try daemonClient.powerAssertionStop()
+            }.value
+            return applyLidSleepPreventionResponse(resp, enabled: enabled)
+        } catch {
+            toastMessage = "无法连接 cicada-agent：\(error)"
+            return false
+        }
+    }
+
+    private func applyLidSleepPreventionResponse(_ resp: DaemonControlResponse, enabled: Bool) -> Bool {
+        if resp.ok {
+            toastMessage = enabled ? "已开启防合盖防休眠保护" : "已关闭防合盖保护，恢复系统休眠"
+            return true
+        }
+        toastMessage = resp.error ?? "切换防合盖失败"
+        return false
     }
 
     /// 批准一条等待确认的远程配对请求（支持按本机勾选的能力域最小权限签发）。

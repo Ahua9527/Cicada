@@ -383,41 +383,29 @@ struct PrivacyShieldSurface: View {
     }
 }
 
-/// 仅允许在幕帘内切换材质和样片。定位许可必须从未遮挡的控制中心主动申请。
+/// 仅允许在幕帘内切换材质和窗外天光。选中即生效，点击面板外部即可收起。
 struct PrivacyShieldThemeHubView: View {
     @ObservedObject var model: PrivacyShieldModel
     let isDark: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text("光学材质")
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(inkPrimary)
-                        Text("隐私幕帘")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3)
-                            .background(CicadaPalette.jadeMid.opacity(isDark ? 0.22 : 0.12))
-                            .clipShape(Capsule())
-                    }
-                    Text("轻拉、按压或擦雾只会显露窗景。通过身份验证才能返回桌面。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(inkSecondary)
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text("光学材质")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(inkPrimary)
+                    Text("隐私幕帘")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(CicadaPalette.jadeMid.opacity(isDark ? 0.22 : 0.12))
+                        .clipShape(Capsule())
                 }
-                Spacer()
-                Button {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                        model.isThemeHubOpen = false
-                    }
-                } label: {
-                    Text("完成")
-                        .padding(.horizontal, 18)
-                }
-                .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
+                Text("选中即生效，轻点外部即可收起。轻拉、按压或擦雾只会显露窗景。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(inkSecondary)
             }
 
             HStack(spacing: 14) {
@@ -425,8 +413,12 @@ struct PrivacyShieldThemeHubView: View {
                     themeCard(theme)
                 }
             }
-            if model.environment.scene != .live {
-                ShieldScenePicker(model: model, offerLocation: false)
+
+            VStack(alignment: .leading, spacing: 7) {
+                Text("窗外天光（三种材质共用）")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(inkSecondary)
+                ShieldScenePicker(model: model, offerLocation: model.environment.scene == .live)
             }
         }
         .padding(22)

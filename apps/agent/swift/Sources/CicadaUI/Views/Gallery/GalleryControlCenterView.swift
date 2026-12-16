@@ -81,26 +81,25 @@ struct GalleryControlCenterView: View {
                 .padding(.bottom, 28)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-
+        }
+        .frame(minWidth: 880, maxWidth: .infinity, minHeight: 600, maxHeight: .infinity)
+        .overlay(alignment: .bottom) {
             if let toast = appModel.localInstrument.toastMessage, !toast.isEmpty {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(CicadaPalette.jadeAccent(isDark: isDark))
-                            .frame(width: 6, height: 6)
-                        Text(toast)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(isDark ? Color.black : Color.white)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .background(isDark ? Color.white : Color(white: 0.09))
-                    .clipShape(Capsule())
-                    .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
-                    .padding(.bottom, 18)
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(CicadaPalette.jadeAccent(isDark: isDark))
+                        .frame(width: 6, height: 6)
+                    Text(toast)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(isDark ? Color.black : Color.white)
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(isDark ? Color.white : Color(white: 0.09))
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+                .padding(.bottom, 18)
+                .transition(.opacity)
                 .allowsHitTesting(false)
                 .task(id: toast) {
                     try? await Task.sleep(nanoseconds: 2_800_000_000)
@@ -111,7 +110,8 @@ struct GalleryControlCenterView: View {
                     }
                 }
             }
-
+        }
+        .overlay {
             if showLockConfirmSheet {
                 SystemLockSlideConfirmModal(
                     isDark: isDark,
@@ -127,7 +127,6 @@ struct GalleryControlCenterView: View {
                 .transition(.opacity)
             }
         }
-        .frame(minWidth: 880, minHeight: 600)
         .sheet(isPresented: $showBarkSheet) {
             BarkNotificationConfigSheet(
                 config: config,
@@ -387,52 +386,61 @@ struct GalleryControlCenterView: View {
             VStack(spacing: 16) {
                 awayModeSegmentedBar
 
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
-                    MicroBentoTile(
-                        title: hardware.sleepTileTitle,
-                        value: appModel.sleepHold.isActive ? hardware.sleepTileActiveSubtitle : "跟随系统",
-                        systemImage: hardware.isDesktop ? "bolt.shield" : "sunrise",
-                        isOn: appModel.sleepHold.isActive,
-                        isDark: isDark
-                    ) { newState in
-                        _ = appModel.localInstrument.setLidSleepPrevention(enabled: newState)
-                        Task { await appModel.sleepHold.refresh() }
-                    }
-
-                    MicroBentoTile(
-                        title: "异常守护",
-                        value: appModel.config.sentry.hasTriggerEnabled ? "监听中" : "已暂停",
-                        systemImage: "eye",
-                        isOn: appModel.config.sentry.hasTriggerEnabled,
-                        isDark: isDark
-                    ) { newState in
-                        if !hardware.isDesktop {
-                            appModel.config.sentry.sentryTriggersLidEnabled = newState
+                VStack(spacing: 14) {
+                    HStack(spacing: 14) {
+                        MicroBentoTile(
+                            title: hardware.sleepTileTitle,
+                            value: appModel.localInstrument.isTogglingLidSleepPrevention
+                                ? "切换中…"
+                                : (appModel.sleepHold.isActive ? hardware.sleepTileActiveSubtitle : "跟随系统"),
+                            systemImage: hardware.isDesktop ? "bolt.shield" : "sunrise",
+                            isOn: appModel.sleepHold.isActive,
+                            isDark: isDark,
+                            isBusy: appModel.localInstrument.isTogglingLidSleepPrevention
+                        ) { newState in
+                            Task {
+                                _ = await appModel.localInstrument.setLidSleepPreventionAsync(enabled: newState)
+                                await appModel.sleepHold.refresh()
+                            }
                         }
-                        appModel.config.sentry.sentryTriggersPowerEnabled = newState
-                        appModel.config.sentry.sentryTriggersInternetEnabled = newState
+
+                        MicroBentoTile(
+                            title: "异常守护",
+                            value: appModel.config.sentry.hasTriggerEnabled ? "监听中" : "已暂停",
+                            systemImage: "eye",
+                            isOn: appModel.config.sentry.hasTriggerEnabled,
+                            isDark: isDark
+                        ) { newState in
+                            if !hardware.isDesktop {
+                                appModel.config.sentry.sentryTriggersLidEnabled = newState
+                            }
+                            appModel.config.sentry.sentryTriggersPowerEnabled = newState
+                            appModel.config.sentry.sentryTriggersInternetEnabled = newState
+                        }
                     }
 
-                    MicroBentoTile(
-                        title: "swiftpm",
-                        value: appModel.localInstrument.swiftpmEnabled ? "已开放" : "未开放",
-                        systemImage: "terminal",
-                        isOn: appModel.localInstrument.swiftpmEnabled,
-                        isDark: isDark
-                    ) { newState in
-                        appModel.localInstrument.swiftpmEnabled = newState
-                        appModel.localInstrument.persistLocalPolicy()
-                    }
+                    HStack(spacing: 14) {
+                        MicroBentoTile(
+                            title: "swiftpm",
+                            value: appModel.localInstrument.swiftpmEnabled ? "已开放" : "未开放",
+                            systemImage: "terminal",
+                            isOn: appModel.localInstrument.swiftpmEnabled,
+                            isDark: isDark
+                        ) { newState in
+                            appModel.localInstrument.swiftpmEnabled = newState
+                            appModel.localInstrument.persistLocalPolicy()
+                        }
 
-                    MicroBentoTile(
-                        title: "xcodebuild",
-                        value: appModel.localInstrument.xcodebuildEnabled ? "白名单" : "已锁闭",
-                        systemImage: "display",
-                        isOn: appModel.localInstrument.xcodebuildEnabled,
-                        isDark: isDark
-                    ) { newState in
-                        appModel.localInstrument.xcodebuildEnabled = newState
-                        appModel.localInstrument.persistLocalPolicy()
+                        MicroBentoTile(
+                            title: "xcodebuild",
+                            value: appModel.localInstrument.xcodebuildEnabled ? "白名单" : "已锁闭",
+                            systemImage: "display",
+                            isOn: appModel.localInstrument.xcodebuildEnabled,
+                            isDark: isDark
+                        ) { newState in
+                            appModel.localInstrument.xcodebuildEnabled = newState
+                            appModel.localInstrument.persistLocalPolicy()
+                        }
                     }
                 }
                 .frame(maxHeight: .infinity)
@@ -1081,82 +1089,78 @@ private struct MicroBentoTile: View {
     let systemImage: String
     let isOn: Bool
     let isDark: Bool
+    var isBusy: Bool = false
     let onChange: (Bool) -> Void
 
     @State private var isHovered = false
-    @State private var isPressed = false
 
     var body: some View {
-        VStack(alignment: .leading) {
-            HStack(alignment: .center) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isOn ? CicadaPalette.jadeAccent(isDark: isDark) : Color.gray)
-                    .frame(width: 38, height: 38)
-                    .background(
-                        isOn
-                            ? CicadaPalette.jadeMid.opacity(isDark ? 0.18 : 0.11)
-                            : (isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.035))
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                Spacer()
-                CicadaFluidToggle(
-                    isOn: Binding(
-                        get: { isOn },
-                        set: { onChange($0) }
-                    ),
-                    isDark: isDark,
-                    width: 48,
-                    height: 26
-                )
-            }
-
-            Spacer()
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(isOn ? (isDark ? Color.white : Color(white: 0.07)) : Color.gray)
-                Text(value)
-                    .font(.system(size: 12))
-                    .foregroundStyle(isOn ? CicadaPalette.jadeAccent(isDark: isDark).opacity(0.90) : Color.gray)
-            }
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(
-            isOn
-                ? (isDark ? Color(red: 0.11, green: 0.12, blue: 0.15) : Color.white)
-                : (isDark ? Color(red: 0.07, green: 0.08, blue: 0.10) : Color(red: 0.955, green: 0.96, blue: 0.97))
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(
-                    isOn
-                        ? CicadaPalette.jadeMid.opacity(isDark ? 0.34 : 0.24)
-                        : (isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.045)),
-                    lineWidth: 1
-                )
-        )
-        .shadow(
-            color: isOn ? CicadaPalette.jadeDeep.opacity(isDark ? 0.22 : 0.08) : .clear,
-            radius: isHovered ? 16 : 12,
-            y: isHovered ? 7 : 5
-        )
-        .scaleEffect(isPressed ? 0.975 : (isHovered ? 1.012 : 1.0))
-        .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isHovered)
-        .animation(.spring(response: 0.22, dampingFraction: 0.65), value: isPressed)
-        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .onHover { isHovered = $0 }
-        .onTapGesture {
-            isPressed = true
+        Button {
+            guard !isBusy else { return }
             CicadaHaptics.tick()
             onChange(!isOn)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                isPressed = false
+        } label: {
+            VStack(alignment: .leading) {
+                HStack(alignment: .center) {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(isOn ? CicadaPalette.jadeAccent(isDark: isDark) : Color.gray)
+                        .frame(width: 38, height: 38)
+                        .background(
+                            isOn
+                                ? CicadaPalette.jadeMid.opacity(isDark ? 0.18 : 0.11)
+                                : (isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.035))
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    Spacer()
+                    CicadaFluidToggle(
+                        isOn: .constant(isOn),
+                        isDark: isDark,
+                        width: 48,
+                        height: 26
+                    )
+                    .allowsHitTesting(false)
+                }
+
+                Spacer()
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isOn ? (isDark ? Color.white : Color(white: 0.07)) : Color.gray)
+                    Text(value)
+                        .font(.system(size: 12))
+                        .foregroundStyle(isOn ? CicadaPalette.jadeAccent(isDark: isDark).opacity(0.90) : Color.gray)
+                }
             }
+            .padding(18)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .background(
+                isOn
+                    ? (isDark ? Color(red: 0.11, green: 0.12, blue: 0.15) : Color.white)
+                    : (isDark ? Color(red: 0.07, green: 0.08, blue: 0.10) : Color(red: 0.955, green: 0.96, blue: 0.97))
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(
+                        isOn
+                            ? CicadaPalette.jadeMid.opacity(isDark ? 0.34 : 0.24)
+                            : (isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.045)),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(
+                color: isOn ? CicadaPalette.jadeDeep.opacity(isDark ? 0.22 : 0.08) : .clear,
+                radius: isHovered ? 16 : 12,
+                y: isHovered ? 7 : 5
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         }
+        .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.975, hoverScale: 1.01, hapticEnabled: false))
+        .disabled(isBusy)
+        .opacity(isBusy ? 0.85 : 1.0)
+        .onHover { isHovered = $0 }
     }
 }
 

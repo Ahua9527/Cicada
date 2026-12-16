@@ -6,7 +6,11 @@
 //
 
 import AppKit
+import Darwin
 import Foundation
+
+// 防止任一 UDS/本地连接对端提前断开时触发默认 SIGPIPE 直接杀掉 GUI 进程。
+signal(SIGPIPE, SIG_IGN)
 
 let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 let isManagedLaunch = StartupRegistrationPolicy.isManagedLaunch(

@@ -28,6 +28,9 @@ final class PrivacyShieldWindowController {
         model.onEngageChanged = { [weak self] engaged in
             guard let self else { return }
             if engaged {
+                if model.environment.scene == .clock || (model.environment.scene == .live && model.environment.weather == nil) {
+                    self.weatherController?.beginIfAlreadyAuthorized()
+                }
                 self.presentAllScreens(model: model)
             } else {
                 self.dismissAllScreens()

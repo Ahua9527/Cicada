@@ -120,7 +120,10 @@ public enum DaemonControlError: Error, CustomStringConvertible {
     }
 }
 
-public final class UdsDaemonControlClient {
+/// `@unchecked Sendable`：实例字段 `socketPath`/`timeoutMs` 均为 `let` 不可变；
+/// `request(_:)` 每次调用新建独立 fd，POSIX socket 调用本身线程安全，
+/// 无实例可变状态，故可安全跨 `Task.detached` 逃逸。
+public final class UdsDaemonControlClient: @unchecked Sendable {
     private let socketPath: String
     private let timeoutMs: Int
 
@@ -222,6 +225,8 @@ public final class UdsDaemonControlClient {
         }
         defer { close(fd) }
 
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         var timeout = timeval(tv_sec: Int(timeoutMs / 1000), tv_usec: Int32(timeoutMs % 1000 * 1000))
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
