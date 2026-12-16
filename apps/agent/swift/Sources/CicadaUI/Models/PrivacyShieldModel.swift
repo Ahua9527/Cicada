@@ -21,8 +21,8 @@ public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sen
 
     public var shortSubtitle: String {
         switch self {
-        case .sheerSilk: return "风动光影 · 轻拉看景"
-        case .flutedGlass: return "柱面折射 · 按压看景"
+        case .sheerSilk: return "风动光影 · 轻拉透视"
+        case .flutedGlass: return "柱面折射 · 按压透视"
         case .rainFog: return "指尖擦雾 · 4 秒复愈"
         }
     }

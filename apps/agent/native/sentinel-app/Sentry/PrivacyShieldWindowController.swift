@@ -24,7 +24,9 @@ final class PrivacyShieldWindowController {
     func bind(to model: PrivacyShieldModel) {
         weatherController?.stop()
         boundModel = model
-        weatherController = ShieldWeatherController(model: model)
+        let controller = ShieldWeatherController(model: model)
+        weatherController = controller
+        controller.beginIfAlreadyAuthorized()
         model.onEngageChanged = { [weak self] engaged in
             guard let self else { return }
             if engaged {
@@ -80,8 +82,8 @@ final class PrivacyShieldWindowController {
             )
             window.isReleasedWhenClosed = false
             window.level = .screenSaver
-            window.isOpaque = true
-            window.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 1)
+            window.isOpaque = false
+            window.backgroundColor = .clear
             window.hasShadow = false
             window.ignoresMouseEvents = false
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]

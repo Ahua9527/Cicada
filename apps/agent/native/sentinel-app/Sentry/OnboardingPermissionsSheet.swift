@@ -849,9 +849,9 @@ struct OnboardingPermissionsSheet: View {
             localInstrument.ensurePairingChallenge()
         }
         isDaemonPortReachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 18787))
-        let sleepHoldSocketPath = RuntimePaths.sleepHoldSocketPath
+        let candidateSockets = [RuntimePaths.systemSleepHoldSocketPath, RuntimePaths.sleepHoldSocketPath]
         isSleepHoldSocketReady = await Task.detached(priority: .utility) {
-            Self.probeSleepHoldPing(path: sleepHoldSocketPath)
+            candidateSockets.contains { Self.probeSleepHoldPing(path: $0) }
         }.value
     }
 

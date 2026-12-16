@@ -21,12 +21,13 @@ struct GalleryControlCenterView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.daemonInstallCommand) private var daemonInstallCommand
     @Environment(\.launchDaemonInstaller) private var launchDaemonInstaller
+    @Environment(\.launchSleepHoldInstaller) private var launchSleepHoldInstaller
     @Environment(\.openSetupGuide) private var openSetupGuide
 
     private let hardware = MacHardwareProfile.current
 
     @State private var showLockConfirmSheet = false
-    @State private var showShieldLighting = false
+    @State private var isPreparingSleepGuard = false
     @State private var showBarkSheet = false
     @State private var showAdvancedSettingsSheet = false
     @State private var showMaintenanceSheet = false
@@ -213,17 +214,6 @@ struct GalleryControlCenterView: View {
                     .font(.system(size: 17, weight: .bold))
                     .tracking(-0.5)
                     .foregroundStyle(inkPrimary)
-                Button {
-                    showShieldLighting.toggle()
-                } label: {
-                    Label("幕帘光影", systemImage: "cloud.sun")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.plain)
-                .disabled(privacyShield.isEngaged)
-                .popover(isPresented: $showShieldLighting) {
-                    ShieldLightingOptions(model: privacyShield)
-                }
             }
             .frame(width: 210, alignment: .leading)
 
@@ -390,17 +380,14 @@ struct GalleryControlCenterView: View {
                     HStack(spacing: 14) {
                         MicroBentoTile(
                             title: hardware.sleepTileTitle,
-                            value: appModel.localInstrument.isTogglingLidSleepPrevention
-                                ? "切换中…"
-                                : (appModel.sleepHold.isActive ? hardware.sleepTileActiveSubtitle : "跟随系统"),
+                            value: sleepGuardSubtitle,
                             systemImage: hardware.isDesktop ? "bolt.shield" : "sunrise",
-                            isOn: appModel.sleepHold.isActive,
+                            isOn: isSleepGuardActive,
                             isDark: isDark,
-                            isBusy: appModel.localInstrument.isTogglingLidSleepPrevention
+                            isBusy: isPreparingSleepGuard || appModel.localInstrument.isTogglingLidSleepPrevention
                         ) { newState in
                             Task {
-                                _ = await appModel.localInstrument.setLidSleepPreventionAsync(enabled: newState)
-                                await appModel.sleepHold.refresh()
+                                await handleSleepGuardToggle(targetEnabled: newState)
                             }
                         }
 
@@ -1027,6 +1014,110 @@ struct GalleryControlCenterView: View {
             return "RTT · \(rtt)ms"
         }
         return relayConnected ? "已连接" : "未连接"
+    }
+
+    private var isSleepGuardActive: Bool {
+        if hardware.isDesktop {
+            return appModel.sleepHold.isActive || appModel.localInstrument.nativePowerAssertionActive
+        }
+        return appModel.sleepHold.isActive
+    }
+
+    private var sleepGuardSubtitle: String {
+        if isPreparingSleepGuard || appModel.localInstrument.isTogglingLidSleepPrevention {
+            return "切换中…"
+        }
+        if isSleepGuardActive {
+            return hardware.sleepTileActiveSubtitle
+        }
+        if !hardware.isDesktop && !appModel.isSleepHoldReady {
+            return "点击启用守护"
+        }
+        return "跟随系统"
+    }
+
+    /// 完整闭环处理「防合盖 / 防休眠」开关：
+    /// 1. 后台 `cicada-agent` 未启动时自动拉起；
+    /// 2. 笔记本开启防合盖时若 `cicada-sleephold` 守护未就绪，自动注册 `SMAppService.daemon` 并等待 socket 响应（需批准则自动跳转系统设置）；
+    /// 3. 真正开启/关闭断言并刷新 `sleepHold` 真实状态，绝不谎报成功。
+    @MainActor
+    private func handleSleepGuardToggle(targetEnabled: Bool) async {
+        guard !isPreparingSleepGuard else { return }
+        isPreparingSleepGuard = true
+        defer { isPreparingSleepGuard = false }
+
+        let requireSleepHold = !hardware.isDesktop
+
+        if targetEnabled {
+            if !appModel.localInstrument.isLocalDaemonReady, let launchDaemonInstaller {
+                let daemonOutcome = await Task.detached(priority: .userInitiated) {
+                    launchDaemonInstaller()
+                }.value
+                switch daemonOutcome {
+                case .enabled:
+                    for _ in 0 ..< 8 {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
+                        if appModel.localInstrument.isLocalDaemonReady { break }
+                    }
+                case .requiresApproval:
+                    appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许 Cicada 后台运行"
+                    return
+                case let .failed(reason):
+                    appModel.localInstrument.toastMessage = "无法启动 cicada-agent：\(reason)"
+                    return
+                }
+            }
+
+            if requireSleepHold {
+                await appModel.sleepHold.refresh()
+                if !appModel.isSleepHoldReady {
+                    guard let launchSleepHoldInstaller else {
+                        appModel.localInstrument.toastMessage = "防合盖守护未安装，请先在引导或维护页启用 SleepHold"
+                        return
+                    }
+                    let installOutcome = await Task.detached(priority: .userInitiated) {
+                        launchSleepHoldInstaller()
+                    }.value
+                    switch installOutcome {
+                    case .enabled:
+                        for _ in 0 ..< 10 {
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            if await appModel.sleepHold.refresh(), appModel.isSleepHoldReady {
+                                break
+                            }
+                        }
+                        if !appModel.isSleepHoldReady {
+                            appModel.localInstrument.toastMessage = "防合盖守护启动中，请稍候再试或在系统设置「登录项与扩展」确认已允许"
+                            return
+                        }
+                    case .requiresApproval:
+                        appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许 Cicada 后台守护，允许后再点一次开关"
+                        return
+                    case let .failed(reason):
+                        appModel.localInstrument.toastMessage = "启用防合盖守护失败：\(reason)"
+                        return
+                    }
+                }
+            }
+        }
+
+        let outcome = await appModel.localInstrument.toggleLidSleepPreventionAsync(
+            enabled: targetEnabled,
+            requireSleepHold: requireSleepHold
+        )
+        await appModel.sleepHold.refresh()
+
+        if targetEnabled, case .sleepHoldUnavailable = outcome, requireSleepHold {
+            if let launchSleepHoldInstaller {
+                let retryInstall = await Task.detached(priority: .userInitiated) {
+                    launchSleepHoldInstaller()
+                }.value
+                if case .requiresApproval = retryInstall {
+                    appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许 Cicada 后台守护，允许后再点一次开关"
+                }
+            }
+        }
     }
 
     private var shortRelayHost: String {

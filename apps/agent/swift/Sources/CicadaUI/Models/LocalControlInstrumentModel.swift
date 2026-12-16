@@ -83,6 +83,15 @@ private struct DaemonRuntimeFileSnapshot: Decodable {
     let publicKeyFingerprint: String?
 }
 
+/// 切换防合盖/防休眠开关的结构化结果，供 UI 准确区分真实生效与 SleepHold 守护未就绪。
+public enum LidSleepToggleOutcome: Equatable, Sendable {
+    case activated
+    case deactivated
+    case sleepHoldUnavailable(String)
+    case daemonUnavailable(String)
+    case failed(String)
+}
+
 /// macOS 本机画廊控制仪聚合状态（仅管理本机，严禁列举或控制其他 Mac）。
 @MainActor
 public final class LocalInstrumentModel: ObservableObject {
@@ -120,6 +129,8 @@ public final class LocalInstrumentModel: ObservableObject {
     @Published public var toastMessage: String?
     /// 防合盖/防休眠开关 IPC 正在执行中（防止主线程重入或连点并发）。
     @Published public private(set) var isTogglingLidSleepPrevention: Bool = false
+    /// 本机原生防空闲休眠断言是否活跃（台式机防休眠无需合盖守护即可独立生效）。
+    @Published public private(set) var nativePowerAssertionActive: Bool = false
 
     private let policyStore: LocalPolicyStore?
     private let grantStore: ClientGrantStore?
@@ -234,7 +245,11 @@ public final class LocalInstrumentModel: ObservableObject {
             }
 
             if let wsResp = try? daemonClient.workSessionStatus(), wsResp.ok {
-                activeLeaseRemainingSeconds = max(0, wsResp.workSessionRemainingSeconds ?? 0)
+                let remaining = max(0, wsResp.workSessionRemainingSeconds ?? 0)
+                activeLeaseRemainingSeconds = remaining
+                if remaining > 0 {
+                    nativePowerAssertionActive = true
+                }
             }
         } else {
             if let policyStore {
@@ -375,10 +390,23 @@ public final class LocalInstrumentModel: ObservableObject {
     /// 异步切换防合盖/防休眠电源断言：将 UDS socket I/O 移出主线程，避免与 daemon 回调互锁或阻塞 UI 布局周期。
     @discardableResult
     public func setLidSleepPreventionAsync(enabled: Bool) async -> Bool {
-        guard !isTogglingLidSleepPrevention else { return false }
-        guard let daemonClient else {
-            toastMessage = "未连接到 cicada-agent 后台服务"
+        let outcome = await toggleLidSleepPreventionAsync(enabled: enabled, requireSleepHold: false)
+        switch outcome {
+        case .activated, .deactivated:
+            return true
+        case .sleepHoldUnavailable, .daemonUnavailable, .failed:
             return false
+        }
+    }
+
+    /// 异步切换防合盖/防休眠，并在笔记本场景下严格核验 `sleep_hold_state`，绝不在 SleepHold 不可用时谎报开启成功。
+    @discardableResult
+    public func toggleLidSleepPreventionAsync(enabled: Bool, requireSleepHold: Bool) async -> LidSleepToggleOutcome {
+        guard !isTogglingLidSleepPrevention else { return .failed("正在切换中") }
+        guard let daemonClient else {
+            let msg = "未连接到 cicada-agent 后台服务"
+            toastMessage = msg
+            return .daemonUnavailable(msg)
         }
         isTogglingLidSleepPrevention = true
         defer { isTogglingLidSleepPrevention = false }
@@ -387,20 +415,49 @@ public final class LocalInstrumentModel: ObservableObject {
             let resp = try await Task.detached(priority: .userInitiated) {
                 enabled ? try daemonClient.powerAssertionStart() : try daemonClient.powerAssertionStop()
             }.value
-            return applyLidSleepPreventionResponse(resp, enabled: enabled)
+            return interpretLidSleepPreventionResponse(resp, enabled: enabled, requireSleepHold: requireSleepHold)
         } catch {
-            toastMessage = "无法连接 cicada-agent：\(error)"
-            return false
+            let msg = "无法连接 cicada-agent：\(error)"
+            toastMessage = msg
+            return .daemonUnavailable(msg)
         }
     }
 
     private func applyLidSleepPreventionResponse(_ resp: DaemonControlResponse, enabled: Bool) -> Bool {
-        if resp.ok {
-            toastMessage = enabled ? "已开启防合盖防休眠保护" : "已关闭防合盖保护，恢复系统休眠"
+        switch interpretLidSleepPreventionResponse(resp, enabled: enabled, requireSleepHold: false) {
+        case .activated, .deactivated:
             return true
+        case .sleepHoldUnavailable, .daemonUnavailable, .failed:
+            return false
         }
-        toastMessage = resp.error ?? "切换防合盖失败"
-        return false
+    }
+
+    private func interpretLidSleepPreventionResponse(
+        _ resp: DaemonControlResponse,
+        enabled: Bool,
+        requireSleepHold: Bool
+    ) -> LidSleepToggleOutcome {
+        guard resp.ok else {
+            let msg = resp.error ?? "切换防合盖失败"
+            toastMessage = msg
+            return .failed(msg)
+        }
+
+        if enabled {
+            nativePowerAssertionActive = true
+            let sleepHoldState = resp.commandResult?.data?["sleep_hold_state"]
+            if requireSleepHold && sleepHoldState == "unavailable" {
+                let detail = resp.commandResult?.data?["sleep_hold_error"] ?? "合盖防休眠守护未运行"
+                toastMessage = "防合盖守护未就绪（\(detail)）"
+                return .sleepHoldUnavailable(detail)
+            }
+            toastMessage = "已开启防合盖防休眠保护"
+            return .activated
+        }
+
+        nativePowerAssertionActive = false
+        toastMessage = "已关闭防合盖保护，恢复系统休眠"
+        return .deactivated
     }
 
     /// 批准一条等待确认的远程配对请求（支持按本机勾选的能力域最小权限签发）。

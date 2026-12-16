@@ -230,6 +230,36 @@ final class PrivacyShieldTests: XCTestCase {
         XCTAssertTrue(offlineModel.toastMessage?.contains("无法连接") == true)
     }
 
+    func testToggleLidSleepPreventionDetectsUnavailableSleepHoldOnLaptop() async throws {
+        let socketPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cicada-ui-sh-\(UUID().uuidString.prefix(8)).sock")
+            .path
+        let server = UdsDaemonControlServer(socketPath: socketPath)
+        try server.start { _ in
+            DaemonControlResponse(
+                ok: true,
+                commandResult: CommandExecutionResult(
+                    success: true,
+                    message: "已开启原生防休眠（合盖防休眠未激活：No such file or directory）",
+                    data: [
+                        "no_sleep_state": "started",
+                        "sleep_hold_state": "unavailable",
+                        "sleep_hold_error": "No such file or directory",
+                    ]
+                )
+            )
+        }
+        defer { server.stop() }
+
+        let model = LocalInstrumentModel(daemonClient: UdsDaemonControlClient(socketPath: socketPath, timeoutMs: 1000))
+        let laptopOutcome = await model.toggleLidSleepPreventionAsync(enabled: true, requireSleepHold: true)
+        XCTAssertEqual(laptopOutcome, .sleepHoldUnavailable("No such file or directory"))
+        XCTAssertTrue(model.nativePowerAssertionActive)
+
+        let desktopOutcome = await model.toggleLidSleepPreventionAsync(enabled: true, requireSleepHold: false)
+        XCTAssertEqual(desktopOutcome, .activated)
+    }
+
     func testSelectSceneDoesNotOverrideActiveTheme() {
         let model = PrivacyShieldModel()
         model.activeTheme = .flutedGlass

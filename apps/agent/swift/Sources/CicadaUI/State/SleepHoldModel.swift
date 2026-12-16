@@ -52,9 +52,10 @@ final class SleepHoldModel: ObservableObject {
         self.isInstalledProvider = isInstalled
     }
 
-    /// 已安装判定：兼容旧版 LaunchDaemon plist 与新版 SMAppService.daemon 系统级 socket。
+    /// 已安装判定：兼容新版 SMAppService.daemon 系统级 socket、用户级 socket 与旧版 LaunchDaemon plist。
     nonisolated static func defaultIsInstalled() -> Bool {
         FileManager.default.fileExists(atPath: RuntimePaths.systemSleepHoldSocketPath)
+            || FileManager.default.fileExists(atPath: RuntimePaths.sleepHoldSocketPath)
             || FileManager.default.fileExists(atPath: RuntimePaths.sleepHoldPlistPath)
     }
 
