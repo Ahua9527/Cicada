@@ -21,7 +21,7 @@ final class MetalAndHardwareTests: XCTestCase {
         XCTAssertTrue(studio.isDesktop)
         XCTAssertEqual(studio.assetName, "MacStudioCutout")
         XCTAssertEqual(studio.sleepTileTitle, "防休眠")
-        XCTAssertEqual(studio.onboardingSleepTitle, "熄屏持续运行")
+        XCTAssertEqual(studio.onboardingSleepTitle, "熄屏运行")
         XCTAssertEqual(studio.pairingModelTag, "mac_studio")
 
         let mini = MacHardwareProfile.classify(modelIdentifier: "Mac16,10", hasBuiltInBattery: false)

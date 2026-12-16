@@ -27,17 +27,17 @@ struct MaintenancePane: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
                 PaneHeader(
-                    title: String(localized: "维护", bundle: .module),
-                    subtitle: String(localized: "运行时路径、睡眠保持会话与诊断", bundle: .module),
+                    title: "系统维护",
+                    subtitle: "开机启动、本地文件与服务状态",
                     trailing: {
                         HelpButton { showHelp = true }
                             .popover(isPresented: $showHelp, arrowEdge: .top) { HelpSheet() }
                     }
                 )
 
-                Card(title: String(localized: "运行时", bundle: .module)) {
+                Card(title: "通用设置") {
                     VStack(spacing: 0) {
-                        SettingRow(title: String(localized: "登录时启动 Cicada", bundle: .module), desc: String(localized: "登录时自动启动应用和服务", bundle: .module)) {
+                        SettingRow(title: "开机启动", desc: "登录电脑时自动启动应用与服务") {
                             launchAtLoginToggle.makeView()
                         }
                         if let languageStore {
@@ -48,11 +48,11 @@ struct MaintenancePane: View {
                     }
                 }
 
-                Card(title: String(localized: "文件夹", bundle: .module)) {
+                Card(title: "本地文件") {
                     FolderGrid()
                 }
 
-                Card(title: String(localized: "SleepHold 状态", bundle: .module)) {
+                Card(title: "唤醒服务") {
                     SleepHoldCells(model: appModel.sleepHold)
                     Group {
                         if let d = appModel.sleepHold.diagnostic {
@@ -66,16 +66,16 @@ struct MaintenancePane: View {
                     if let recoveryAction = appModel.sleepHold.recoveryAction {
                         SettingRow(
                             title: recoveryAction == .install
-                                ? String(localized: "安装 SleepHold 服务", bundle: .module)
-                                : String(localized: "重新安装 SleepHold 服务", bundle: .module),
+                                ? "开启服务"
+                                : "修复服务",
                             desc: launchSleepHoldInstaller != nil
-                                ? String(localized: "通过 macOS 原生系统守护一键启用，无需打开终端。", bundle: .module)
+                                ? "一键开启后台唤醒服务，无需复杂操作"
                                 : (recoveryAction == .install
-                                    ? String(localized: "沙箱限制无法自动安装，请在终端执行命令：", bundle: .module)
-                                    : String(localized: "服务已安装但无响应，请在终端执行命令重装：", bundle: .module))
+                                    ? "复制下方命令在终端执行即可开启"
+                                    : "服务暂未响应，可在终端执行命令修复")
                         ) {
                             if let launchSleepHoldInstaller {
-                                Button(String(localized: "一键启用守护", bundle: .module)) {
+                                Button("一键开启") {
                                     let outcome = launchSleepHoldInstaller()
                                     switch outcome {
                                     case .enabled:
@@ -88,7 +88,7 @@ struct MaintenancePane: View {
                                 }
                                 .buttonStyle(PrimaryButtonStyle())
                             } else if let copyTextToPasteboard {
-                                Button(String(localized: "复制命令", bundle: .module)) {
+                                Button("复制命令") {
                                     copyTextToPasteboard(sleepHoldInstallCommand)
                                 }
                                 .buttonStyle(PrimaryButtonStyle())
@@ -109,8 +109,8 @@ struct MaintenancePane: View {
                     }
                 }
 
-                Card(title: String(localized: "诊断", bundle: .module)) {
-                    Button(String(localized: "运行启动检查", bundle: .module)) {
+                Card(title: "状态检查") {
+                    Button("立即检查") {
                         if let runStartupChecks {
                             runStartupChecks()
                         } else {
@@ -125,7 +125,7 @@ struct MaintenancePane: View {
                                 .id(d.motionKey)
                                 .transition(diagnosticTransition)
                         } else {
-                            Text(String(localized: "暂无诊断信息", bundle: .module))
+                            Text("当前一切正常")
                                 .font(.caption)
                                 .foregroundStyle(.cicadaTextTertiary)
                         }
@@ -156,8 +156,8 @@ private struct InterfaceLanguageRow: View {
 
     var body: some View {
         SettingRow(
-            title: String(localized: "界面语言", bundle: .module),
-            desc: String(localized: "应用显示语言", bundle: .module)
+            title: "界面语言",
+            desc: "切换应用显示语言"
         ) {
             Picker("", selection: $interfaceLanguage) {
                 Text(String(localized: "跟随系统", bundle: .module)).tag("auto")

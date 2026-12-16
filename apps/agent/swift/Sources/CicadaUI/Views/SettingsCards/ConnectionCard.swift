@@ -12,15 +12,15 @@ struct ConnectionCard: View {
     }
 
     var body: some View {
-        Card(title: String(localized: "连接", bundle: .module)) {
+        Card(title: "远程连接") {
             VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
                 CicadaTextField(
-                    title: String(localized: "Relay 地址", bundle: .module),
+                    title: "服务地址",
                     text: $model.draft.relayURL,
-                    hint: String(localized: "Cicada 中继服务地址，例如 https://relay.example.com", bundle: .module)
+                    hint: "填写远程连接地址，不在同网也能控制"
                 )
                 HStack {
-                    Button(String(localized: "保存", bundle: .module)) {
+                    Button("保存") {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             presentedSaveState = .saving
                         }
@@ -49,9 +49,9 @@ struct ConnectionCard: View {
 
     private var inlineMessage: (kind: InlineMessage.Kind, text: String)? {
         switch presentedSaveState {
-        case .ok:     return (.ok, String(localized: "配置已保存", bundle: .module))
+        case .ok:     return (.ok, "设置已保存")
         case .saving: return nil
-        case .err(let e): return (.err, String(localized: "保存失败：", bundle: .module) + e)
+        case .err(let e): return (.err, "保存未成功：" + e)
         case .idle:   return nil
         }
     }

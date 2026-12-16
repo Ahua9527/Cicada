@@ -39,7 +39,7 @@ public final class DeviceDetailViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = GalleryPalette.canvas
         navigationController?.setNavigationBarHidden(false, animated: true)
-        title = client.directory.device(for: deviceId)?.displayName ?? "Mac 控制"
+        title = client.directory.device(for: deviceId)?.displayName ?? "电脑控制"
         buildUI()
         syncState()
     }
@@ -116,26 +116,26 @@ public final class DeviceDetailViewController: UIViewController {
         let isDesktop = (formFactor == .macStudio || formFactor == .macMini)
         stackView.addArrangedSubview(
             makeToggleRow(
-                title: isDesktop ? "熄屏防休眠" : "防合盖休眠",
-                subtitle: isDesktop ? "熄屏后持续保持系统与远端服务活跃" : "通过 SleepHold 保持合盖运行构建与测试",
+                title: isDesktop ? "防休眠" : "防合盖",
+                subtitle: isDesktop ? "熄屏后继续运行任务，不断网" : "合盖后继续运行任务，不断网",
                 control: lidGuardSwitch
             )
         )
         stackView.addArrangedSubview(
             makeToggleRow(
-                title: "异常离席守护",
-                subtitle: "监测电源/异动触发警戒并同步推送 Bark 通知",
+                title: "离席守护",
+                subtitle: "锁屏后合盖、断电或断网即提醒",
                 control: sentrySwitch
             )
         )
 
-        stackView.addArrangedSubview(makeSectionHeader("Privacy Shield 物理光学材质"))
+        stackView.addArrangedSubview(makeSectionHeader("幕帘材质"))
         stackView.addArrangedSubview(shieldThemeSegment)
 
-        stackView.addArrangedSubview(makeSectionHeader("显示与 Headless Test"))
+        stackView.addArrangedSubview(makeSectionHeader("屏幕控制"))
 
         let displayRow = UIStackView(arrangedSubviews: [
-            makeActionButton(title: "唤醒屏幕", symbol: "sun.max") { [weak self] in
+            makeActionButton(title: "点亮屏幕", symbol: "sun.max") { [weak self] in
                 self?.triggerCommand("wake")
             },
             makeActionButton(title: "熄灭屏幕", symbol: "moon.zzz") { [weak self] in
@@ -147,11 +147,13 @@ public final class DeviceDetailViewController: UIViewController {
         displayRow.spacing = 12
         stackView.addArrangedSubview(displayRow)
 
+        stackView.addArrangedSubview(makeSectionHeader("远程测试"))
+
         let testRow = UIStackView(arrangedSubviews: [
-            makeActionButton(title: "swiftpm 测试", symbol: "terminal") { [weak self] in
+            makeActionButton(title: "快速测试", symbol: "terminal") { [weak self] in
                 self?.startHeadlessTest(profile: "swiftpm")
             },
-            makeActionButton(title: "xcodebuild", symbol: "hammer") { [weak self] in
+            makeActionButton(title: "完整测试", symbol: "hammer") { [weak self] in
                 self?.startHeadlessTest(profile: "xcodebuild")
             },
         ])
@@ -166,7 +168,7 @@ public final class DeviceDetailViewController: UIViewController {
 
         if pairingManager != nil {
             var revokeConfig = UIButton.Configuration.filled()
-            var attr = AttributedString("撤销此 Mac 授权")
+            var attr = AttributedString("移除设备")
             attr.font = .systemFont(ofSize: 14, weight: .semibold)
             revokeConfig.attributedTitle = attr
             revokeConfig.baseForegroundColor = GalleryPalette.crimson
@@ -206,12 +208,12 @@ public final class DeviceDetailViewController: UIViewController {
         icon.widthAnchor.constraint(equalToConstant: 24).isActive = true
 
         let titleLbl = UILabel()
-        titleLbl.text = "查看实时测试日志"
+        titleLbl.text = "运行日志"
         titleLbl.font = .systemFont(ofSize: 14.5, weight: .semibold)
         titleLbl.textColor = GalleryPalette.inkPrimary
 
         let subLbl = UILabel()
-        subLbl.text = "增量追踪 swiftpm / xcodebuild 构建输出"
+        subLbl.text = "实时查看远程测试进度与输出"
         subLbl.font = .systemFont(ofSize: 12)
         subLbl.textColor = GalleryPalette.inkSecondary
 
@@ -373,7 +375,8 @@ public final class DeviceDetailViewController: UIViewController {
 
     private func startHeadlessTest(profile: String) {
         let req = ControlCommandRequest(deviceId: deviceId, command: "test_run_start", params: ["profile": profile])
-        showBanner("正在启动 \(profile) 测试...", isError: false)
+        let testLabel = (profile == "xcodebuild") ? "完整测试" : "快速测试"
+        showBanner("正在启动\(testLabel)…", isError: false)
         Task { [weak self] in
             guard let self else { return }
             let res = await self.client.execute(req)
@@ -381,27 +384,26 @@ public final class DeviceDetailViewController: UIViewController {
                 switch res {
                 case let .success(output):
                     if output.response.ok, let sessionId = output.response.data?["test_session_id"] {
-                        self.showBanner("测试已启动：\(sessionId)", isError: false)
+                        self.showBanner("\(testLabel)已开始", isError: false)
                         self.presentLiveLogs(sessionId: sessionId)
                     } else {
-                        self.showBanner(output.response.error ?? output.response.message ?? "测试启动失败", isError: true)
+                        self.showBanner(output.response.error ?? output.response.message ?? "测试启动未成功", isError: true)
                     }
                 case let .failure(error):
-                    self.showBanner("无法启动测试：\(error.localizedChineseDescription)", isError: true)
+                    self.showBanner(error.localizedChineseDescription, isError: true)
                 }
             }
         }
     }
 
     private func confirmRevokeDevice() {
-        let name = client.directory.device(for: deviceId)?.displayName ?? deviceId
         let alert = UIAlertController(
-            title: "撤销 \(name) 授权？",
-            message: "将清除本地 Keychain 凭证并从工作台移除该设备，后续如需控制需重新扫码配对。",
+            title: "移除设备",
+            message: "移除后需重新扫码才能控制这台电脑。",
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        alert.addAction(UIAlertAction(title: "撤销", style: .destructive) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: "移除", style: .destructive) { [weak self] _ in
             guard let self else { return }
             self.client.routeSelector.invalidateStickyRoute(deviceId: self.deviceId)
             try? self.pairingManager?.revokeDevice(deviceId: self.deviceId)
@@ -424,14 +426,14 @@ public final class DeviceDetailViewController: UIViewController {
                 switch result {
                 case let .success(output):
                     if output.response.ok {
-                        self.showBanner(output.response.message ?? "指令已执行", isError: false)
+                        self.showBanner(output.response.message ?? "已完成", isError: false)
                     } else {
                         rollback?()
-                        self.showBanner(output.response.error ?? output.response.message ?? "指令被拒绝", isError: true)
+                        self.showBanner(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
                     }
                 case let .failure(error):
                     rollback?()
-                    self.showBanner("指令失败：\(error.localizedChineseDescription)", isError: true)
+                    self.showBanner(error.localizedChineseDescription, isError: true)
                 }
             }
         }
@@ -483,7 +485,7 @@ public final class PairingRadarSheetViewController: UIViewController {
     public override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = GalleryPalette.canvas
-        title = "添加并配对 Mac"
+        title = "添加电脑"
 
         let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -502,10 +504,10 @@ public final class PairingRadarSheetViewController: UIViewController {
         note.numberOfLines = 0
         note.font = .systemFont(ofSize: 13)
         note.textColor = GalleryPalette.inkSecondary
-        note.text = "自动发现附近局域网 Mac，绝不自动信任。可直接扫描 Mac 二维码，或点选下方已发现设备并输入 6 位一次性配对码。"
+        note.text = "扫描电脑二维码，或选择附近电脑输入配对码。"
         stack.addArrangedSubview(note)
 
-        let scanBtn = GalleryStyle.makePrimaryJadeButton(title: "扫描 Mac 配对二维码", symbol: "qrcode.viewfinder", height: 52) { [weak self] in
+        let scanBtn = GalleryStyle.makePrimaryJadeButton(title: "扫码连接", symbol: "qrcode.viewfinder", height: 52) { [weak self] in
             self?.presentQRScanner()
         }
         stack.addArrangedSubview(scanBtn)
@@ -525,7 +527,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         reloadDiscoveredList()
 
         var toggleAdvConfig = UIButton.Configuration.plain()
-        var advTitle = AttributedString("手动粘贴配对链接")
+        var advTitle = AttributedString("粘贴链接")
         advTitle.font = .systemFont(ofSize: 12.5, weight: .semibold)
         toggleAdvConfig.attributedTitle = advTitle
         toggleAdvConfig.baseForegroundColor = GalleryPalette.inkSecondary
@@ -556,7 +558,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         advancedContainer.addArrangedSubview(uriField)
 
         var btnConfig = UIButton.Configuration.filled()
-        var pairTitle = AttributedString("发起配对请求")
+        var pairTitle = AttributedString("连接电脑")
         pairTitle.font = .systemFont(ofSize: 14, weight: .semibold)
         btnConfig.attributedTitle = pairTitle
         btnConfig.cornerStyle = .large
@@ -598,7 +600,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         otpTargetLabel.textColor = GalleryPalette.inkPrimary
         otpTargetLabel.numberOfLines = 0
 
-        otpField.placeholder = "输入 6 位配对码"
+        otpField.placeholder = "6 位配对码"
         otpField.keyboardType = .numberPad
         otpField.textAlignment = .center
         otpField.font = .monospacedDigitSystemFont(ofSize: 24, weight: .bold)
@@ -608,7 +610,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         otpField.layer.cornerCurve = .continuous
         otpField.heightAnchor.constraint(equalToConstant: 52).isActive = true
 
-        let submitBtn = GalleryStyle.makePrimaryJadeButton(title: "发送配对码并等待 Mac 确认", height: 46) { [weak self] in
+        let submitBtn = GalleryStyle.makePrimaryJadeButton(title: "请求连接", height: 46) { [weak self] in
             self?.submitOTPForSelectedDevice()
         }
 
@@ -637,7 +639,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         guard !discovered.isEmpty else { return }
 
         let sectionTitle = UILabel()
-        sectionTitle.text = "附近局域网 Mac（点选输入 6 位码）"
+        sectionTitle.text = "附近电脑"
         sectionTitle.font = .systemFont(ofSize: 12.5, weight: .semibold)
         sectionTitle.textColor = GalleryPalette.inkSecondary
         discoveredStack.addArrangedSubview(sectionTitle)
@@ -654,12 +656,12 @@ public final class PairingRadarSheetViewController: UIViewController {
 
             let authorized = pairingManager.isAuthorized(deviceId: item.deviceId)
             let subLbl = UILabel()
-            subLbl.text = "局域网直连 · \(item.lanEndpoint.host ?? "LAN")"
+            subLbl.text = "同网直连 · \(item.lanEndpoint.host ?? "附近")"
             subLbl.font = .systemFont(ofSize: 12, weight: .medium)
             subLbl.textColor = GalleryPalette.inkSecondary
 
             let badge = UILabel()
-            badge.text = authorized ? "已授权" : "待配对"
+            badge.text = authorized ? "已连接" : "可配对"
             badge.font = .systemFont(ofSize: 11.5, weight: .semibold)
             badge.textColor = authorized ? GalleryPalette.jadeMid : GalleryPalette.inkSecondary
 
@@ -684,7 +686,7 @@ public final class PairingRadarSheetViewController: UIViewController {
             card.addAction(UIAction { [weak self] _ in
                 guard let self else { return }
                 self.selectedDiscoveredDevice = item
-                self.otpTargetLabel.text = "配对「\(item.displayName)」\n请输入 Mac 屏幕上的 6 位一次性短码"
+                self.otpTargetLabel.text = "输入「\(item.displayName)」上的 6 位配对码"
                 self.otpField.text = ""
                 UIView.animate(withDuration: 0.24) {
                     self.otpCard.isHidden = false
@@ -701,7 +703,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         guard let item = selectedDiscoveredDevice else { return }
         let digits = (otpField.text ?? "").filter(\.isNumber)
         guard digits.count == 6 else {
-            statusLabel.text = "请输入完整的 6 位数字配对码"
+            statusLabel.text = "请输入完整的 6 位配对码"
             statusLabel.textColor = GalleryPalette.crimson
             return
         }
@@ -732,7 +734,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         guard let text = uriField.text?.trimmingCharacters(in: .whitespacesAndNewlines),
               let pass = PairingPassPayload.parse(uri: text)
         else {
-            statusLabel.text = "无效的配对链接"
+            statusLabel.text = "配对链接无效，请重新扫码"
             statusLabel.textColor = GalleryPalette.crimson
             return
         }
@@ -741,7 +743,7 @@ public final class PairingRadarSheetViewController: UIViewController {
     }
 
     private func executePairing(pass: PairingPassPayload, fallbackEndpoint: URL?) {
-        statusLabel.text = "已提交至 \(pass.displayName)（配对码 \(pass.pairingCode)），等待 Mac 本机点击「确认授权」..."
+        statusLabel.text = "请在电脑上点击「允许连接」…"
         statusLabel.textColor = GalleryPalette.inkPrimary
 
         Task { @MainActor [weak self] in
@@ -751,13 +753,13 @@ public final class PairingRadarSheetViewController: UIViewController {
             }
             switch result {
             case let .success(record):
-                self.statusLabel.text = "已完成安全配对：\(record.displayName)"
+                self.statusLabel.text = "已连接 \(record.displayName)"
                 self.statusLabel.textColor = GalleryPalette.jadeMid
                 self.otpCard.isHidden = true
                 self.reloadDiscoveredList()
                 self.onPaired()
             case let .failure(error):
-                self.statusLabel.text = "配对未完成：\(error.localizedChineseDescription)"
+                self.statusLabel.text = error.localizedChineseDescription
                 self.statusLabel.textColor = GalleryPalette.crimson
             }
         }
@@ -800,7 +802,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
     public override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = GalleryPalette.canvas
-        title = "连接通道与远程转发"
+        title = "连接方式"
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.alwaysBounceVertical = true
@@ -817,14 +819,14 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         policy.numberOfLines = 0
         policy.font = .systemFont(ofSize: 13)
         policy.textColor = GalleryPalette.inkSecondary
-        policy.text = "优先使用局域网直连，离开同网后自动切换至 VPN 或自建转发通道，全程端到端身份校验。"
+        policy.text = "同网优先高速直连，外出自动切换远程连接。"
         stack.addArrangedSubview(policy)
 
         channelsStack.axis = .vertical
         channelsStack.spacing = 10
         stack.addArrangedSubview(channelsStack)
 
-        let reprobeBtn = GalleryStyle.makePrimaryJadeButton(title: "重新检测连接状态", symbol: "arrow.clockwise", height: 48) { [weak self] in
+        let reprobeBtn = GalleryStyle.makePrimaryJadeButton(title: "检测连接", symbol: "arrow.clockwise", height: 48) { [weak self] in
             self?.reprobeActiveDevice()
         }
         stack.addArrangedSubview(reprobeBtn)
@@ -839,7 +841,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             GalleryStyle.applyCardElevation(relayCard, cornerRadius: 20)
 
             let titleLbl = UILabel()
-            titleLbl.text = "外网自建 Relay 地址（离开局域网自动切换）"
+            titleLbl.text = "远程地址"
             titleLbl.font = .systemFont(ofSize: 13, weight: .semibold)
             titleLbl.textColor = GalleryPalette.inkPrimary
 
@@ -860,7 +862,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             relayField.leftViewMode = .always
             relayField.heightAnchor.constraint(equalToConstant: 42).isActive = true
 
-            let saveBtn = GalleryStyle.makePrimaryJadeButton(title: "保存 Relay 地址", height: 44) { [weak self] in
+            let saveBtn = GalleryStyle.makePrimaryJadeButton(title: "保存地址", height: 44) { [weak self] in
                 self?.saveRelayEndpoint()
             }
 
@@ -915,7 +917,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
 
     private func makeKeyboardAccessoryBar() -> UIToolbar {
         let bar = UIToolbar(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 44))
-        let dismissItem = UIBarButtonItem(title: "收起键盘", style: .plain, target: self, action: #selector(dismissKeyboard))
+        let dismissItem = UIBarButtonItem(title: "收起", style: .plain, target: self, action: #selector(dismissKeyboard))
         let flex = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
         let saveStyle: UIBarButtonItem.Style
         if #available(iOS 26.0, *) {
@@ -923,7 +925,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         } else {
             saveStyle = .done
         }
-        let saveItem = UIBarButtonItem(title: "保存 Relay 地址", style: saveStyle, target: self, action: #selector(saveRelayFromKeyboard))
+        let saveItem = UIBarButtonItem(title: "保存", style: saveStyle, target: self, action: #selector(saveRelayFromKeyboard))
         saveItem.tintColor = GalleryPalette.jadeMid
         bar.items = [dismissItem, flex, saveItem]
         bar.sizeToFit()
@@ -988,7 +990,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         channelsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         guard let device = client.directory.activeDevice else {
             let empty = UILabel()
-            empty.text = "尚未配对 Mac，配对后将自动展示可用通道状态。"
+            empty.text = "连接电脑后将显示可用连接方式。"
             empty.font = .systemFont(ofSize: 13)
             empty.textColor = GalleryPalette.inkSecondary
             empty.numberOfLines = 0
@@ -997,9 +999,9 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         }
 
         let channels: [(title: String, endpoint: String, active: Bool, rtt: String)] = [
-            ("LAN 局域网直连", device.lanEndpoint?.host ?? "未发现", device.activeRoute == .lan && device.isOnline, device.activeRoute == .lan ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
-            ("VPN 内网隧道", device.vpnEndpoint?.host ?? "未配置", device.activeRoute == .vpn && device.isOnline, device.activeRoute == .vpn ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
-            ("自建 Relay 中继", device.relayEndpoint?.host ?? "未配置", device.activeRoute == .relay && device.isOnline, device.activeRoute == .relay ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
+            ("同网直连", device.lanEndpoint?.host ?? "未发现", device.activeRoute == .lan && device.isOnline, device.activeRoute == .lan ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
+            ("专网直连", device.vpnEndpoint?.host ?? "未设置", device.activeRoute == .vpn && device.isOnline, device.activeRoute == .vpn ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
+            ("远程连接", device.relayEndpoint?.host ?? "未设置", device.activeRoute == .relay && device.isOnline, device.activeRoute == .relay ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
         ]
 
         for ch in channels {
@@ -1042,7 +1044,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         }
 
         let trustLabel = UILabel()
-        trustLabel.text = "已通过本机端到端身份校验，仅响应已授权 Mac"
+        trustLabel.text = "加密连接已开启，仅响应你的电脑"
         trustLabel.font = .systemFont(ofSize: 12, weight: .medium)
         trustLabel.textColor = GalleryPalette.jadeMid
         channelsStack.addArrangedSubview(trustLabel)
@@ -1050,7 +1052,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
 
     private func reprobeActiveDevice() {
         guard let device = client.directory.activeDevice else { return }
-        probeStatusLabel.text = "正在检测连接状态..."
+        probeStatusLabel.text = "正在检测连接…"
         probeStatusLabel.textColor = GalleryPalette.inkSecondary
         Task { [weak self] in
             guard let self else { return }
@@ -1058,10 +1060,10 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             await MainActor.run {
                 switch res {
                 case let .success(output):
-                    self.probeStatusLabel.text = "连接正常：\(output.route.channel.label) · \(output.route.latencyMs)ms"
+                    self.probeStatusLabel.text = "连接正常 · \(output.route.channel.label) \(output.route.latencyMs)ms"
                     self.probeStatusLabel.textColor = GalleryPalette.jadeMid
                 case let .failure(err):
-                    self.probeStatusLabel.text = "连接检测失败：\(err.localizedChineseDescription)"
+                    self.probeStatusLabel.text = err.localizedChineseDescription
                     self.probeStatusLabel.textColor = GalleryPalette.crimson
                 }
                 self.renderChannels()
@@ -1076,15 +1078,15 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         if raw.isEmpty {
             client.directory.update(deviceId: device.deviceId) { $0.relayEndpoint = nil }
             client.routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
-            probeStatusLabel.text = "已清除自建 Relay 地址"
+            probeStatusLabel.text = "已清除远程地址"
             probeStatusLabel.textColor = GalleryPalette.inkSecondary
         } else if let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
             client.directory.update(deviceId: device.deviceId) { $0.relayEndpoint = url }
             client.routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
-            probeStatusLabel.text = "已保存自建 Relay 地址：\(url.absoluteString)"
+            probeStatusLabel.text = "远程地址已保存"
             probeStatusLabel.textColor = GalleryPalette.jadeMid
         } else {
-            probeStatusLabel.text = "请输入合法的 https:// Relay 地址"
+            probeStatusLabel.text = "请输入有效的 https:// 地址"
             probeStatusLabel.textColor = GalleryPalette.crimson
             return
         }
@@ -1119,7 +1121,7 @@ public final class LiveLogSheetViewController: UIViewController {
     public override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = GalleryPalette.canvas
-        title = "Headless Test 实时日志"
+        title = "运行日志"
 
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             title: "复制",
@@ -1143,7 +1145,7 @@ public final class LiveLogSheetViewController: UIViewController {
         textView.layer.borderWidth = 1 / UIScreen.main.scale
         textView.layer.borderColor = GalleryPalette.hairline.cgColor
         textView.textContainerInset = UIEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
-        textView.text = "等待 Headless Test 会话输出（支持 swiftpm / xcodebuild 固定配置）...\n"
+        textView.text = "暂无测试输出，开始测试后在此实时显示。\n"
         view.addSubview(textView)
 
         actionButton.translatesAutoresizingMaskIntoConstraints = false
@@ -1204,16 +1206,16 @@ public final class LiveLogSheetViewController: UIViewController {
     private func refreshActionButton() {
         var config = UIButton.Configuration.filled()
         config.cornerStyle = .large
-        if let sid = testSessionId {
-            statusLabel.text = "会话 \(sid) · 拉取中"
-            var title = AttributedString("取消测试会话")
+        if testSessionId != nil {
+            statusLabel.text = "正在运行 · 实时同步中"
+            var title = AttributedString("停止测试")
             title.font = .systemFont(ofSize: 14.5, weight: .semibold)
             config.attributedTitle = title
             config.baseForegroundColor = GalleryPalette.crimson
             config.baseBackgroundColor = GalleryPalette.crimson.withAlphaComponent(0.12)
         } else {
-            statusLabel.text = "当前无运行中的测试会话"
-            var title = AttributedString("立即运行 swiftpm 测试")
+            statusLabel.text = "当前没有运行中的测试"
+            var title = AttributedString("快速测试")
             title.font = .systemFont(ofSize: 14.5, weight: .semibold)
             config.attributedTitle = title
             config.image = UIImage(systemName: "play.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
@@ -1226,7 +1228,7 @@ public final class LiveLogSheetViewController: UIViewController {
 
     @objc private func copyLogs() {
         UIPasteboard.general.string = textView.text
-        statusLabel.text = "已复制全部日志到剪贴板"
+        statusLabel.text = "已复制全部日志"
     }
 
     @objc private func handlePrimaryAction() {
@@ -1239,10 +1241,10 @@ public final class LiveLogSheetViewController: UIViewController {
 
     private func quickStartSwiftPM() {
         guard let deviceId = client.directory.activeDevice?.deviceId else {
-            statusLabel.text = "请先配对一台 Mac"
+            statusLabel.text = "请先添加电脑"
             return
         }
-        statusLabel.text = "正在启动 swiftpm 测试..."
+        statusLabel.text = "正在启动快速测试…"
         Task { @MainActor [weak self] in
             guard let self else { return }
             let res = await self.client.execute(ControlCommandRequest(deviceId: deviceId, command: "test_run_start", params: ["profile": "swiftpm"]))
@@ -1255,10 +1257,10 @@ public final class LiveLogSheetViewController: UIViewController {
                     self.refreshActionButton()
                     self.startPollingLogs()
                 } else {
-                    self.statusLabel.text = output.response.error ?? output.response.message ?? "启动失败"
+                    self.statusLabel.text = output.response.error ?? output.response.message ?? "测试启动未成功"
                 }
             case let .failure(err):
-                self.statusLabel.text = "启动失败：\(err.localizedChineseDescription)"
+                self.statusLabel.text = err.localizedChineseDescription
             }
         }
     }
@@ -1292,15 +1294,21 @@ public final class LiveLogSheetViewController: UIViewController {
                         self.textView.scrollRangeToVisible(bottom)
                     }
                     let state = output.response.data?["state"] ?? "running"
-                    self.statusLabel.text = "会话 \(sessionId) · \(state) · cursor \(self.cursor)"
+                    self.statusLabel.text = "正在运行 · 实时同步中"
                     if state == "passed" || state == "failed" || state == "cancelled" {
                         self.testSessionId = nil
                         self.refreshActionButton()
-                        self.statusLabel.text = "会话 \(sessionId) · 已结束（\(state)）"
+                        let endText: String
+                        switch state {
+                        case "passed": endText = "测试已通过"
+                        case "failed": endText = "测试未通过"
+                        default: endText = "测试已停止"
+                        }
+                        self.statusLabel.text = endText
                         return
                     }
                 case let .failure(error):
-                    self.statusLabel.text = "拉取中断：\(error.localizedChineseDescription)"
+                    self.statusLabel.text = error.localizedChineseDescription
                     return
                 }
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -1312,7 +1320,7 @@ public final class LiveLogSheetViewController: UIViewController {
         guard let sessionId = testSessionId,
               let deviceId = client.directory.activeDevice?.deviceId
         else { return }
-        statusLabel.text = "正在取消 · \(sessionId)..."
+        statusLabel.text = "正在停止测试…"
         Task { @MainActor [weak self] in
             guard let self else { return }
             let res = await self.client.execute(
@@ -1325,12 +1333,12 @@ public final class LiveLogSheetViewController: UIViewController {
             switch res {
             case let .success(output):
                 if output.response.ok {
-                    self.statusLabel.text = output.response.message ?? "已发送取消指令 · \(sessionId)"
+                    self.statusLabel.text = output.response.message ?? "测试已停止"
                 } else {
-                    self.statusLabel.text = output.response.error ?? output.response.message ?? "取消失败"
+                    self.statusLabel.text = output.response.error ?? output.response.message ?? "停止未成功"
                 }
             case let .failure(error):
-                self.statusLabel.text = "取消失败：\(error.localizedChineseDescription)"
+                self.statusLabel.text = error.localizedChineseDescription
             }
         }
     }

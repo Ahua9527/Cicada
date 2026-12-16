@@ -69,7 +69,7 @@ final class SleepHoldModel: ObservableObject {
             isActive = false
             serviceResponding = false
             cells = []
-            diagnostic = Diagnostic(level: .warn, message: String(localized: "SleepHold 服务未安装", bundle: .module))
+            diagnostic = Diagnostic(level: .warn, message: "唤醒服务尚未开启")
             return false
         }
         do {
@@ -80,7 +80,7 @@ final class SleepHoldModel: ObservableObject {
                 cells = []
                 diagnostic = Diagnostic(
                     level: .warn,
-                    message: resp.error ?? resp.message ?? String(localized: "sleephold 状态请求失败", bundle: .module)
+                    message: resp.error ?? resp.message ?? "读取唤醒状态未成功"
                 )
                 return false
             }
@@ -89,19 +89,19 @@ final class SleepHoldModel: ObservableObject {
             isActive = resp.status == .hold || activeSessions > 0
             cells = [
                 SleepHoldCellData(
-                    label: String(localized: "状态", bundle: .module),
-                    value: isActive ? String(localized: "活跃", bundle: .module) : String(localized: "空闲", bundle: .module),
+                    label: "服务状态",
+                    value: isActive ? "运行中" : "待命",
                     isMono: false,
                     ok: isActive
                 ),
                 SleepHoldCellData(
-                    label: String(localized: "电源", bundle: .module),
-                    value: resp.status?.rawValue ?? String(localized: "未知", bundle: .module),
+                    label: "休眠控制",
+                    value: resp.status == .hold ? "保持唤醒" : (resp.status == .canSleep ? "跟随系统" : "未知"),
                     isMono: false,
                     ok: resp.status == .hold
                 ),
                 SleepHoldCellData(
-                    label: String(localized: "活跃会话数", bundle: .module),
+                    label: "任务数量",
                     value: "\(activeSessions)",
                     isMono: true,
                     ok: activeSessions > 0
@@ -120,8 +120,7 @@ final class SleepHoldModel: ObservableObject {
             // “CicadaSystem.SleepHoldControlError 错误0” 这类带内部类型名的文案。
             diagnostic = Diagnostic(
                 level: .warn,
-                message: String(localized: "无法连接 sleephold 服务（可能未运行）", bundle: .module)
-                    + ": " + describe(error)
+                message: "唤醒服务暂未响应: " + describe(error)
             )
             return false
         }

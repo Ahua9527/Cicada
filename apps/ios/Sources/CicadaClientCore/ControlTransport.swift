@@ -63,15 +63,15 @@ public enum ControlTransportError: Error, Equatable {
     public var localizedChineseDescription: String {
         switch self {
         case .unauthorizedDevice:
-            return "设备未授权或令牌已失效，请重新扫码配对"
+            return "连接已失效，请重新扫码配对"
         case .noAvailableRoute:
-            return "无可用通道（请确认 Mac 在线且与手机在同一局域网，或已配置自建 Relay）"
+            return "无法连接，请确认电脑在线"
         case .agentUnavailable:
-            return "目标 Mac 离线（fail-fast，不排队）"
-        case let .networkFailure(msg):
-            return "网络异常：\(msg)"
+            return "电脑当前离线，请唤醒后再试"
+        case .networkFailure:
+            return "网络连接异常，请稍后重试"
         case .invalidResponse:
-            return "服务端响应格式异常"
+            return "电脑返回数据异常，请重试"
         }
     }
 }

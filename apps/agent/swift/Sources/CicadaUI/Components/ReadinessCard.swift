@@ -16,7 +16,7 @@ struct ReadinessCard: View {
                 .frame(width: DesignMetrics.progressRingSize, height: DesignMetrics.progressRingSize)
 
             VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s3) {
-                Text(String(localized: "就绪度", bundle: .module))
+                Text("保护状态")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.cicadaTextSecondary)
 
@@ -61,7 +61,7 @@ struct ProgressRing: View {
         .frame(width: size, height: size)
         .animation(.easeOut(duration: 0.5), value: progress)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(String(localized: "就绪度", bundle: .module))
+        .accessibilityLabel("保护状态")
         .accessibilityValue("\(Int(progress * 100))%")
     }
 

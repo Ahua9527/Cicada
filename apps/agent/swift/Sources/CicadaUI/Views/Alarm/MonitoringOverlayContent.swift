@@ -15,10 +15,10 @@ public struct MonitoringOverlayContent: View {
                         .fill(Color(red: 0.96, green: 0.52, blue: 0.14))
                         .frame(width: 6.5, height: 6.5)
                         .shadow(color: Color(red: 0.96, green: 0.52, blue: 0.14).opacity(0.8), radius: 5)
-                    Text("CICADA SENTRY · ARMED")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .tracking(1.4)
-                        .foregroundStyle(.white.opacity(0.62))
+                    Text("离席守护")
+                        .font(.system(size: 11, weight: .semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(.white.opacity(0.68))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -29,17 +29,17 @@ public struct MonitoringOverlayContent: View {
                 Spacer()
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Cicada 已激活", bundle: .module)
+                    Text("正在守护")
                         .font(.system(size: 28, weight: .heavy))
                         .tracking(-0.4)
                         .foregroundStyle(.white)
 
-                    Text("此 Mac 已联网并正在监控你的行为。", bundle: .module)
+                    Text("电脑已锁定，正在守护现场安全。")
                         .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(.white.opacity(0.72))
                 }
 
-                Text("合盖、断电或断网将即刻触发告警与录像", bundle: .module)
+                Text("合盖、断电或断网将立即报警")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.white.opacity(0.42))
                     .padding(.top, 8)

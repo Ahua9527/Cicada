@@ -134,7 +134,7 @@ public struct PrivacyShieldOverlayView: View {
                                     },
                                     onBiometryLockedOut: {
                                         passiveTouchIDArmed = false
-                                        model.authErrorMessage = "Touch ID 已锁定，轻点此处输入系统密码解锁"
+                                        model.authErrorMessage = "指纹已锁定，轻点此处输入密码"
                                     }
                                 )
                                 .frame(width: passiveTouchIDArmed ? 24 : 0, height: 24)
@@ -200,10 +200,10 @@ public struct PrivacyShieldOverlayView: View {
 
     private var unlockCapsuleText: String {
         if isUnlocking {
-            return "正在验证身份…"
+            return "正在验证…"
         }
         if passiveTouchIDArmed {
-            return "轻触 Touch ID 解锁 · 点按输入密码"
+            return "轻触指纹解锁，或点此输密码"
         }
         return model.activeTheme.unlockPrompt
     }
@@ -242,8 +242,8 @@ public struct PrivacyShieldOverlayView: View {
                 )
         }
         .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.90, hoverScale: 1.06))
-        .help("切换隐私幕帘光学材质")
-        .accessibilityLabel("切换主题")
+        .help("切换材质")
+        .accessibilityLabel("切换材质")
     }
 
     private func bottomRightActionOrbs(isDark: Bool) -> some View {
@@ -263,8 +263,8 @@ public struct PrivacyShieldOverlayView: View {
                         .shadow(color: .black.opacity(isDark ? 0.40 : 0.13), radius: 14, y: 6)
                 }
                 .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.90, hoverScale: 1.06))
-                .help("立即凝结复雾")
-                .accessibilityLabel("凝结复雾")
+                .help("恢复水雾")
+                .accessibilityLabel("恢复水雾")
                 .transition(.scale.combined(with: .opacity))
             }
 
@@ -281,8 +281,8 @@ public struct PrivacyShieldOverlayView: View {
                     .shadow(color: .black.opacity(isDark ? 0.40 : 0.13), radius: 14, y: 6)
             }
             .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.90, hoverScale: 1.06))
-            .help("升级为系统锁屏（⌘⌃Q）")
-            .accessibilityLabel("系统锁屏")
+            .help("立即锁屏")
+            .accessibilityLabel("立即锁屏")
         }
         .animation(.spring(response: 0.30, dampingFraction: 0.80), value: model.wipePoints.isEmpty)
     }
@@ -298,16 +298,16 @@ public struct PrivacyShieldOverlayView: View {
     private func statusCaption(atmosphere: CircadianAtmosphere, date: Date) -> String {
         if let weather = model.environment.currentWeather(at: date) {
             let temp = String(format: "%.0f°C", weather.celsius)
-            let cond = weather.kind == .dry ? "实况光影" : weather.kind.rawValue
+            let cond = weather.kind == .dry ? "晴好" : weather.kind.rawValue
             return "\(model.activeTheme.displayName) · \(cond) \(temp)"
         }
         switch model.activeTheme {
         case .sheerSilk:
-            return atmosphere.goldenFactor > 0.45 ? "日照白纱 · 实时暖光" : "日照白纱 · 全自动光影"
+            return atmosphere.goldenFactor > 0.45 ? "日照白纱 · 暖阳柔光" : "日照白纱 · 自然光影"
         case .flutedGlass:
-            return "长虹玻璃 · 柱面光学防窥"
+            return "长虹玻璃 · 屏幕防窥中"
         case .rainFog:
-            return model.wipePoints.isEmpty ? "擦雾雨窗 · 拖动擦开看桌" : "已擦开视窗 · 即将自动复雾"
+            return model.wipePoints.isEmpty ? "擦雾雨窗 · 滑动可临时看桌面" : "即将自动恢复水雾"
         }
     }
 
@@ -462,10 +462,10 @@ struct PrivacyShieldThemeHubView: View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text("光学材质")
+                    Text("幕帘材质")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(inkPrimary)
-                    Text("全自动光影")
+                    Text("自动光影")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
                         .padding(.horizontal, 9)
@@ -473,7 +473,7 @@ struct PrivacyShieldThemeHubView: View {
                         .background(CicadaPalette.jadeMid.opacity(isDark ? 0.22 : 0.12))
                         .clipShape(Capsule())
                 }
-                Text("选中即生效，轻点外部即可收起；底层实时透出本机窗口，通过身份验证返回桌面。")
+                Text("点选即切换，轻点空白处收起。")
                     .font(.system(size: 12))
                     .foregroundStyle(inkSecondary)
             }
@@ -839,7 +839,7 @@ final class PassiveTouchIDContainerView: NSView {
         // 延迟一个 runloop tick，确保 LAAuthenticationView 已完成窗口挂载与布局，避免回退为系统模态弹窗。
         DispatchQueue.main.async { [weak self] in
             guard let self, self.evaluationID == currentID, self.isEnabled, !self.isPaused else { return }
-            context.evaluatePolicy(policy, localizedReason: "解除 Cicada 隐私幕帘") { [weak self] success, error in
+            context.evaluatePolicy(policy, localizedReason: "解除屏幕防窥") { [weak self] success, error in
                 Task { @MainActor [weak self] in
                     guard let self, self.evaluationID == currentID else { return }
                     self.isEvaluating = false

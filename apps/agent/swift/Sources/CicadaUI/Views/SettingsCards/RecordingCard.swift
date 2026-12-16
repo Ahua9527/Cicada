@@ -18,9 +18,9 @@ struct RecordingCard: View {
     @State private var cameras: [CameraOption] = []
 
     var body: some View {
-        Card(title: String(localized: "录像", bundle: .module)) {
+        Card(title: "异常抓拍") {
             VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
-                SettingRow(title: String(localized: "启用录像", bundle: .module), desc: String(localized: "警戒触发时录制摄像头画面", bundle: .module)) {
+                SettingRow(title: "自动抓拍", desc: "检测到异常时录制现场画面") {
                     Toggle("", isOn: recordingEnabledBinding)
                         .labelsHidden()
                         .tint(.cicadaAccent)
@@ -59,21 +59,21 @@ struct RecordingCard: View {
         switch permissionPhase {
         case .checking:
             CameraPreviewPlaceholder(
-                title: String(localized: "正在检查相机权限", bundle: .module),
-                subtitle: String(localized: "正在读取系统相机访问状态", bundle: .module)
+                title: "检查权限",
+                subtitle: "正在读取相机权限状态"
             )
         case .requesting:
             CameraPreviewPlaceholder(
-                title: String(localized: "等待系统授权", bundle: .module),
-                subtitle: String(localized: "请在系统弹窗中选择允许或不允许", bundle: .module)
+                title: "等待允许",
+                subtitle: "请在系统弹窗中点击允许"
             )
         case .status(.notDetermined):
             CameraPreviewPlaceholder(
-                title: String(localized: "需要相机权限", bundle: .module),
-                subtitle: String(localized: "授权后警戒触发时才能录制画面", bundle: .module)
+                title: "需要相机",
+                subtitle: "允许使用相机后才能自动抓拍"
             ) {
                 if requestCameraPermission != nil {
-                    Button(String(localized: "请求相机权限", bundle: .module)) { requestPermission() }
+                    Button("开启相机") { requestPermission() }
                         .buttonStyle(.borderedProminent)
                         .tint(.cicadaAccent)
                 }
@@ -81,20 +81,18 @@ struct RecordingCard: View {
         case .status(.restricted), .status(.denied):
             CameraPreviewPlaceholder()
         case .status(.authorized):
-            // 实时预览是既定观察点（P4.2 评审确认的已知限制），授权后先给中性占位 +
-            // 设备选择器：多摄像头 Mac 可切换 sentryRecordingDevice，否则静默回退内置/默认。
             CameraPreviewPlaceholder(
-                title: String(localized: "相机已授权", bundle: .module),
-                subtitle: String(localized: "警戒触发时将自动录制画面", bundle: .module)
+                title: "相机就绪",
+                subtitle: "检测到异常时将自动录制画面"
             ) {
                 if cameras.count > 1 {
                     Picker(selection: $model.sentry.sentryRecordingDevice) {
-                        Text(String(localized: "默认", bundle: .module)).tag(String?.none)
+                        Text("默认").tag(String?.none)
                         ForEach(cameras) { camera in
                             Text(camera.name).tag(Optional(camera.id))
                         }
                     } label: {
-                        Text(String(localized: "录像设备", bundle: .module))
+                        Text("选择相机")
                     }
                     .pickerStyle(.menu)
                 } else {

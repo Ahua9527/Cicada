@@ -4,28 +4,28 @@ import SwiftUI
 struct HelpSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
-            Text(String(localized: "Cicada 是一款 macOS 安全防护工具，通过监控合盖、断网、断电等触发器，在异常发生时启动警戒并推送通知。", bundle: .module))
+            Text("离开时防窥保活，有人乱动立即提醒。")
                 .font(.subheadline)
                 .foregroundStyle(.cicadaTextSecondary)
 
             Divider()
 
-            HelpSection(title: String(localized: "可用触发器", bundle: .module), icon: "bolt.fill") {
+            HelpSection(title: "报警条件", icon: "bolt.fill") {
                 HelpNumberedList(items: [
-                    String(localized: "合上 Mac 盖子", bundle: .module),
-                    String(localized: "断开网络连接", bundle: .module),
-                    String(localized: "断开电源适配器", bundle: .module),
+                    "电脑被合上",
+                    "网络被断开",
+                    "电源被拔掉",
                 ])
             }
 
             Divider()
 
-            HelpSection(title: String(localized: "注意事项", bundle: .module), icon: "exclamationmark.triangle.fill") {
+            HelpSection(title: "使用提示", icon: "exclamationmark.triangle.fill") {
                 HelpBulletList(items: [
-                    String(localized: "至少启用一个触发器和一个通知方式才能激活警戒。", bundle: .module),
-                    String(localized: "合盖触发需要屏幕处于休眠状态才会响应。", bundle: .module),
-                    String(localized: "录像功能需要授予摄像头访问权限。", bundle: .module),
-                    String(localized: "Bark 推送需要正确配置 Endpoint 地址。", bundle: .module),
+                    "开启任一报警条件与通知后即可生效",
+                    "锁屏后才会启动离席异常检测",
+                    "异常抓拍需要先允许访问相机",
+                    "手机通知需要填写有效的推送地址",
                 ])
             }
         }

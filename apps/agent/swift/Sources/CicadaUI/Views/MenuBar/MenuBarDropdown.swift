@@ -47,16 +47,16 @@ public struct MenuBarDropdown: View {
                     .stroke(.cicadaBorderSubtle, lineWidth: 1)
             )
 
-            // 主操作：一键拉起 / 拉开 Privacy Shield（蝉翼翡翠青主按钮 + 微交互）
+            // 主操作：一键开启 / 解除隐私幕帘（蝉翼翡翠青主按钮 + 微交互）
             Button {
                 appModel.privacyShield.toggle()
             } label: {
-                Text(appModel.privacyShield.isEngaged ? "拉开\(appModel.privacyShield.activeTheme.displayName)" : "拉上\(appModel.privacyShield.activeTheme.displayName)")
+                Text(appModel.privacyShield.isEngaged ? "解除幕帘" : "开启幕帘")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 36, cornerRadius: 12))
 
-            // 哨兵熔岩琥珀操作：立即系统锁屏（⌘⌃Q）
+            // 立即锁屏（⌘⌃Q）
             Button {
                 appModel.privacyShield.disengage()
                 appModel.privacyShield.onEscalateToSystemLock?()
@@ -64,9 +64,12 @@ public struct MenuBarDropdown: View {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield")
                         .font(.system(size: 12.5, weight: .semibold))
-                    Text("立即系统锁屏（⌘⌃Q）")
+                    Text("立即锁屏")
                         .font(.system(size: 12.5, weight: .semibold))
                     Spacer()
+                    Text("⌘⌃Q")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .opacity(0.72)
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 34)
@@ -80,19 +83,19 @@ public struct MenuBarDropdown: View {
             }
             .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.01))
 
-            MenuBarButton(icon: "qrcode", title: "显示本机配对码…") {
+            MenuBarButton(icon: "qrcode", title: "设备配对") {
                 openSection(.maintenance)
             }
-            MenuBarButton(icon: "rectangle.split.2x1", title: String(localized: "打开控制中心", bundle: .module)) {
+            MenuBarButton(icon: "rectangle.split.2x1", title: "控制中心") {
                 openSection(.overview)
             }
-            MenuBarButton(icon: "slider.horizontal.3", title: String(localized: "设置…", bundle: .module)) {
+            MenuBarButton(icon: "wifi", title: "连接设置") {
                 openSection(.settings)
             }
 
             Divider()
 
-            MenuBarButton(icon: "arrow.right.square", title: String(localized: "退出 Cicada", bundle: .module), tint: .cicadaDanger) {
+            MenuBarButton(icon: "arrow.right.square", title: "退出应用", tint: .cicadaDanger) {
                 onQuit()
             }
         }
@@ -115,26 +118,26 @@ public struct MenuBarDropdown: View {
         if appModel.sentinels.state == .running || appModel.sentinels.state == .warning {
             return appModel.sentinels.state.title
         }
-        return appModel.privacyShield.isEngaged ? appModel.privacyShield.activeTheme.displayName : "常亮待命"
+        return appModel.privacyShield.isEngaged ? appModel.privacyShield.activeTheme.displayName : "保持常亮"
     }
 
     private var statusDetail: String {
         switch appModel.sentinels.state {
         case .running:
-            return String(localized: "监控活跃", bundle: .module)
+            return "正在守护"
         case .warning:
-            return appModel.sentinels.diagnostic?.message ?? String(localized: "检测到异常活动", bundle: .module)
+            return appModel.sentinels.diagnostic?.message ?? "发现异常活动"
         case .idle:
             if appModel.privacyShield.isEngaged {
-                return "幕帘防窥中"
+                return "屏幕防窥中"
             }
             if appModel.localInstrument.isRelayConnected {
                 if let rtt = appModel.localInstrument.relayRttMs {
-                    return "Relay \(rtt)ms"
+                    return "远程 \(rtt)ms"
                 }
-                return "Relay 在线"
+                return "远程已连"
             }
-            return appModel.localInstrument.bonjourEnabled ? "局域网待命" : "离线"
+            return appModel.localInstrument.bonjourEnabled ? "同网就绪" : "未连接"
         }
     }
 }

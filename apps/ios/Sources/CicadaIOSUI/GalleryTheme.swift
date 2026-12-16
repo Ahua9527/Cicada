@@ -617,7 +617,7 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
     private func configure() {
         isAccessibilityElement = true
         accessibilityTraits = .adjustable
-        accessibilityLabel = "工作会话租约滑块"
+        accessibilityLabel = "唤醒时长"
 
         trackView.isUserInteractionEnabled = false
         trackView.clipsToBounds = true

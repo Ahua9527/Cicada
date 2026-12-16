@@ -23,7 +23,7 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
     public override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        title = "扫描 Mac 配对二维码"
+        title = "扫码连接"
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             title: "取消",
             style: .plain,
@@ -54,7 +54,7 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
         view.addSubview(reticle)
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.text = "请对准 Mac「配对」页的二维码"
+        statusLabel.text = "对准电脑「配对」页上的二维码"
         statusLabel.font = .systemFont(ofSize: 13, weight: .medium)
         statusLabel.textColor = .white
         statusLabel.textAlignment = .center
@@ -84,12 +84,12 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
                     if granted {
                         self?.startCapturePipeline()
                     } else {
-                        self?.statusLabel.text = "未授予相机权限，请返回手动粘贴 cicada://pair 链接或前往设置开启相机。"
+                        self?.statusLabel.text = "请在系统设置中开启相机权限"
                     }
                 }
             }
         default:
-            statusLabel.text = "未授予相机权限，请返回手动粘贴 cicada://pair 链接或在系统设置中开启。"
+            statusLabel.text = "请在系统设置中开启相机权限"
         }
     }
 
@@ -98,13 +98,13 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input)
         else {
-            statusLabel.text = "当前设备无可用摄像头（如 Simulator），请返回粘贴 cicada://pair 链接。"
+            statusLabel.text = "当前设备无可用相机，请返回粘贴链接"
             return
         }
 
         let output = AVCaptureMetadataOutput()
         guard session.canAddOutput(output) else {
-            statusLabel.text = "无法初始化二维码识别通道，请返回粘贴配对链接。"
+            statusLabel.text = "相机暂不可用，请返回粘贴配对链接"
             return
         }
 

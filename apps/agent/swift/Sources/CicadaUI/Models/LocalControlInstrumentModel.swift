@@ -42,8 +42,8 @@ public struct AuthorizedClientRecord: Identifiable, Codable, Equatable, Sendable
         let hasShield = grant.allowedCommands.contains("privacy_shield_enable")
         var tags: [String] = []
         if hasShield { tags.append("隐私幕帘") }
-        if hasTest { tags.append("Headless Test") }
-        if tags.isEmpty { tags.append("\(grant.allowedCommands.count) 项指令") }
+        if hasTest { tags.append("远程测试") }
+        if tags.isEmpty { tags.append("基础控制") }
         tags.append("剩余 \(daysLeft) 天")
 
         return AuthorizedClientRecord(
@@ -71,8 +71,8 @@ public enum AwayProtectionMode: String, CaseIterable, Identifiable, Sendable {
     public var label: String {
         switch self {
         case .awake: return "常亮"
-        case .privacyShield: return "白纱幕帘"
-        case .systemLock: return "系统锁屏"
+        case .privacyShield: return "幕帘"
+        case .systemLock: return "锁屏"
         }
     }
 }
@@ -310,7 +310,7 @@ public final class LocalInstrumentModel: ObservableObject {
     public func updateTestWorkspacePath(_ path: String) {
         testWorkspacePath = path
         persistLocalPolicy()
-        toastMessage = "已切换测试仓库：\(shortTestWorkspaceName)"
+        toastMessage = "已切换目录：\(shortTestWorkspaceName)"
     }
 
     /// 根据租约滑块换算总分钟数（30 ~ 240 分钟）。
@@ -335,9 +335,9 @@ public final class LocalInstrumentModel: ObservableObject {
         persistLocalPolicy()
         if let resp = try? daemonClient?.workSessionStart(leaseMinutes: leaseMinutes), resp.ok {
             activeLeaseRemainingSeconds = max(0, resp.workSessionRemainingSeconds ?? leaseMinutes * 60)
-            toastMessage = "已刷新防休眠工作会话租约（\(formattedLeaseDuration)，到期自动释放）"
+            toastMessage = "将保持唤醒 \(formattedLeaseDuration)，到时自动恢复休眠"
         } else {
-            toastMessage = "已保存默认防休眠租约：\(formattedLeaseDuration)"
+            toastMessage = "已设为保持唤醒 \(formattedLeaseDuration)"
         }
     }
 
@@ -350,12 +350,12 @@ public final class LocalInstrumentModel: ObservableObject {
             pairingCode = code
             hasActiveDaemonChallenge = true
             localControlPort = resp.localControlPort ?? localControlPort
-            toastMessage = "已激活新的 6 位一次性配对码（3 分钟有效）"
+            toastMessage = "已生成新配对码，3 分钟内有效"
             return
         }
         hasActiveDaemonChallenge = false
         pairingCode = Self.generatePairingCode()
-        toastMessage = "未检测到 cicada-agent 后台服务，配对码尚未激活"
+        toastMessage = "后台服务未开启，请先开启服务"
     }
 
     /// 打开配对页时确保 daemon 中已有真实生效的一次性挑战，避免扫码遇到 403。
@@ -375,14 +375,14 @@ public final class LocalInstrumentModel: ObservableObject {
     @discardableResult
     public func setLidSleepPrevention(enabled: Bool) -> Bool {
         guard let daemonClient else {
-            toastMessage = "未连接到 cicada-agent 后台服务"
+            toastMessage = "后台服务未开启，请先开启服务"
             return false
         }
         do {
             let resp = enabled ? try daemonClient.powerAssertionStart() : try daemonClient.powerAssertionStop()
             return applyLidSleepPreventionResponse(resp, enabled: enabled)
         } catch {
-            toastMessage = "无法连接 cicada-agent：\(error)"
+            toastMessage = "无法连接后台服务，请稍后重试"
             return false
         }
     }
@@ -404,7 +404,7 @@ public final class LocalInstrumentModel: ObservableObject {
     public func toggleLidSleepPreventionAsync(enabled: Bool, requireSleepHold: Bool) async -> LidSleepToggleOutcome {
         guard !isTogglingLidSleepPrevention else { return .failed("正在切换中") }
         guard let daemonClient else {
-            let msg = "未连接到 cicada-agent 后台服务"
+            let msg = "后台服务未开启，请先开启服务"
             toastMessage = msg
             return .daemonUnavailable(msg)
         }
@@ -417,7 +417,7 @@ public final class LocalInstrumentModel: ObservableObject {
             }.value
             return interpretLidSleepPreventionResponse(resp, enabled: enabled, requireSleepHold: requireSleepHold)
         } catch {
-            let msg = "无法连接 cicada-agent：\(error)"
+            let msg = "无法连接后台服务，请稍后重试"
             toastMessage = msg
             return .daemonUnavailable(msg)
         }
@@ -447,8 +447,8 @@ public final class LocalInstrumentModel: ObservableObject {
             nativePowerAssertionActive = true
             let sleepHoldState = resp.commandResult?.data?["sleep_hold_state"]
             if requireSleepHold && sleepHoldState == "unavailable" {
-                let detail = resp.commandResult?.data?["sleep_hold_error"] ?? "合盖防休眠守护未运行"
-                toastMessage = "防合盖守护未就绪（\(detail)）"
+                let detail = resp.commandResult?.data?["sleep_hold_error"] ?? "唤醒服务未运行"
+                toastMessage = "请先允许后台服务后再开启防合盖"
                 return .sleepHoldUnavailable(detail)
             }
             toastMessage = "已开启防合盖防休眠保护"
@@ -469,14 +469,14 @@ public final class LocalInstrumentModel: ObservableObject {
             pendingPairingRequests.removeAll { $0.requestId == requestId }
             return
         }
-        toastMessage = "确认配对失败：请确认 cicada-agent 后台服务正在运行"
+        toastMessage = "连接失败，请确认后台服务已开启"
     }
 
     /// 拒绝一条等待确认的远程配对请求。
     public func rejectPendingPairing(requestId: String) {
         _ = try? daemonClient?.pairingReject(requestId: requestId)
         pendingPairingRequests.removeAll { $0.requestId == requestId }
-        toastMessage = "已拒绝该配对请求"
+        toastMessage = "已拒绝连接请求"
     }
 
     /// 撤销指定远程客户端对本机的访问授权（同步通知 daemon 与 Relay 立即失效）。
@@ -484,7 +484,7 @@ public final class LocalInstrumentModel: ObservableObject {
         let removedName = authorizedClients.first(where: { $0.id == id })?.name
         if let daemonClient, let resp = try? daemonClient.grantRevoke(grantId: id), resp.ok {
             authorizedClients.removeAll { $0.id == id }
-            toastMessage = removedName.map { "已撤销 \($0) 权限" } ?? "已撤销权限"
+            toastMessage = removedName.map { "已移除 \($0)" } ?? "已移除设备"
             return
         }
         if let grantStore {
@@ -492,7 +492,7 @@ public final class LocalInstrumentModel: ObservableObject {
         }
         if let removedName {
             authorizedClients.removeAll { $0.id == id }
-            toastMessage = "已撤销 \(removedName) 权限"
+            toastMessage = "已移除 \(removedName)"
         }
     }
 
@@ -500,7 +500,7 @@ public final class LocalInstrumentModel: ObservableObject {
     public func approveClient(_ record: AuthorizedClientRecord) {
         authorizedClients.removeAll { $0.id == record.id }
         authorizedClients.insert(record, at: 0)
-        toastMessage = "已授权 \(record.name)"
+        toastMessage = "已连接 \(record.name)"
     }
 
     /// 供二维码载荷编码的只读配对发现 URI（包含本机标识、一次性码、真实局域网 IP 与公钥指纹，不含私钥）。

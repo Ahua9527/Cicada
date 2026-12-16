@@ -108,13 +108,13 @@ public enum PairingError: Error, Equatable {
     public var localizedChineseDescription: String {
         switch self {
         case .invalidPairingURI:
-            return "配对链接无效，请重新扫码或核对 6 位数字码"
+            return "配对码无效，请重新扫码"
         case .fingerprintMismatch:
-            return "Mac 公钥指纹与二维码不匹配，已中止配对以防中间人攻击"
+            return "设备校验未通过，已停止连接"
         case .confirmationRejected:
-            return "配对未通过：请确认 6 位配对码未过期、Mac 与手机在同一网络，且在 Mac 窗口点击了「确认授权」"
+            return "连接未通过，请在电脑上点允许连接"
         case .storageFailed:
-            return "本地 Keychain 保存配对凭证失败，请重试"
+            return "保存连接信息失败，请重试"
         }
     }
 }

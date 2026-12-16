@@ -12,10 +12,10 @@ struct AlarmLeftPanel: View {
                     .fill(Color(red: 1.0, green: 0.32, blue: 0.28))
                     .frame(width: 7, height: 7)
                     .shadow(color: Color.red.opacity(0.9), radius: 6)
-                Text("CICADA SENTRY · ALARMING")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .tracking(1.3)
-                    .foregroundStyle(.white.opacity(0.88))
+                Text("异常警报")
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(.white.opacity(0.92))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
@@ -26,7 +26,7 @@ struct AlarmLeftPanel: View {
             Spacer()
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Cicada 警戒已触发", bundle: .module)
+                Text("发现异常")
                     .font(.system(size: 27, weight: .heavy))
                     .tracking(-0.4)
                     .foregroundStyle(.white)
@@ -37,7 +37,7 @@ struct AlarmLeftPanel: View {
                         .foregroundStyle(Color(red: 1.0, green: 0.86, blue: 0.78))
                 }
 
-                Text("此 Mac 已联网并正在监控你的行为。", bundle: .module)
+                Text("已记录本次异常并发送提醒。")
                     .font(.system(size: 13.5))
                     .foregroundStyle(.white.opacity(0.76))
             }
@@ -45,7 +45,7 @@ struct AlarmLeftPanel: View {
             .accessibilityLabel(alertSummary)
 
             Button(action: onStop) {
-                Label(String(localized: "停止警戒", bundle: .module), systemImage: "stop.fill")
+                Label("解除警报", systemImage: "stop.fill")
             }
             .buttonStyle(AlarmStopButtonStyle())
             .padding(.top, 10)
@@ -55,7 +55,7 @@ struct AlarmLeftPanel: View {
     }
 
     private var alertSummary: String {
-        let title = String(localized: "Cicada 警戒已触发", bundle: .module)
+        let title = "发现异常"
         return reason.isEmpty ? title : "\(title)：\(reason)"
     }
 }

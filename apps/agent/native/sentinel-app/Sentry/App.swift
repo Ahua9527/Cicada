@@ -28,21 +28,21 @@ struct CicadaApp: SwiftUI.App {
                 .keyboardShortcut(",", modifiers: [.command])
             }
             CommandMenu(String(localized: "Cicada")) {
-                Button(String(localized: "Open Control Center")) {
+                Button(String(localized: "Main Window")) {
                     _ = ControlCenterRouter.shared.open(.overview)
                 }
 
                 Divider()
 
-                Button(String(localized: "Overview")) {
+                Button(String(localized: "This Mac")) {
                     _ = ControlCenterRouter.shared.open(.overview)
                 }
 
-                Button(String(localized: "Settings")) {
+                Button(String(localized: "Connection")) {
                     _ = ControlCenterRouter.shared.open(.settings)
                 }
 
-                Button(String(localized: "Maintenance")) {
+                Button(String(localized: "Pairing")) {
                     _ = ControlCenterRouter.shared.open(.maintenance)
                 }
             }

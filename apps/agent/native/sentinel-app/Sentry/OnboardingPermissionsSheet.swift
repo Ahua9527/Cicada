@@ -151,24 +151,24 @@ struct OnboardingPermissionsSheet: View {
                     case .engine:
                         splitStage(
                             stepLabel: "01 / 03",
-                            title: "启动本机后台守护",
-                            subtitle: "注册 macOS 原生登录项后台服务，为局域网发现、配对签发与跨网远程控制提供低功耗常驻通道。"
+                            title: "后台服务",
+                            subtitle: "开机自动就绪，随时响应手机连接与保护。"
                         ) {
                             engineRightStage
                         }
                     case .protection:
                         splitStage(
                             stepLabel: "02 / 03",
-                            title: "授权与离席防护",
-                            subtitle: "按需开启 \(hardware.onboardingSleepTitle) 与异常守护权限，随时可在控制中心调整。"
+                            title: "离席保护",
+                            subtitle: "按需开启常用保护，随时可在主界面调整。"
                         ) {
                             protectionRightStage
                         }
                     case .pair:
                         splitStage(
                             stepLabel: "03 / 03",
-                            title: "连接你的 iPhone",
-                            subtitle: "打开 iPhone 端 Cicada 扫描右侧二维码或输入 6 位短码，所有指令均由本机 Keychain 零信任验签。"
+                            title: "配对手机",
+                            subtitle: "用手机端扫码或输入数字，即可远程控制。"
                         ) {
                             pairRightStage
                         }
@@ -242,7 +242,7 @@ struct OnboardingPermissionsSheet: View {
                 Button {
                     onClose()
                 } label: {
-                    Text(step == .pair ? "完成" : "稍后配置")
+                    Text(step == .pair ? "完成" : "稍后设置")
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(inkSecondary)
                         .padding(.horizontal, 12)
@@ -282,12 +282,12 @@ struct OnboardingPermissionsSheet: View {
             }
 
             VStack(spacing: 10) {
-                Text("把你的 \(hardware.displayName) 交给 Cicada")
+                Text("安心离席")
                     .font(.system(size: 28, weight: .bold))
                     .tracking(-0.7)
                     .foregroundStyle(inkPrimary)
 
-                Text("Metal 物理隐私幕帘、\(hardware.onboardingSleepTitle)与手机零信任远程控制，只需不到 1 分钟完成初始化。")
+                Text("遮挡屏幕、保持运行，离开座位也安心。")
                     .font(.system(size: 14))
                     .foregroundStyle(inkSecondary)
                     .multilineTextAlignment(.center)
@@ -357,7 +357,7 @@ struct OnboardingPermissionsSheet: View {
                         Text(hardware.displayName)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(inkPrimary)
-                        Text(hardware.isDesktop ? "已自动适配台式机防休眠策略" : "已自动适配笔记本合盖守护策略")
+                        Text(hardware.isDesktop ? "已适配台式机熄屏运行" : "已适配笔记本合盖运行")
                             .font(.system(size: 11))
                             .foregroundStyle(inkSecondary)
                     }
@@ -390,13 +390,13 @@ struct OnboardingPermissionsSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(isAgentReady ? "后台守护服务已运行" : "尚未启用后台守护")
+                    Text(isAgentReady ? "服务已开" : "服务未开")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(inkPrimary)
                     Text(
                         isAgentReady
-                            ? "本机控制端口 :\(localInstrument.localControlPort ?? 18787) 响应正常，可随时接收局域网与 Relay 指令。"
-                            : "点击下方按钮注册 macOS 原生后台代理（SMAppService），无需打开终端。"
+                            ? "后台运行正常，点击下一步继续。"
+                            : "一键开启后台服务，无需复杂配置。"
                     )
                     .font(.system(size: 12.5))
                     .foregroundStyle(inkSecondary)
@@ -410,7 +410,7 @@ struct OnboardingPermissionsSheet: View {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.seal.fill")
                         .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                    Text("cicada-agent 实时在线 · 已就绪，可点击右下角「下一步」继续")
+                    Text("已准备就绪，请点右下角「下一步」")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
                 }
@@ -425,7 +425,7 @@ struct OnboardingPermissionsSheet: View {
                             } else {
                                 Image(systemName: "bolt.fill").font(.system(size: 12, weight: .semibold))
                             }
-                            Text(agentSMStatus == .requiresApproval ? "前往系统设置允许" : "一键启用后台服务")
+                            Text(agentSMStatus == .requiresApproval ? "前往允许" : "开启服务")
                         }
                         .padding(.horizontal, 22)
                     }
@@ -436,9 +436,9 @@ struct OnboardingPermissionsSheet: View {
                         let copy = copyTextToPasteboard ?? MaintenanceHostInjections.copyTextToPasteboard
                         copy(daemonInstallCommand)
                         copiedFallbackCmd = true
-                        actionFeedback = "已复制终端备用安装命令到剪贴板"
+                        actionFeedback = "已复制备用命令"
                     } label: {
-                        Text(copiedFallbackCmd ? "已复制备用命令 ✓" : "复制终端命令")
+                        Text(copiedFallbackCmd ? "已复制 ✓" : "复制命令")
                             .padding(.horizontal, 16)
                     }
                     .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 42))
@@ -491,7 +491,7 @@ struct OnboardingPermissionsSheet: View {
                     Button {
                         enableSleepHoldService()
                     } label: {
-                        Text(isInstallingSleepHold ? "启用中…" : "一键启用")
+                        Text(isInstallingSleepHold ? "开启中…" : "一键开启")
                             .padding(.horizontal, 16)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
@@ -502,25 +502,25 @@ struct OnboardingPermissionsSheet: View {
 
             Divider().opacity(0.6)
 
-            // Row 2: 实况日照与天气定位权限（供隐私幕帘太阳高度角与 Apple Weather 使用）
+            // Row 2: 天气光影定位权限
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("实况日照与天气定位")
+                    Text("天气光影")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(inkPrimary)
-                    Text("用于隐私幕帘计算当地太阳角度并获取 Apple 天气，仅读取粗略位置且不保存坐标")
+                    Text("按所在地日照与天气自动变化幕帘光影")
                         .font(.system(size: 12))
                         .foregroundStyle(inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 16)
                 if locationPermission.isAuthorized {
-                    readyBadge("已授权")
+                    readyBadge("已开启")
                 } else if locationPermission.authorizationStatus == .notDetermined {
                     Button {
                         locationPermission.requestAuthorization()
                     } label: {
-                        Text("请求授权").padding(.horizontal, 16)
+                        Text("开启定位").padding(.horizontal, 16)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
                 } else {
@@ -543,25 +543,25 @@ struct OnboardingPermissionsSheet: View {
 
             Divider().opacity(0.6)
 
-            // Row 3: 摄像头异常抓拍权限（PermissionFlow）
+            // Row 3: 异常抓拍权限
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("摄像头异常抓拍（可选）")
+                    Text("异常抓拍")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(inkPrimary)
-                    Text("仅在哨兵模式检测到非法触碰或异常解锁时录存现场视频")
+                    Text("锁屏后有人乱动电脑时自动录制现场视频")
                         .font(.system(size: 12))
                         .foregroundStyle(inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 16)
                 if cameraAuthStatus == .authorized {
-                    readyBadge("已授权")
+                    readyBadge("已开启")
                 } else if cameraAuthStatus == .notDetermined {
                     Button {
                         requestCameraAccess()
                     } label: {
-                        Text("请求授权").padding(.horizontal, 16)
+                        Text("开启相机").padding(.horizontal, 16)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
                 } else {
@@ -582,13 +582,13 @@ struct OnboardingPermissionsSheet: View {
 
             Divider().opacity(0.6)
 
-            // Row 4: 异常离席哨兵开关
+            // Row 4: 离席守护开关
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(hardware.barkTriggerTitle)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(inkPrimary)
-                    Text("支持后续在控制中心绑定 Bark 推送实时触达 iPhone")
+                    Text(hardware.barkTriggerSubtitle)
                         .font(.system(size: 12))
                         .foregroundStyle(inkSecondary)
                 }
@@ -622,7 +622,7 @@ struct OnboardingPermissionsSheet: View {
     private var pairRightStage: some View {
         VStack(spacing: 16) {
             HStack {
-                Text("一次性配对票据")
+                Text("配对码")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Color(white: 0.65))
                 Spacer()
@@ -630,7 +630,7 @@ struct OnboardingPermissionsSheet: View {
                     Circle()
                         .fill(localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.emberBright)
                         .frame(width: 6, height: 6)
-                    Text(localInstrument.hasActiveDaemonChallenge ? "扫码即连" : "等待后台服务")
+                    Text(localInstrument.hasActiveDaemonChallenge ? "扫码连接" : "等待服务")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color(white: 0.68))
                 }
@@ -667,7 +667,7 @@ struct OnboardingPermissionsSheet: View {
                             .monospacedDigit()
                             .tracking(4)
                             .foregroundStyle(.white)
-                        Text(copiedPairCode ? "已复制 6 位配对码 ✓" : "点击复制短码 · 或直接用 iPhone 扫码")
+                        Text(copiedPairCode ? "已复制配对码 ✓" : "点击复制数字，或直接用手机扫码")
                             .font(.system(size: 11.5))
                             .foregroundStyle(Color(white: 0.62))
                     }
@@ -678,13 +678,13 @@ struct OnboardingPermissionsSheet: View {
                     Image(systemName: "qrcode")
                         .font(.system(size: 42, weight: .ultraLight))
                         .foregroundStyle(Color(white: 0.55))
-                    Text("请先在上一步启用后台服务以生成配对二维码")
+                    Text("请先开启后台服务以生成二维码")
                         .font(.system(size: 13))
                         .foregroundStyle(Color(white: 0.68))
                     Button {
                         enableAgentService()
                     } label: {
-                        Text("立即启用后台服务").padding(.horizontal, 18)
+                        Text("开启服务").padding(.horizontal, 18)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 36))
                 }
@@ -696,7 +696,7 @@ struct OnboardingPermissionsSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(CicadaPalette.jadeDarkBright)
-                    Text("已成功授权 \(localInstrument.authorizedClients.count) 台设备")
+                    Text("已连接 \(localInstrument.authorizedClients.count) 台设备")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.white)
                 }
@@ -753,7 +753,7 @@ struct OnboardingPermissionsSheet: View {
                     }
                 } label: {
                     HStack(spacing: 7) {
-                        Text(step == .pair ? "进入 Cicada 控制中心" : "下一步")
+                        Text(step == .pair ? "开始使用" : "下一步")
                         Image(systemName: step == .pair ? "checkmark" : "arrow.right")
                             .font(.system(size: 12, weight: .semibold))
                     }
@@ -785,7 +785,7 @@ struct OnboardingPermissionsSheet: View {
 
     private func enableAgentService() {
         isInstallingAgent = true
-        actionFeedback = "正在启动本机后台守护…"
+        actionFeedback = "正在开启后台服务…"
         let installer = launchDaemonInstaller ?? MaintenanceHostInjections.launchDaemonInstaller
         Task {
             let outcome = await Task.detached(priority: .userInitiated) {
@@ -793,12 +793,12 @@ struct OnboardingPermissionsSheet: View {
             }.value
             switch outcome {
             case .enabled:
-                actionFeedback = "后台守护已启用，正在同步本地控制端口…"
+                actionFeedback = "后台服务已开启"
             case .requiresApproval:
-                actionFeedback = "请在系统设置「登录项与扩展」中允许 Cicada 后台运行"
+                actionFeedback = "请在系统设置「登录项与扩展」中允许后台运行"
                 SystemSettings.open(.loginItems)
-            case let .failed(reason):
-                actionFeedback = "自动启用未完成（\(reason)），已支持使用终端备用命令"
+            case .failed:
+                actionFeedback = "开启未成功，可复制备用命令在终端执行"
             }
             try? await Task.sleep(nanoseconds: 800_000_000)
             await refreshAllStatuses()
@@ -808,7 +808,7 @@ struct OnboardingPermissionsSheet: View {
 
     private func enableSleepHoldService() {
         isInstallingSleepHold = true
-        actionFeedback = "正在启用\(hardware.onboardingSleepTitle)守护…"
+        actionFeedback = "正在开启\(hardware.onboardingSleepTitle)…"
         let installer = launchSleepHoldInstaller ?? MaintenanceHostInjections.launchSleepHoldInstaller
         Task {
             let outcome = await Task.detached(priority: .userInitiated) {
@@ -816,13 +816,13 @@ struct OnboardingPermissionsSheet: View {
             }.value
             switch outcome {
             case .enabled:
-                actionFeedback = "\(hardware.onboardingSleepTitle)守护已启用"
+                actionFeedback = "已开启\(hardware.onboardingSleepTitle)"
                 _ = await localInstrument.setLidSleepPreventionAsync(enabled: true)
             case .requiresApproval:
-                actionFeedback = "请在系统设置「登录项与扩展」中允许 Cicada 防休眠守护"
+                actionFeedback = "请在系统设置「登录项与扩展」中允许后台运行"
                 SystemSettings.open(.loginItems)
-            case let .failed(reason):
-                actionFeedback = "防休眠守护安装提示：\(reason)"
+            case .failed:
+                actionFeedback = "开启未成功，请稍后重试"
             }
             try? await Task.sleep(nanoseconds: 800_000_000)
             await refreshAllStatuses()

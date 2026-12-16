@@ -15,9 +15,9 @@ public enum NavSection: String, Hashable, CaseIterable, Identifiable {
 
     public var title: String {
         switch self {
-        case .overview: return String(localized: "概览", bundle: .module)
-        case .settings: return String(localized: "设置", bundle: .module)
-        case .maintenance: return String(localized: "维护", bundle: .module)
+        case .overview: return "本机"
+        case .settings: return "连接"
+        case .maintenance: return "配对"
         }
     }
 

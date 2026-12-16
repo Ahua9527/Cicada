@@ -32,29 +32,27 @@ enum SnapshotMapper {
         return [
             ReadinessItem(
                 key: "triggers",
-                label: String(localized: "触发器", bundle: .module),
+                label: "报警条件",
                 status: triggersOn ? .ok : .off,
-                valueText: triggersOn ? String(localized: "已启用", bundle: .module) : String(localized: "未启用", bundle: .module)
+                valueText: triggersOn ? "已开启" : "未开启"
             ),
             ReadinessItem(
                 key: "notifications",
-                label: String(localized: "通知", bundle: .module),
+                label: "手机通知",
                 status: notifOn ? .ok : .off,
-                valueText: notifOn ? String(localized: "已配置", bundle: .module) : String(localized: "未配置", bundle: .module)
+                valueText: notifOn ? "已设置" : "未设置"
             ),
             ReadinessItem(
                 key: "camera",
-                label: String(localized: "录像", bundle: .module),
+                label: "异常抓拍",
                 status: snap.recordingEnabled ? .ok : .off,
-                // recordingEnabled 是配置开关而非运行态：空闲/完成时也常为 true，
-                // 标「录制中」会谎称正在录制，故显示「已启用」。
-                valueText: snap.recordingEnabled ? String(localized: "已启用", bundle: .module) : String(localized: "关闭", bundle: .module)
+                valueText: snap.recordingEnabled ? "已开启" : "已关闭"
             ),
             ReadinessItem(
                 key: "activation",
-                label: String(localized: "睡眠保持", bundle: .module),
+                label: "保持唤醒",
                 status: snap.sleepHoldActive ? .ok : .warn,
-                valueText: snap.sleepHoldActive ? String(localized: "活跃", bundle: .module) : String(localized: "空闲", bundle: .module)
+                valueText: snap.sleepHoldActive ? "运行中" : "待命"
             ),
         ]
     }
