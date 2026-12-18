@@ -49,7 +49,7 @@ final class SentinelsModel: ObservableObject {
             readiness = []
             activeTriggerCount = 0
             state = .idle
-            diagnostic = Diagnostic(level: .warn, message: String(localized: "无法连接 sentinel", bundle: .module) + ": " + error.localizedDescription)
+            diagnostic = Diagnostic(level: .warn, message: "守护服务暂未响应: " + error.localizedDescription)
             return false
         }
     }

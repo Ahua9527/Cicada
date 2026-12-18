@@ -43,9 +43,9 @@
 		<string>_cicada._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>用于扫描 Mac 本机展示的 Cicada 一次性配对二维码</string>
+	<string>扫描电脑上的配对二维码以完成连接</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于在局域网内发现附近已开启 Bonjour 的 Mac 并优先通过局域网毫秒直连</string>
+	<string>发现同一网络下的电脑并高速直连</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

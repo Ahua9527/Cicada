@@ -5,22 +5,22 @@ struct AlertsCard: View {
     @ObservedObject var model: ConfigModel
 
     var body: some View {
-        Card(title: String(localized: "告警", bundle: .module)) {
+        Card(title: "异常通知") {
             VStack(alignment: .leading, spacing: 0) {
-                SettingRow(title: String(localized: "告警声音", bundle: .module), desc: String(localized: "警戒触发时播放提示音", bundle: .module)) {
+                SettingRow(title: "警报音效", desc: "检测到异常时播放警示音") {
                     Toggle("", isOn: $model.sentry.sentryAlarmsSoundsEnabled)
                         .labelsHidden()
                         .tint(.cicadaAccent)
                 }
-                SettingRow(title: String(localized: "Bark 推送", bundle: .module), desc: String(localized: "通过 Bark 服务推送警戒通知", bundle: .module)) {
+                SettingRow(title: "推送通知", desc: "检测到异常时发通知到手机") {
                     Toggle("", isOn: barkEnabledBinding)
                         .labelsHidden()
                         .tint(.cicadaAccent)
                 }
                 CicadaTextField(
-                    title: "Bark Endpoint",
+                    title: "推送地址",
                     text: $model.sentry.sentryNotificationConfigBark.endpoint,
-                    hint: String(localized: "输入 Bark 服务端地址，例如 https://api.day.app/xxx", bundle: .module)
+                    hint: "填写手机 Bark 推送地址，例如 https://api.day.app/xxx"
                 )
                 .padding(.top, DesignMetrics.Spacing.s3)
             }

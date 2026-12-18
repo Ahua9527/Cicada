@@ -21,17 +21,17 @@ public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sen
 
     public var shortSubtitle: String {
         switch self {
-        case .sheerSilk: return "风动光影 · 轻拉看景"
-        case .flutedGlass: return "柱面折射 · 按压看景"
-        case .rainFog: return "指尖擦雾 · 4 秒复愈"
+        case .sheerSilk: return "柔光遮挡，左右拖动可临时看桌面"
+        case .flutedGlass: return "竖纹模糊，按住屏幕可局部看桌面"
+        case .rainFog: return "水雾遮挡，滑动擦开后会自动复原"
         }
     }
 
     public var unlockPrompt: String {
         switch self {
-        case .sheerSilk: return "轻触 Touch ID 拉开幕帘"
-        case .flutedGlass: return "轻触 Touch ID 断电透亮"
-        case .rainFog: return "轻触 Touch ID 驱散水汽"
+        case .sheerSilk: return "轻触指纹即可解除幕帘"
+        case .flutedGlass: return "轻触指纹即可恢复清晰"
+        case .rainFog: return "轻触指纹即可散去水雾"
         }
     }
 }
@@ -289,8 +289,8 @@ public final class PrivacyShieldModel: ObservableObject {
             escalate()
         } else {
             let left = max(0, maxFailedUnlocksBeforeEscalation - failedUnlockAttempts)
-            let prefix = reason ?? "身份验证未通过"
-            authErrorMessage = "\(prefix)（剩余 \(left) 次尝试，超限将自动系统锁屏）"
+            let prefix = reason ?? "验证未通过"
+            authErrorMessage = "\(prefix)，还可试 \(left) 次"
         }
     }
 
@@ -298,7 +298,7 @@ public final class PrivacyShieldModel: ObservableObject {
     public func requestUnlock() async {
         authErrorMessage = nil
         guard let authenticate = onAuthenticateUnlock else {
-            authErrorMessage = "暂时无法验证身份，请使用系统锁屏"
+            authErrorMessage = "无法验证身份，请直接锁屏"
             return
         }
         let ok = await authenticate()

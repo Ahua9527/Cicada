@@ -95,7 +95,7 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
         addSubview(lockIconView)
 
         for label in [promptEmberLabel, promptWhiteLabel] {
-            label.text = "滑动确认立即锁屏"
+            label.text = "滑动锁屏"
             label.font = .systemFont(ofSize: 13.5, weight: .semibold)
             label.textAlignment = .center
             label.isUserInteractionEnabled = false

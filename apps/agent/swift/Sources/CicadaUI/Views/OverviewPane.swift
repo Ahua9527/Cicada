@@ -10,8 +10,8 @@ struct OverviewPane: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s5) {
                 PaneHeader(
-                    title: String(localized: "Cicada 控制中心", bundle: .module),
-                    subtitle: String(localized: "状态、控制与配置的统一入口", bundle: .module),
+                    title: "控制中心",
+                    subtitle: "查看守护状态与常用保护项",
                     trailing: {
                         HelpButton { showHelp = true }
                             .popover(isPresented: $showHelp, arrowEdge: .top) { HelpSheet() }

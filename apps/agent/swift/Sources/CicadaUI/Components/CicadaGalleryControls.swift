@@ -1013,7 +1013,7 @@ public struct CicadaSlideToLock: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
-        prompt: String = "滑动确认进入系统锁屏",
+        prompt: String = "滑动锁屏",
         isDark: Bool,
         height: CGFloat = 50,
         onConfirmed: @escaping () -> Void

@@ -45,9 +45,9 @@ public enum RouteChannel: String, Codable, CaseIterable, Sendable, Comparable {
 
     public var label: String {
         switch self {
-        case .lan: return "LAN 直连"
-        case .vpn: return "VPN 内网"
-        case .relay: return "自建 Relay"
+        case .lan: return "同网直连"
+        case .vpn: return "专网直连"
+        case .relay: return "远程连接"
         }
     }
 

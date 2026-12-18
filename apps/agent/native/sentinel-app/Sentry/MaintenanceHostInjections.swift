@@ -16,7 +16,9 @@
 
 import AppKit
 import AVFoundation
+import CicadaCore
 import CicadaUI
+import Darwin
 import LaunchAtLogin
 import ServiceManagement
 import SwiftUI
@@ -162,6 +164,47 @@ enum MaintenanceHostInjections {
         } catch {
             return .failed("\(smReason)（\(error.localizedDescription)）")
         }
+    }
+
+    /// 覆盖安装新版 Cicada.app 后，若后台仍在运行旧版 cicada-agent（早于当前包内 helper 或路径不匹配），
+    /// 自动平滑终止旧进程并重新拉起包内最新版，避免旧进程持续发出过期通知或连接不到新版 sleephold socket。
+    static func refreshStaleDaemonIfNeeded() {
+        let bundledAgentPath = "\(Bundle.main.bundlePath)/Contents/Helpers/cicada-agent"
+        guard FileManager.default.isExecutableFile(atPath: bundledAgentPath),
+              let bundledAttrs = try? FileManager.default.attributesOfItem(atPath: bundledAgentPath),
+              let bundledModDate = bundledAttrs[.modificationDate] as? Date
+        else { return }
+
+        let lockPath = RuntimePaths.daemonSocketPath + ".lock"
+        guard let pidText = try? String(contentsOfFile: lockPath, encoding: .utf8),
+              let pid = pid_t(pidText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              pid > 1,
+              kill(pid, 0) == 0
+        else { return }
+
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+        let runningPath = pathLen > 0 ? String(cString: pathBuffer) : ""
+        guard runningPath.hasSuffix("/cicada-agent") || runningPath.contains("cicada-agent") else { return }
+
+        var bsdInfo = proc_bsdinfo()
+        let infoSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let readBytes = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, infoSize)
+        var isStale = runningPath != bundledAgentPath
+        if readBytes == infoSize {
+            let procStart = Date(timeIntervalSince1970: Double(bsdInfo.pbi_start_tvsec))
+            if procStart.addingTimeInterval(2) < bundledModDate {
+                isStale = true
+            }
+        }
+        guard isStale else { return }
+
+        _ = kill(pid, SIGTERM)
+        for _ in 0 ..< 10 {
+            if kill(pid, 0) != 0 { break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        _ = launchDaemonInstaller()
     }
 
     /// 通过 macOS 13+ 原生 `SMAppService.daemon` 注册包内 `Contents/Helpers/cicada-sleephold`，

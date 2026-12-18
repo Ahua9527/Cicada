@@ -492,7 +492,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "控制中心..."
+            "value": "控制中心…"
           }
         }
       }
@@ -884,6 +884,22 @@
         }
       }
     },
+    "Main Window": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Main Window"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开窗口"
+          }
+        }
+      }
+    },
     "Maintenance": {
       "localizations": {
         "zh-Hans": {
@@ -1038,7 +1054,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开配置"
+            "value": "配置文件"
           }
         }
       }
@@ -1058,7 +1074,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开数据目录"
+            "value": "数据目录"
           }
         }
       }
@@ -1068,7 +1084,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开录制文件夹"
+            "value": "抓拍视频"
           }
         }
       }
@@ -1078,7 +1094,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开录制文件夹"
+            "value": "抓拍视频"
           }
         }
       }
@@ -1088,7 +1104,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开 ~/.cicada"
+            "value": "配置目录"
           }
         }
       }
@@ -1098,7 +1114,39 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "概览"
+            "value": "本机"
+          }
+        }
+      }
+    },
+    "Pairing": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pairing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对"
+          }
+        }
+      }
+    },
+    "This Mac": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机"
           }
         }
       }

@@ -12,8 +12,8 @@ struct SettingsPane: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s5) {
                 PaneHeader(
-                    title: String(localized: "设置", bundle: .module),
-                    subtitle: String(localized: "连接、防护、告警与录像", bundle: .module),
+                    title: "更多设置",
+                    subtitle: "连接、守护、通知与抓拍设置",
                     trailing: {
                         HelpButton { showHelp = true }
                             .popover(isPresented: $showHelp, arrowEdge: .top) { HelpSheet() }
@@ -76,10 +76,10 @@ public enum SettingsTab: String, CaseIterable, Hashable {
 
     var title: String {
         switch self {
-        case .connection: return String(localized: "连接", bundle: .module)
-        case .protection: return String(localized: "防护", bundle: .module)
-        case .alerts:     return String(localized: "告警", bundle: .module)
-        case .recording:  return String(localized: "录像", bundle: .module)
+        case .connection: return "连接"
+        case .protection: return "守护"
+        case .alerts:     return "通知"
+        case .recording:  return "抓拍"
         }
     }
 }

@@ -3,7 +3,30 @@ import LocalAuthentication
 import LocalAuthenticationEmbeddedUI
 import SwiftUI
 
-/// 全屏幕帘只把内置窗景交给手势层。认证和系统锁屏仅由正式窗口挂载。
+/// 原生 macOS 窗口背后光学模糊材质桥接（`NSVisualEffectView.BlendingMode.behindWindow`），
+/// 让底层真实桌面与运行中的窗口透过半透明幕帘产生光学模糊，同时保持 WindowServer 持续活跃。
+struct BehindWindowBlurView: NSViewRepresentable {
+    var material: NSVisualEffectView.Material
+    var appearance: NSAppearance.Name?
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.material = material
+        if let appearance {
+            view.appearance = NSAppearance(named: appearance)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.appearance = appearance.flatMap { NSAppearance(named: $0) }
+    }
+}
+
+/// 全屏透明光学隐私幕帘：底层直接透出真实窗口，天光与天气全自动随定位/时钟演进。
 public struct PrivacyShieldOverlayView: View {
     @ObservedObject public var model: PrivacyShieldModel
     public let enablePassiveTouchID: Bool
@@ -23,10 +46,10 @@ public struct PrivacyShieldOverlayView: View {
     public var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { timeline in
             let atmosphere = CircadianAtmosphere.compute(date: timeline.date, slotOverride: model.solarSlot, environment: model.environment)
-            let isDark = atmosphere.isDark || model.activeTheme == .rainFog
+            let isDark = atmosphere.isDark
 
             ZStack {
-                PrivacyShieldSurface(model: model, peekFraction: $peekFraction, loupeNormPoint: $loupeNormPoint,
+                PrivacyShieldSurface(model: model, isDark: isDark, peekFraction: $peekFraction, loupeNormPoint: $loupeNormPoint,
                                      recondenseNonce: recondenseNonce, bottomInset: 88)
                 if let weather = model.environment.currentWeather(at: timeline.date) {
                     WeatherCredit(weather: weather, shield: model)
@@ -41,15 +64,9 @@ public struct PrivacyShieldOverlayView: View {
                             .font(.system(size: 80, weight: .ultraLight))
                             .monospacedDigit()
                             .tracking(-2.8)
-                            .foregroundStyle(
-                                (isDark || model.activeTheme == .sheerSilk)
-                                    ? Color(white: 0.98)
-                                    : Color(white: 0.08)
-                            )
+                            .foregroundStyle(isDark ? Color(white: 0.98) : Color(white: 0.08))
                             .shadow(
-                                color: (isDark || model.activeTheme == .sheerSilk)
-                                    ? .black.opacity(0.42)
-                                    : .white.opacity(0.75),
+                                color: isDark ? .black.opacity(0.45) : .white.opacity(0.78),
                                 radius: 20,
                                 y: 3
                             )
@@ -63,7 +80,7 @@ public struct PrivacyShieldOverlayView: View {
                                         color: (model.authErrorMessage == nil ? CicadaPalette.jadeBright : CicadaPalette.crimsonMid).opacity(0.75),
                                         radius: 5
                                     )
-                                Text(model.environment.summary(at: timeline.date))
+                                Text(statusCaption(atmosphere: atmosphere, date: timeline.date))
                                     .font(.system(size: 12.5, weight: .medium))
                                     .foregroundStyle(isDark ? .white.opacity(0.82) : Color(white: 0.22))
                             }
@@ -117,7 +134,7 @@ public struct PrivacyShieldOverlayView: View {
                                     },
                                     onBiometryLockedOut: {
                                         passiveTouchIDArmed = false
-                                        model.authErrorMessage = "Touch ID 已锁定，轻点此处输入系统密码解锁"
+                                        model.authErrorMessage = "指纹已锁定，轻点此处输入密码"
                                     }
                                 )
                                 .frame(width: passiveTouchIDArmed ? 24 : 0, height: 24)
@@ -183,10 +200,10 @@ public struct PrivacyShieldOverlayView: View {
 
     private var unlockCapsuleText: String {
         if isUnlocking {
-            return "正在验证身份…"
+            return "正在验证…"
         }
         if passiveTouchIDArmed {
-            return "轻触 Touch ID 解锁 · 点按输入密码"
+            return "轻触指纹解锁，或点此输密码"
         }
         return model.activeTheme.unlockPrompt
     }
@@ -225,8 +242,8 @@ public struct PrivacyShieldOverlayView: View {
                 )
         }
         .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.90, hoverScale: 1.06))
-        .help("切换隐私幕帘光学材质")
-        .accessibilityLabel("切换主题")
+        .help("切换材质")
+        .accessibilityLabel("切换材质")
     }
 
     private func bottomRightActionOrbs(isDark: Bool) -> some View {
@@ -246,8 +263,8 @@ public struct PrivacyShieldOverlayView: View {
                         .shadow(color: .black.opacity(isDark ? 0.40 : 0.13), radius: 14, y: 6)
                 }
                 .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.90, hoverScale: 1.06))
-                .help("立即凝结复雾")
-                .accessibilityLabel("凝结复雾")
+                .help("恢复水雾")
+                .accessibilityLabel("恢复水雾")
                 .transition(.scale.combined(with: .opacity))
             }
 
@@ -264,8 +281,8 @@ public struct PrivacyShieldOverlayView: View {
                     .shadow(color: .black.opacity(isDark ? 0.40 : 0.13), radius: 14, y: 6)
             }
             .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.90, hoverScale: 1.06))
-            .help("升级为系统锁屏（⌘⌃Q）")
-            .accessibilityLabel("系统锁屏")
+            .help("立即锁屏")
+            .accessibilityLabel("立即锁屏")
         }
         .animation(.spring(response: 0.30, dampingFraction: 0.80), value: model.wipePoints.isEmpty)
     }
@@ -276,6 +293,22 @@ public struct PrivacyShieldOverlayView: View {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         return formatter.string(from: date)
+    }
+
+    private func statusCaption(atmosphere: CircadianAtmosphere, date: Date) -> String {
+        if let weather = model.environment.currentWeather(at: date) {
+            let temp = String(format: "%.0f°C", weather.celsius)
+            let cond = weather.kind == .dry ? "晴好" : weather.kind.rawValue
+            return "\(model.activeTheme.displayName) · \(cond) \(temp)"
+        }
+        switch model.activeTheme {
+        case .sheerSilk:
+            return atmosphere.goldenFactor > 0.45 ? "日照白纱 · 暖阳柔光" : "日照白纱 · 自然光影"
+        case .flutedGlass:
+            return "长虹玻璃 · 屏幕防窥中"
+        case .rainFog:
+            return model.wipePoints.isEmpty ? "擦雾雨窗 · 滑动可临时看桌面" : "即将自动恢复水雾"
+        }
     }
 
     private func glassBackground(isDark: Bool) -> some View {
@@ -293,9 +326,10 @@ public struct PrivacyShieldOverlayView: View {
     }
 }
 
-/// 生产和独立预览共用同一幅窗景、擦雾手势与 Metal 管线。
+/// 窗口背后光学模糊 + 全自动 Metal 物理覆层（底层直接透出用户真实窗口）。
 struct PrivacyShieldSurface: View {
     @ObservedObject var model: PrivacyShieldModel
+    let isDark: Bool
     @Binding var peekFraction: CGFloat
     @Binding var loupeNormPoint: CGPoint?
     let recondenseNonce: Int
@@ -309,8 +343,44 @@ struct PrivacyShieldSurface: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                // 即使 Metal 初始化失败、切换材质或第一帧尚未提交，下面也只有不透明底色。
-                Color(red: 0.04, green: 0.06, blue: 0.09)
+                // 底层原生 macOS 窗口背后光学模糊（在白纱拉开、长虹 0V 透视镜、雨窗擦开处同步挖空通透，直接露出真实桌面窗口）
+                BehindWindowBlurView(
+                    material: isDark ? .hudWindow : .underWindowBackground,
+                    appearance: isDark ? .darkAqua : .aqua
+                )
+                .mask {
+                    ZStack {
+                        Rectangle().fill(.white)
+                        if model.activeTheme == .sheerSilk && peekFraction > 0.01 {
+                            let gapW = geo.size.width * peekFraction * 0.92
+                            Rectangle()
+                                .fill(.black)
+                                .frame(width: gapW, height: geo.size.height)
+                                .blur(radius: 12)
+                                .blendMode(.destinationOut)
+                        } else if model.activeTheme == .flutedGlass, let pt = loupeNormPoint {
+                            let diameter = geo.size.height * 0.23
+                            Circle()
+                                .fill(.black)
+                                .frame(width: diameter, height: diameter)
+                                .blur(radius: 10)
+                                .position(x: pt.x * geo.size.width, y: pt.y * geo.size.height)
+                                .blendMode(.destinationOut)
+                        } else if model.activeTheme == .rainFog {
+                            ForEach(model.wipePoints) { pt in
+                                Circle()
+                                    .fill(.black)
+                                    .frame(width: pt.radius * 2, height: pt.radius * 2)
+                                    .blur(radius: 18)
+                                    .position(x: pt.x * geo.size.width, y: pt.y * geo.size.height)
+                                    .blendMode(.destinationOut)
+                            }
+                        }
+                    }
+                    .compositingGroup()
+                }
+                .allowsHitTesting(false)
+
                 MetalPrivacyShieldView(
                     activeTheme: model.activeTheme,
                     solarSlot: model.solarSlot,
@@ -383,7 +453,7 @@ struct PrivacyShieldSurface: View {
     }
 }
 
-/// 仅允许在幕帘内切换材质和窗外天光。选中即生效，点击面板外部即可收起。
+/// 仅切换光学材质（天光与天气全自动随定位/时钟演进，零手动选项）。选中即生效，轻点外部即可收起。
 struct PrivacyShieldThemeHubView: View {
     @ObservedObject var model: PrivacyShieldModel
     let isDark: Bool
@@ -392,10 +462,10 @@ struct PrivacyShieldThemeHubView: View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text("光学材质")
+                    Text("幕帘材质")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(inkPrimary)
-                    Text("隐私幕帘")
+                    Text("自动光影")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
                         .padding(.horizontal, 9)
@@ -403,7 +473,7 @@ struct PrivacyShieldThemeHubView: View {
                         .background(CicadaPalette.jadeMid.opacity(isDark ? 0.22 : 0.12))
                         .clipShape(Capsule())
                 }
-                Text("选中即生效，轻点外部即可收起。轻拉、按压或擦雾只会显露窗景。")
+                Text("点选即切换，轻点空白处收起。")
                     .font(.system(size: 12))
                     .foregroundStyle(inkSecondary)
             }
@@ -412,13 +482,6 @@ struct PrivacyShieldThemeHubView: View {
                 ForEach(PrivacyShieldTheme.allCases) { theme in
                     themeCard(theme)
                 }
-            }
-
-            VStack(alignment: .leading, spacing: 7) {
-                Text("窗外天光（三种材质共用）")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(inkSecondary)
-                ShieldScenePicker(model: model, offerLocation: model.environment.scene == .live)
             }
         }
         .padding(22)
@@ -548,13 +611,28 @@ struct PrivacyShieldThemeHubView: View {
                 }
             }
         case .rainFog:
-            if let url = Bundle.module.url(forResource: "AfterRain", withExtension: "jpg"),
-               let image = NSImage(contentsOf: url) {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity)
-                    .clipped()
+            ZStack {
+                LinearGradient(
+                    colors: [Color(red: 0.22, green: 0.30, blue: 0.42), Color(red: 0.08, green: 0.12, blue: 0.20)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                HStack(spacing: 10) {
+                    RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.28)).frame(width: 58, height: 64).blur(radius: 6)
+                    RoundedRectangle(cornerRadius: 8).fill(Color.cyan.opacity(0.20)).frame(width: 78, height: 68).blur(radius: 7)
+                }
+                Canvas { context, size in
+                    let drops: [(CGFloat, CGFloat, CGFloat)] = [
+                        (0.22, 0.30, 5.0), (0.48, 0.22, 6.5), (0.74, 0.42, 5.5),
+                        (0.32, 0.68, 4.5), (0.64, 0.72, 6.0), (0.82, 0.20, 4.0),
+                    ]
+                    for (nx, ny, r) in drops {
+                        let rect = CGRect(x: nx * size.width - r, y: ny * size.height - r * 1.15, width: r * 2, height: r * 2.3)
+                        context.fill(Path(ellipseIn: rect), with: .color(.white.opacity(0.28)))
+                        let spec = CGRect(x: rect.minX + r * 0.45, y: rect.minY + r * 0.35, width: r * 0.5, height: r * 0.5)
+                        context.fill(Path(ellipseIn: spec), with: .color(.white.opacity(0.85)))
+                    }
+                }
             }
         }
     }
@@ -761,7 +839,7 @@ final class PassiveTouchIDContainerView: NSView {
         // 延迟一个 runloop tick，确保 LAAuthenticationView 已完成窗口挂载与布局，避免回退为系统模态弹窗。
         DispatchQueue.main.async { [weak self] in
             guard let self, self.evaluationID == currentID, self.isEnabled, !self.isPaused else { return }
-            context.evaluatePolicy(policy, localizedReason: "解除 Cicada 隐私幕帘") { [weak self] success, error in
+            context.evaluatePolicy(policy, localizedReason: "解除屏幕防窥") { [weak self] success, error in
                 Task { @MainActor [weak self] in
                     guard let self, self.evaluationID == currentID else { return }
                     self.isEvaluating = false

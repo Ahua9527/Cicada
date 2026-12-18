@@ -98,30 +98,30 @@ public struct MacHardwareProfile: Equatable, Hashable, Sendable {
 
     /// 控制中心 Bento 1 活跃文案。
     public var sleepTileActiveSubtitle: String {
-        isDesktop ? "熄屏保持运行" : "合盖保持唤醒"
+        isDesktop ? "熄屏不休眠" : "合盖不休眠"
     }
 
-    /// Onboarding Step 2 标题。
+    /// Onboarding Step 2 标题（2–4 字）。
     public var onboardingSleepTitle: String {
-        isDesktop ? "熄屏持续运行" : "合盖持续运行"
+        isDesktop ? "熄屏运行" : "合盖运行"
     }
 
-    /// Onboarding Step 2 副标题。
+    /// Onboarding Step 2 副标题（≤ 20 字）。
     public var onboardingSleepSubtitle: String {
         isDesktop
-            ? "即使显示器息屏，AI Agent、自动化构建与远端连接仍持续活跃"
-            : "合上笔记本盖后仍保持系统与网络活跃，不中断自动化构建与远程控制"
+            ? "显示器息屏也不休眠，后台任务不中断"
+            : "合上屏幕也不休眠，后台任务不中断"
     }
 
-    /// 告警配置与 Sentry 触发器标题。
+    /// 告警配置触发器标题（4 字）。
     public var barkTriggerTitle: String {
-        isDesktop ? "电源与外设异动告警" : "合盖与电源异动告警"
+        "离席守护"
     }
 
     public var barkTriggerSubtitle: String {
         isDesktop
-            ? "检测到断电、网络中断或未经授权的唤醒时立即推送 Bark 告警"
-            : "检测到非本人合盖、拔掉电源或断网时立即推送 Bark 告警"
+            ? "锁屏后遇到断电或断网，立即发手机通知"
+            : "锁屏后遇到合盖或断电，立即发手机通知"
     }
 
     /// 探测本机真实硬件形态（带内存缓存，避免重复 syscall）。

@@ -214,7 +214,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         addConfig.baseForegroundColor = .white
         addConfig.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .bold))
         addDeviceButton.configuration = addConfig
-        addDeviceButton.accessibilityLabel = "添加"
+        addDeviceButton.accessibilityLabel = "添加电脑"
         addDeviceButton.layer.shadowColor = GalleryPalette.jadeDeep.cgColor
         addDeviceButton.layer.shadowOpacity = 0.28
         addDeviceButton.layer.shadowRadius = 10
@@ -278,7 +278,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         GalleryStyle.applyCardElevation(card, cornerRadius: 24)
 
         let caption = UILabel()
-        caption.text = "工作会话租约"
+        caption.text = "唤醒时长"
         caption.font = .systemFont(ofSize: 13, weight: .semibold)
         caption.textColor = GalleryPalette.inkSecondary
 
@@ -287,7 +287,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
         leaseMinutesBadge.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
         leaseMinutesBadge.textColor = GalleryPalette.jadeMid
-        leaseMinutesBadge.text = "防合盖保护"
+        leaseMinutesBadge.text = "合盖保持运行"
 
         let leftStack = UIStackView(arrangedSubviews: [caption, leaseMinutesBadge])
         leftStack.axis = .vertical
@@ -329,7 +329,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         stack.axis = .vertical
         stack.spacing = 12
 
-        fleetTitleLabel.text = "已授权 Mac 矩阵"
+        fleetTitleLabel.text = "我的电脑"
         fleetTitleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         fleetTitleLabel.textColor = GalleryPalette.inkSecondary
 
@@ -375,7 +375,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         let mins = minutes % 60
         leaseValueLabel.text = String(format: "%02d:%02d", hours, mins)
         let activeForm = client.directory.activeDevice?.formFactor ?? .macBookPro
-        let guardWord = (activeForm == .macStudio || activeForm == .macMini) ? "防休眠保护" : "防合盖保护"
+        let guardWord = (activeForm == .macStudio || activeForm == .macMini) ? "熄屏保持运行" : "合盖保持运行"
         leaseMinutesBadge.text = "\(minutes) 分钟 · \(guardWord)"
     }
 
@@ -384,7 +384,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         if let active {
             heroImageView.image = HardwareCutoutLoader.image(for: active.formFactor)
             heroDeviceNameLabel.text = active.displayName
-            let statusText = active.isOnline ? "在线 · \(active.protectionMode.label)" : "离线（fail-fast）"
+            let statusText = active.isOnline ? "在线 · \(active.protectionMode.label)" : "电脑离线"
             heroSubtitlePill.text = "\(active.formFactor.displayLabel) · \(statusText)"
 
             var config = routeBadgeButton.configuration
@@ -404,14 +404,14 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             let symbolConfig = UIImage.SymbolConfiguration(pointSize: 78, weight: .ultraLight)
             heroImageView.image = UIImage(systemName: "macbook", withConfiguration: symbolConfig)
             heroImageView.tintColor = GalleryPalette.inkSecondary
-            heroDeviceNameLabel.text = "尚未配对 Mac"
-            heroSubtitlePill.text = "轻点机身或右上角 + 完成配对"
+            heroDeviceNameLabel.text = "添加电脑"
+            heroSubtitlePill.text = "轻点此处或右上角 + 扫码连接"
             var config = routeBadgeButton.configuration
-            config?.title = "未配对"
+            config?.title = "未连接"
             config?.baseForegroundColor = GalleryPalette.inkSecondary
             routeBadgeButton.configuration = config
             leaseValueLabel.text = "--:--"
-            leaseMinutesBadge.text = "配对后启用租约"
+            leaseMinutesBadge.text = "连接电脑后可设置时长"
             slideToLockView.isHidden = true
         }
 
@@ -429,7 +429,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             let emptyCard = UIView()
             GalleryStyle.applyCardElevation(emptyCard, cornerRadius: 20)
             let label = UILabel()
-            label.text = "还没有已授权的 Mac，轻点右上角 + 扫码或通过局域网雷达配对"
+            label.text = "轻点右上角 + 扫码添加你的电脑"
             label.font = .systemFont(ofSize: 13, weight: .medium)
             label.textColor = GalleryPalette.inkSecondary
             label.numberOfLines = 0
@@ -517,7 +517,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         name.lineBreakMode = .byTruncatingTail
 
         let meta = UILabel()
-        meta.text = "\(device.activeRoute.rawValue.uppercased()) · \(device.protectionMode.label)"
+        meta.text = "\(device.activeRoute.label) · \(device.protectionMode.label)"
         meta.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
         meta.textColor = GalleryPalette.inkSecondary
 
@@ -619,7 +619,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                         }
                     } else {
                         rollback?()
-                        self.showToast(output.response.error ?? output.response.message ?? "指令执行失败", isError: true)
+                        self.showToast(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
                     }
                 case let .failure(error):
                     rollback?()
@@ -655,7 +655,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 self.refreshControl.endRefreshing()
                 switch result {
                 case let .success(output):
-                    self.showToast(output.response.message ?? "已刷新状态", isError: !output.response.ok)
+                    self.showToast(output.response.message ?? "状态已更新", isError: !output.response.ok)
                 case let .failure(error):
                     self.showToast(Self.describe(error), isError: true)
                 }

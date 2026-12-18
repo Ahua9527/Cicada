@@ -5,19 +5,19 @@ struct ProtectionCard: View {
     @ObservedObject var model: ConfigModel
 
     var body: some View {
-        Card(title: String(localized: "防护", bundle: .module)) {
+        Card(title: "离席守护") {
             VStack(spacing: 0) {
-                SettingRow(title: String(localized: "合盖触发", bundle: .module), desc: String(localized: "检测到 MacBook 合盖时触发警戒", bundle: .module)) {
+                SettingRow(title: "合盖报警", desc: "锁屏后电脑被合上时立即报警") {
                     Toggle("", isOn: $model.sentry.sentryTriggersLidEnabled)
                         .labelsHidden()
                         .tint(.cicadaAccent)
                 }
-                SettingRow(title: String(localized: "断网触发", bundle: .module), desc: String(localized: "检测到网络连接断开时触发警戒", bundle: .module)) {
+                SettingRow(title: "断网报警", desc: "锁屏后网络断开时立即报警") {
                     Toggle("", isOn: $model.sentry.sentryTriggersInternetEnabled)
                         .labelsHidden()
                         .tint(.cicadaAccent)
                 }
-                SettingRow(title: String(localized: "断电触发", bundle: .module), desc: String(localized: "检测到电源适配器断开时触发警戒", bundle: .module)) {
+                SettingRow(title: "断电报警", desc: "锁屏后电源拔掉时立即报警") {
                     Toggle("", isOn: $model.sentry.sentryTriggersPowerEnabled)
                         .labelsHidden()
                         .tint(.cicadaAccent)
