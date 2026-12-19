@@ -12,18 +12,23 @@ struct RecordingCard: View {
     @Environment(\.requestCameraPermission) private var requestCameraPermission
     @Environment(\.cameraOptions) private var cameraOptions
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var authStatus: CameraAuthorizationStatus?
     @State private var isRequestingPermission = false
     @State private var cameras: [CameraOption] = []
 
     var body: some View {
+        let isDark = colorScheme == .dark
         Card(title: "异常抓拍") {
             VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
-                SettingRow(title: "自动抓拍", desc: "检测到异常时录制现场画面") {
-                    Toggle("", isOn: recordingEnabledBinding)
-                        .labelsHidden()
-                        .tint(.cicadaAccent)
+                SettingRow(title: "自动抓拍", desc: "检测到异常时录制现场画面", showDivider: false) {
+                    CicadaFluidToggle(
+                        isOn: recordingEnabledBinding,
+                        isDark: isDark,
+                        width: 48,
+                        height: 26
+                    )
                 }
                 cameraContent
                     .frame(height: 200)
@@ -74,8 +79,8 @@ struct RecordingCard: View {
             ) {
                 if requestCameraPermission != nil {
                     Button("开启相机") { requestPermission() }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.cicadaAccent)
+                        .buttonStyle(PrimaryButtonStyle())
+                        .padding(.top, DesignMetrics.Spacing.s1)
                 }
             }
         case .status(.restricted), .status(.denied):

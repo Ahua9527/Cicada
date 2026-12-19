@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 280pt 画廊极简菜单栏下拉：本机硬件状态卡 + 一键拉起/拉开隐私幕帘 + 立即系统锁屏 + 配对码 + 打开控制仪 + 退出。
+/// 280pt 画廊极简菜单栏下拉：本机硬件瓷质状态卡 + 一键开启/解除幕帘 + 立即锁屏 + 快捷导航 + 退出。
 public struct MenuBarDropdown: View {
     @EnvironmentObject var appModel: AppModel
     @EnvironmentObject var router: ControlCenterRouter
@@ -16,90 +16,106 @@ public struct MenuBarDropdown: View {
     private var isDark: Bool { colorScheme == .dark }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            // 本机硬件状态微卡（自动匹配当前 Mac 型号）
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
+            // 本机硬件瓷质状态微卡（自动匹配当前 Mac 型号）
+            HStack(spacing: DesignMetrics.Spacing.s3) {
                 Image(MacHardwareProfile.current.assetName, bundle: .module)
                     .resizable()
                     .scaledToFit()
                     .frame(width: 44, height: 44)
-                    .padding(3)
-                    .background(isDark ? Color(red: 0.10, green: 0.11, blue: 0.14) : Color.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(4)
+                    .background(CicadaPalette.recessedWell(isDark: isDark))
+                    .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+                            .strokeBorder(CicadaPalette.hairline(isDark: isDark), lineWidth: 0.8)
+                    )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(modeHeadline)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.cicadaTextPrimary)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 6, height: 6)
+                            .shadow(color: statusDotColor.opacity(0.5), radius: 3)
+                        Text(modeHeadline)
+                            .font(CicadaTypography.bodyStrong)
+                            .foregroundStyle(CicadaPalette.inkPrimary(isDark: isDark))
+                    }
                     Text("\(appModel.localInstrument.formattedLeaseDuration) · \(statusDetail)")
-                        .font(.system(size: 11))
+                        .font(CicadaTypography.caption)
                         .monospacedDigit()
-                        .foregroundStyle(.cicadaTextTertiary)
+                        .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
                         .lineLimit(1)
                 }
                 Spacer()
             }
-            .padding(10)
-            .background(Color.cicadaBgSurface2)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(.cicadaBorderSubtle, lineWidth: 1)
-            )
+            .padding(DesignMetrics.Spacing.s3)
+            .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.md)
 
             // 主操作：一键开启 / 解除隐私幕帘（蝉翼翡翠青主按钮 + 微交互）
             Button {
                 appModel.privacyShield.toggle()
             } label: {
-                Text(appModel.privacyShield.isEngaged ? "解除幕帘" : "开启幕帘")
-                    .frame(maxWidth: .infinity)
+                HStack(spacing: 6) {
+                    Image(systemName: appModel.privacyShield.isEngaged ? "eye" : "sparkles")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(appModel.privacyShield.isEngaged ? "解除幕帘" : "开启幕帘")
+                }
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 36, cornerRadius: 12))
+            .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 36, cornerRadius: DesignMetrics.Radius.sm))
 
             // 立即锁屏（⌘⌃Q）
             Button {
                 appModel.privacyShield.disengage()
                 appModel.privacyShield.onEscalateToSystemLock?()
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "lock.shield")
+                HStack(spacing: DesignMetrics.Spacing.s2) {
+                    Image(systemName: "lock.shield.fill")
                         .font(.system(size: 12.5, weight: .semibold))
                     Text("立即锁屏")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(CicadaTypography.bodyStrong)
                     Spacer()
                     Text("⌘⌃Q")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .opacity(0.72)
+                        .font(CicadaTypography.caption)
+                        .monospacedDigit()
+                        .opacity(0.76)
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, DesignMetrics.Spacing.s3)
                 .frame(height: 34)
-                .background(CicadaPalette.emberMid.opacity(0.11))
+                .background(CicadaPalette.emberMid.opacity(isDark ? 0.16 : 0.10))
                 .foregroundStyle(isDark ? CicadaPalette.emberBright : CicadaPalette.emberDeep)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(CicadaPalette.emberMid.opacity(0.22), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+                        .strokeBorder(CicadaPalette.emberMid.opacity(isDark ? 0.30 : 0.22), lineWidth: 1)
                 )
             }
             .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.01))
 
-            MenuBarButton(icon: "qrcode", title: "设备配对") {
-                openSection(.maintenance)
+            VStack(spacing: 2) {
+                MenuBarButton(icon: "rectangle.split.2x1", title: "控制中心") {
+                    openSection(.overview)
+                }
+                MenuBarButton(icon: "qrcode", title: "设备配对") {
+                    openSection(.maintenance)
+                }
+                MenuBarButton(icon: "slider.horizontal.3", title: "设置") {
+                    openSection(.settings)
+                }
             }
-            MenuBarButton(icon: "rectangle.split.2x1", title: "控制中心") {
-                openSection(.overview)
-            }
-            MenuBarButton(icon: "wifi", title: "连接设置") {
-                openSection(.settings)
-            }
+            .padding(.top, 2)
 
-            Divider()
+            Rectangle()
+                .fill(CicadaPalette.hairline(isDark: isDark))
+                .frame(height: 1)
+                .padding(.vertical, 2)
 
-            MenuBarButton(icon: "arrow.right.square", title: "退出应用", tint: .cicadaDanger) {
+            MenuBarButton(icon: "power", title: "退出应用", tint: CicadaPalette.crimsonAccent(isDark: isDark), textTint: CicadaPalette.crimsonAccent(isDark: isDark)) {
                 onQuit()
             }
         }
-        .padding(10)
+        .padding(DesignMetrics.Spacing.s3)
         .frame(width: 280)
         .task(id: "menubar-refresh") {
             await appModel.sentinels.refresh()
@@ -111,6 +127,20 @@ public struct MenuBarDropdown: View {
             openControlCenter(section)
         } else {
             router.selection = section
+        }
+    }
+
+    private var statusDotColor: Color {
+        switch appModel.sentinels.state {
+        case .warning:
+            return CicadaPalette.crimsonAccent(isDark: isDark)
+        case .running:
+            return CicadaPalette.emberMid
+        case .idle:
+            if appModel.privacyShield.isEngaged || appModel.localInstrument.isRelayConnected || appModel.localInstrument.bonjourEnabled {
+                return CicadaPalette.jadeAccent(isDark: isDark)
+            }
+            return CicadaPalette.inkTertiary(isDark: isDark)
         }
     }
 
@@ -145,53 +175,59 @@ public struct MenuBarDropdown: View {
 struct MenuBarStatusCard: View {
     let state: SentinelState
     let detail: String
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let isDark = colorScheme == .dark
         HStack(spacing: DesignMetrics.Spacing.s3) {
             StatusIcon(state: state, size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 Text(state.title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.cicadaTextPrimary)
+                    .font(CicadaTypography.bodyStrong)
+                    .foregroundStyle(CicadaPalette.inkPrimary(isDark: isDark))
                 Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.cicadaTextTertiary)
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
             }
             Spacer()
         }
         .padding(DesignMetrics.Spacing.s3)
-        .background(Color.cicadaBgSurface2)
-        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md))
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignMetrics.Radius.md)
-                .stroke(.cicadaBorderSubtle, lineWidth: 1)
-        )
+        .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.sm)
     }
 }
 
 struct MenuBarButton: View {
     let icon: String
     let title: String
-    var tint: Color = .cicadaTextPrimary
+    var tint: Color? = nil
+    var textTint: Color? = nil
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        Button(action: action) {
+        let isDark = colorScheme == .dark
+        let resolvedIconTint = tint ?? CicadaPalette.inkSecondary(isDark: isDark)
+        let resolvedTextTint = textTint ?? CicadaPalette.inkPrimary(isDark: isDark)
+
+        Button {
+            CicadaHaptics.tap()
+            action()
+        } label: {
             HStack(spacing: DesignMetrics.Spacing.s3) {
                 Image(systemName: icon)
-                    .font(.system(size: 13))
-                    .foregroundStyle(tint)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(resolvedIconTint)
                     .frame(width: 18)
                 Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.cicadaTextPrimary)
+                    .font(CicadaTypography.bodyStrong)
+                    .foregroundStyle(resolvedTextTint)
                 Spacer()
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, DesignMetrics.Spacing.s3)
             .frame(height: 32)
-            .contentShape(RoundedRectangle(cornerRadius: 10))
+            .contentShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
         }
-        .buttonStyle(MenuBarButtonStyle(tint: tint))
+        .buttonStyle(MenuBarButtonStyle(tint: tint ?? CicadaPalette.inkPrimary(isDark: isDark)))
     }
 }
 
@@ -211,13 +247,13 @@ private struct MenuBarButtonStyleBody: View {
     var body: some View {
         configuration.label
             .background(backgroundColor)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
             .animation(.easeOut(duration: 0.1), value: isHovered)
             .onHover { isHovered = $0 }
     }
 
     private var backgroundColor: Color {
-        if configuration.isPressed { return tint.opacity(0.12) }
+        if configuration.isPressed { return tint.opacity(0.13) }
         return isHovered ? tint.opacity(0.08) : .clear
     }
 }

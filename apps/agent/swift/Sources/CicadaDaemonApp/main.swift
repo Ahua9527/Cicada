@@ -295,8 +295,10 @@ final class DaemonRuntime {
                     switch coordinator.approve(requestId: requestId, issueGrant: { pending in
                         try relayService.createClientGrant(
                             name: pending.clientName,
+                            clientId: pending.clientId,
                             commands: allowedCommands,
-                            ttlMs: ClientGrantStore.defaultTtlMs
+                            ttlMs: ClientGrantStore.defaultTtlMs,
+                            replaceExistingMatchingClient: true
                         )
                     }) {
                     case let .success(grant):

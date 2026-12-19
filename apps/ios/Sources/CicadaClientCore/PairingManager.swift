@@ -199,6 +199,18 @@ public final class PairingManager: @unchecked Sendable {
 
 /// 真实局域网两步配对握手客户端（对接 Mac `LocalControlServer` 的 `/v1/local/pair` 与 `/v1/local/pair/status`）。
 public struct LocalHTTPPairingClient: Sendable {
+    private static let persistentClientIdKey = "cicada.ios.pairing.clientId"
+
+    /// 为当前手机安装实例生成并持久化唯一稳定 `clientId`，避免每次重配对在 Mac 端残留重复设备。
+    public static func persistentClientId(userDefaults: UserDefaults = .standard) -> String {
+        if let existing = userDefaults.string(forKey: persistentClientIdKey), !existing.isEmpty {
+            return existing
+        }
+        let generated = "ios-\(UUID().uuidString.lowercased())"
+        userDefaults.set(generated, forKey: persistentClientIdKey)
+        return generated
+    }
+
     private let http: any HTTPPerforming
     private let clientId: String
     private let clientName: String
@@ -207,7 +219,7 @@ public struct LocalHTTPPairingClient: Sendable {
 
     public init(
         http: any HTTPPerforming = URLSessionHTTPPerformer(),
-        clientId: String = "ios-client",
+        clientId: String = LocalHTTPPairingClient.persistentClientId(),
         clientName: String = "iPhone",
         maxPollAttempts: Int = 60,
         pollIntervalNanoseconds: UInt64 = 1_000_000_000

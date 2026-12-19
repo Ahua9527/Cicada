@@ -8,6 +8,8 @@ public enum CicadaPalette {
     public static let jadeDeep = Color(red: 0.039, green: 0.447, blue: 0.314)       // #0A7250
     public static let jadeMid = Color(red: 0.071, green: 0.604, blue: 0.427)        // #129A6D
     public static let jadeBright = Color(red: 0.204, green: 0.788, blue: 0.592)     // #34C997
+    /// 浅色模式下专供文字/图标使用的高对比翡翠色（在纯白/浅灰底上 ≥ 4.8:1，满足 WCAG AA）。
+    public static let jadeInkLight = Color(red: 0.043, green: 0.478, blue: 0.333)   // #0B7A55
 
     public static let jadeDarkDeep = Color(red: 0.047, green: 0.463, blue: 0.329)   // #0C7654
     public static let jadeDarkMid = Color(red: 0.082, green: 0.639, blue: 0.455)    // #15A374
@@ -18,10 +20,69 @@ public enum CicadaPalette {
     public static let emberMid = Color(red: 0.918, green: 0.345, blue: 0.047)       // #EA580C
     public static let emberBright = Color(red: 0.984, green: 0.573, blue: 0.235)    // #FB923C
 
+    // 警告琥珀（服务待机 / 需授权）
+    public static let amberLight = Color(red: 0.706, green: 0.325, blue: 0.035)     // #B45309
+    public static let amberDark = Color(red: 0.961, green: 0.620, blue: 0.043)      // #F59E0B
+
     // 危险红（系统锁屏激活态 / 撤销）
     public static let crimsonDeep = Color(red: 0.72, green: 0.11, blue: 0.14)
     public static let crimsonMid = Color(red: 0.863, green: 0.149, blue: 0.149)
-    public static let crimsonBright = Color(red: 0.96, green: 0.36, blue: 0.34)
+    public static let crimsonLightText = Color(red: 0.784, green: 0.118, blue: 0.118) // #C81E1E
+    public static let crimsonBright = Color(red: 0.973, green: 0.443, blue: 0.443)    // #F87171
+
+    // MARK: - 建筑画廊三层表面色系（与 iOS GalleryPalette 完全同源）
+
+    /// 最底层画廊底布：微冷建筑瓷灰（Light `#F4F5F7`）/ 黑曜石（Dark `#0B0C10`），让瓷质卡片真正浮起。
+    public static func canvas(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.043, green: 0.047, blue: 0.063)
+            : Color(red: 0.957, green: 0.961, blue: 0.969)
+    }
+
+    /// 抬升态主卡片表面：纯白瓷面（Light `#FFFFFF`）/ 深炭曜石（Dark `#15171E`）。
+    public static func elevatedCard(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.082, green: 0.090, blue: 0.118)
+            : Color.white
+    }
+
+    /// 内凹槽/次级容器表面：石英柔灰（Light `#ECEEF2`）/ 暗岩灰（Dark `#1C1E26`）。
+    public static func recessedWell(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.110, green: 0.118, blue: 0.149)
+            : Color(red: 0.925, green: 0.933, blue: 0.949)
+    }
+
+    /// 主文字墨色（Light `#111318` / Dark `#F5F7FA`，对比度 > 16:1）。
+    public static func inkPrimary(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.961, green: 0.969, blue: 0.980)
+            : Color(red: 0.067, green: 0.075, blue: 0.094)
+    }
+
+    /// 次级正文墨色（Light `#525866` / Dark `#9CA3B2`，对比度 > 6.3:1）。
+    public static func inkSecondary(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.612, green: 0.639, blue: 0.698)
+            : Color(red: 0.322, green: 0.345, blue: 0.400)
+    }
+
+    /// 辅助/元数据墨色（Light `#666D7C` / Dark `#7E8696`，满足 WCAG AA ≥ 4.6:1）。
+    public static func inkTertiary(isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.494, green: 0.525, blue: 0.588)
+            : Color(red: 0.400, green: 0.427, blue: 0.486)
+    }
+
+    /// 极细轮廓边线。
+    public static func hairline(isDark: Bool) -> Color {
+        isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.07)
+    }
+
+    /// 交互焦点/悬停强化边线。
+    public static func hairlineStrong(isDark: Bool) -> Color {
+        isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.13)
+    }
 
     public static func jadeGradient(isDark: Bool) -> LinearGradient {
         LinearGradient(
@@ -59,8 +120,105 @@ public enum CicadaPalette {
         )
     }
 
+    /// 高对比品牌翡翠青前景色（用于文字、图标、徽章）。
     public static func jadeAccent(isDark: Bool) -> Color {
-        isDark ? jadeDarkBright : jadeMid
+        isDark ? jadeDarkBright : jadeInkLight
+    }
+
+    /// 高对比状态琥珀前景色。
+    public static func amberAccent(isDark: Bool) -> Color {
+        isDark ? amberDark : amberLight
+    }
+
+    /// 高对比告警/错误前景色。
+    public static func crimsonAccent(isDark: Bool) -> Color {
+        isDark ? crimsonBright : crimsonLightText
+    }
+}
+
+// MARK: - 统一瓷质画廊卡片材质修饰符（顶部微倒角高光 + 双层物理阴影）
+
+public struct CicadaGalleryCardModifier: ViewModifier {
+    let isDark: Bool
+    let cornerRadius: CGFloat
+    let emphasized: Bool
+    let recessed: Bool
+    let isHovered: Bool
+
+    public func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let fillColor: Color = recessed
+            ? CicadaPalette.recessedWell(isDark: isDark)
+            : CicadaPalette.elevatedCard(isDark: isDark)
+
+        let borderGradient: LinearGradient = {
+            if emphasized {
+                return LinearGradient(
+                    colors: [
+                        CicadaPalette.jadeMid.opacity(isDark ? 0.52 : 0.42),
+                        CicadaPalette.jadeMid.opacity(isDark ? 0.22 : 0.18),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            if recessed {
+                return LinearGradient(
+                    colors: [
+                        CicadaPalette.hairline(isDark: isDark),
+                        CicadaPalette.hairline(isDark: isDark),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            return LinearGradient(
+                colors: isDark
+                    ? [Color.white.opacity(isHovered ? 0.19 : 0.13), Color.white.opacity(0.04)]
+                    : [Color.white, Color.black.opacity(isHovered ? 0.11 : 0.075)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }()
+
+        content
+            .background(fillColor)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(borderGradient, lineWidth: emphasized ? 1.2 : 1))
+            .shadow(
+                color: recessed ? .clear : Color.black.opacity(isDark ? 0.26 : 0.035),
+                radius: 2,
+                y: 1
+            )
+            .shadow(
+                color: recessed
+                    ? .clear
+                    : (emphasized ? CicadaPalette.jadeDeep : Color.black)
+                        .opacity(isDark ? (emphasized ? 0.28 : 0.34) : (emphasized ? 0.11 : (isHovered ? 0.08 : 0.05))),
+                radius: isHovered ? 18 : (emphasized ? 16 : 12),
+                y: isHovered ? 7 : (emphasized ? 6 : 4)
+            )
+    }
+}
+
+public extension View {
+    /// 施加统一的瓷质/黑曜石画廊卡片表面、顶部光学倒角描边与双层物理阴影。
+    func cicadaGalleryCard(
+        isDark: Bool,
+        cornerRadius: CGFloat = DesignMetrics.Radius.xl,
+        emphasized: Bool = false,
+        recessed: Bool = false,
+        isHovered: Bool = false
+    ) -> some View {
+        modifier(
+            CicadaGalleryCardModifier(
+                isDark: isDark,
+                cornerRadius: cornerRadius,
+                emphasized: emphasized,
+                recessed: recessed,
+                isHovered: isHovered
+            )
+        )
     }
 }
 
@@ -233,16 +391,19 @@ public struct CicadaIconCircleButtonStyle: ButtonStyle {
                     return accentTint.opacity(configuration.isPressed ? 0.22 : (isHovered ? 0.16 : 0.11))
                 }
                 if isDark {
-                    return Color.white.opacity(configuration.isPressed ? 0.16 : (isHovered ? 0.11 : 0.06))
+                    return CicadaPalette.elevatedCard(isDark: true)
+                        .opacity(configuration.isPressed ? 0.95 : (isHovered ? 1.0 : 0.88))
                 }
-                return Color(white: configuration.isPressed ? 0.90 : (isHovered ? 0.93 : 0.955))
+                return configuration.isPressed
+                    ? CicadaPalette.recessedWell(isDark: false)
+                    : CicadaPalette.elevatedCard(isDark: false)
             }()
 
             let stroke: Color = {
                 if let accentTint {
                     return accentTint.opacity(isHovered ? 0.44 : 0.28)
                 }
-                return isDark ? .white.opacity(isHovered ? 0.20 : 0.11) : .black.opacity(isHovered ? 0.10 : 0.05)
+                return isHovered ? CicadaPalette.hairlineStrong(isDark: isDark) : CicadaPalette.hairline(isDark: isDark)
             }()
 
             configuration.label
@@ -251,9 +412,14 @@ public struct CicadaIconCircleButtonStyle: ButtonStyle {
                 .clipShape(Circle())
                 .overlay(Circle().strokeBorder(stroke, lineWidth: 1))
                 .shadow(
-                    color: (accentTint ?? .black).opacity(isHovered ? (isDark ? 0.26 : 0.10) : 0),
-                    radius: 8,
-                    y: 3
+                    color: Color.black.opacity(isDark ? 0.28 : 0.04),
+                    radius: 2,
+                    y: 1
+                )
+                .shadow(
+                    color: (accentTint ?? .black).opacity(isHovered ? (isDark ? 0.28 : 0.10) : (isDark ? 0.16 : 0.03)),
+                    radius: isHovered ? 10 : 6,
+                    y: isHovered ? 4 : 2
                 )
                 .scaleEffect(configuration.isPressed ? 0.90 : (isHovered ? 1.05 : 1.0))
                 .animation(
@@ -296,20 +462,25 @@ public struct CicadaSoftPillButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(isDark ? Color(white: 0.92) : Color(white: 0.12))
+                .foregroundStyle(CicadaPalette.inkPrimary(isDark: isDark))
                 .frame(height: height)
                 .background(
                     isDark
                         ? Color.white.opacity(configuration.isPressed ? 0.16 : (isHovered ? 0.12 : 0.07))
-                        : Color(white: configuration.isPressed ? 0.90 : (isHovered ? 0.93 : 0.955))
+                        : (configuration.isPressed ? Color(red: 0.89, green: 0.90, blue: 0.93) : (isHovered ? Color.white : CicadaPalette.recessedWell(isDark: false)))
                 )
                 .clipShape(Capsule())
                 .overlay(
                     Capsule()
                         .strokeBorder(
-                            isDark ? .white.opacity(isHovered ? 0.22 : 0.12) : .black.opacity(isHovered ? 0.12 : 0.06),
+                            isHovered ? CicadaPalette.hairlineStrong(isDark: isDark) : CicadaPalette.hairline(isDark: isDark),
                             lineWidth: 1
                         )
+                )
+                .shadow(
+                    color: isDark ? .clear : Color.black.opacity(isHovered ? 0.06 : 0.02),
+                    radius: isHovered ? 6 : 2,
+                    y: isHovered ? 2 : 1
                 )
                 .scaleEffect(configuration.isPressed ? 0.955 : (isHovered ? 1.015 : 1.0))
                 .animation(
@@ -331,14 +502,22 @@ public struct CicadaSegmentOption<Value: Hashable>: Identifiable {
     public let value: Value
     public let title: String
     public let systemImage: String?
+    public let activeSystemImage: String?
     public let tintOverride: Color?
 
     public var id: Value { value }
 
-    public init(value: Value, title: String, systemImage: String? = nil, tintOverride: Color? = nil) {
+    public init(
+        value: Value,
+        title: String,
+        systemImage: String? = nil,
+        activeSystemImage: String? = nil,
+        tintOverride: Color? = nil
+    ) {
         self.value = value
         self.title = title
         self.systemImage = systemImage
+        self.activeSystemImage = activeSystemImage
         self.tintOverride = tintOverride
     }
 }
@@ -397,22 +576,15 @@ public struct CicadaGlassSegmentedControl<Value: Hashable>: View {
             ZStack(alignment: .leading) {
                 // 1. 内凹陶瓷底槽（外轮廓绝对干净，零泥色外晕）
                 Capsule()
-                    .fill(
-                        isDark
-                            ? Color(red: 0.10, green: 0.11, blue: 0.14)
-                            : Color(red: 0.941, green: 0.949, blue: 0.961)
-                    )
+                    .fill(CicadaPalette.recessedWell(isDark: isDark))
                     .overlay(
                         Capsule()
-                            .strokeBorder(
-                                isDark ? .white.opacity(0.08) : .black.opacity(0.055),
-                                lineWidth: 1
-                            )
+                            .strokeBorder(CicadaPalette.hairline(isDark: isDark), lineWidth: 1)
                     )
                     .overlay(
                         // 极微弱内凹顶影，增强陶瓷蚀刻质感
                         Capsule()
-                            .stroke(Color.black.opacity(isDark ? 0.28 : 0.045), lineWidth: 1.5)
+                            .stroke(Color.black.opacity(isDark ? 0.30 : 0.05), lineWidth: 1.5)
                             .blur(radius: 1.5)
                             .offset(y: 0.8)
                             .mask(Capsule())
@@ -424,7 +596,7 @@ public struct CicadaGlassSegmentedControl<Value: Hashable>: View {
                         .fill(
                             LinearGradient(
                                 colors: isDark
-                                    ? [Color(red: 0.21, green: 0.23, blue: 0.27), Color(red: 0.16, green: 0.18, blue: 0.22)]
+                                    ? [Color(red: 0.20, green: 0.22, blue: 0.27), Color(red: 0.15, green: 0.17, blue: 0.21)]
                                     : [Color.white, Color(red: 0.985, green: 0.988, blue: 0.995)],
                                 startPoint: .top,
                                 endPoint: .bottom
@@ -435,7 +607,7 @@ public struct CicadaGlassSegmentedControl<Value: Hashable>: View {
                         .fill(
                             LinearGradient(
                                 colors: [
-                                    .white.opacity(isDark ? 0.18 : 0.85),
+                                    .white.opacity(isDark ? 0.18 : 0.90),
                                     .white.opacity(0.0),
                                 ],
                                 startPoint: .top,
@@ -443,12 +615,12 @@ public struct CicadaGlassSegmentedControl<Value: Hashable>: View {
                             )
                         )
                         .padding(1)
-                    // 光学倒角亮边 + 底部极细翡翠/冷白反光丝
+                    // 光学倒角亮边
                     Capsule()
                         .strokeBorder(
                             LinearGradient(
                                 colors: isDark
-                                    ? [.white.opacity(0.32), .white.opacity(0.10)]
+                                    ? [.white.opacity(0.30), .white.opacity(0.09)]
                                     : [.white, Color.black.opacity(0.08)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
@@ -459,7 +631,12 @@ public struct CicadaGlassSegmentedControl<Value: Hashable>: View {
                 .frame(width: segW, height: lensH)
                 .scaleEffect(x: scaleX, y: scaleY)
                 .shadow(
-                    color: (activeOption.tintOverride ?? .black).opacity(isDark ? 0.36 : 0.10),
+                    color: Color.black.opacity(isDark ? 0.24 : 0.04),
+                    radius: 2,
+                    y: 1
+                )
+                .shadow(
+                    color: (activeOption.tintOverride ?? .black).opacity(isDark ? 0.34 : 0.09),
                     radius: isDragging ? 12 : 7,
                     y: isDragging ? 5 : 3
                 )
@@ -474,18 +651,19 @@ public struct CicadaGlassSegmentedControl<Value: Hashable>: View {
                     ForEach(Array(options.enumerated()), id: \.element.id) { idx, item in
                         let isActive = idx == activeHoverIndex
                         let isHovered = hoveredValue == item.value
-                        let activeTint = item.tintOverride ?? (isDark ? Color(white: 0.98) : Color(red: 0.05, green: 0.06, blue: 0.08))
-                        let inactiveTint = isDark
-                            ? Color.white.opacity(isHovered ? 0.82 : 0.56)
-                            : Color(white: isHovered ? 0.24 : 0.44)
+                        let activeTint = item.tintOverride ?? CicadaPalette.inkPrimary(isDark: isDark)
+                        let inactiveTint = isHovered
+                            ? CicadaPalette.inkPrimary(isDark: isDark).opacity(0.84)
+                            : CicadaPalette.inkSecondary(isDark: isDark)
+                        let resolvedSymbol = isActive ? (item.activeSystemImage ?? item.systemImage) : item.systemImage
 
                         HStack(spacing: 5) {
-                            if let symbol = item.systemImage {
+                            if let symbol = resolvedSymbol {
                                 Image(systemName: symbol)
                                     .font(.system(size: height >= 40 ? 12 : 11, weight: isActive ? .semibold : .medium))
                             }
                             Text(item.title)
-                                .font(.system(size: height >= 40 ? 12.5 : 12, weight: isActive ? .semibold : .medium))
+                                .font(.system(size: height >= 40 ? 13 : 12.5, weight: isActive ? .semibold : .medium))
                                 .lineLimit(1)
                         }
                         .foregroundStyle(isActive ? activeTint : inactiveTint)
@@ -800,16 +978,23 @@ public struct CicadaLiquidCapsuleSlider: View {
                 : CicadaPalette.jadeGradient(isDark: isDark)
 
             ZStack(alignment: .leading) {
-                // 1. 外壳一体光学玻璃舱体
+                // 1. 外壳一体光学玻璃舱体（内凹陶瓷底槽 + 微妙顶部内影）
                 Capsule()
                     .fill(
                         LinearGradient(
                             colors: isDark
-                                ? [Color(red: 0.12, green: 0.13, blue: 0.17), Color(red: 0.09, green: 0.10, blue: 0.13)]
-                                : [Color(red: 0.935, green: 0.946, blue: 0.960), Color(red: 0.965, green: 0.972, blue: 0.982)],
+                                ? [Color(red: 0.11, green: 0.12, blue: 0.15), Color(red: 0.085, green: 0.095, blue: 0.125)]
+                                : [Color(red: 0.905, green: 0.916, blue: 0.935), Color(red: 0.942, green: 0.950, blue: 0.964)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
+                    )
+                    .overlay(
+                        Capsule()
+                            .stroke(Color.black.opacity(isDark ? 0.34 : 0.055), lineWidth: 1.6)
+                            .blur(radius: 1.6)
+                            .offset(y: 0.9)
+                            .mask(Capsule())
                     )
 
                 // 2. 轨道内部四个极简阶段微点（1h / 2h / 3h / 3.5h）
@@ -873,7 +1058,7 @@ public struct CicadaLiquidCapsuleSlider: View {
 
                 // 5. 右侧 4h 标签：像素级按液面边界双层裁切反色
                 ZStack {
-                    rightEndLabel(color: isDark ? .white.opacity(0.54) : Color(white: 0.42))
+                    rightEndLabel(color: CicadaPalette.inkSecondary(isDark: isDark))
                     rightEndLabel(color: .white)
                         .mask(
                             HStack(spacing: 0) {
@@ -931,7 +1116,8 @@ public struct CicadaLiquidCapsuleSlider: View {
         HStack {
             Spacer()
             Text(rightLabel)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .font(.system(size: 12, weight: .semibold))
+                .monospacedDigit()
                 .foregroundStyle(color)
                 .padding(.trailing, 16)
         }

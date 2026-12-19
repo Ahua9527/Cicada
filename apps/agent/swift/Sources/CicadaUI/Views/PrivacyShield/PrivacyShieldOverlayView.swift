@@ -52,53 +52,56 @@ public struct PrivacyShieldOverlayView: View {
                 PrivacyShieldSurface(model: model, isDark: isDark, peekFraction: $peekFraction, loupeNormPoint: $loupeNormPoint,
                                      recondenseNonce: recondenseNonce, bottomInset: 88)
                 if let weather = model.environment.currentWeather(at: timeline.date) {
-                    WeatherCredit(weather: weather, shield: model)
-                        .padding(22)
+                    WeatherCredit(weather: weather, shield: model, isDark: isDark)
+                        .padding(DesignMetrics.Spacing.s6)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 }
 
                 // ========== LAYER 2：极净居中时刻与状态胶囊 ==========
                 if peekFraction < 0.08 && loupeNormPoint == nil {
-                    VStack(spacing: 10) {
+                    VStack(spacing: DesignMetrics.Spacing.s3) {
                         Text(formattedClock(from: timeline.date))
-                            .font(.system(size: 80, weight: .ultraLight))
+                            .font(.system(size: 82, weight: .light))
                             .monospacedDigit()
-                            .tracking(-2.8)
-                            .foregroundStyle(isDark ? Color(white: 0.98) : Color(white: 0.08))
+                            .tracking(-2.4)
+                            .foregroundStyle(isDark ? Color(white: 0.98) : Color(red: 0.07, green: 0.08, blue: 0.10))
                             .shadow(
-                                color: isDark ? .black.opacity(0.45) : .white.opacity(0.78),
-                                radius: 20,
-                                y: 3
+                                color: isDark ? .black.opacity(0.42) : .white.opacity(0.88),
+                                radius: 18,
+                                y: 2
                             )
 
                         if !model.isThemeHubOpen {
                             HStack(spacing: 7) {
                                 Circle()
-                                    .fill(model.authErrorMessage == nil ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.crimsonMid)
+                                    .fill(model.authErrorMessage == nil ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.crimsonAccent(isDark: isDark))
                                     .frame(width: 6, height: 6)
                                     .shadow(
-                                        color: (model.authErrorMessage == nil ? CicadaPalette.jadeBright : CicadaPalette.crimsonMid).opacity(0.75),
-                                        radius: 5
+                                        color: (model.authErrorMessage == nil ? CicadaPalette.jadeBright : CicadaPalette.crimsonMid).opacity(0.70),
+                                        radius: 4
                                     )
                                 Text(statusCaption(atmosphere: atmosphere, date: timeline.date))
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(isDark ? .white.opacity(0.82) : Color(white: 0.22))
+                                    .font(CicadaTypography.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(isDark ? Color.white.opacity(0.88) : CicadaPalette.inkPrimary(isDark: false).opacity(0.84))
                             }
-                            .padding(.horizontal, 14)
-                            .frame(height: 30)
-                            .background(isDark ? Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.56) : .white.opacity(0.74))
+                            .padding(.horizontal, DesignMetrics.Spacing.s4)
+                            .frame(height: 32)
+                            .background(glassBackground(isDark: isDark))
                             .clipShape(Capsule())
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(isDark ? .white.opacity(0.16) : .white.opacity(0.92), lineWidth: 1)
-                            )
+                            .overlay(glassBorder(isDark: isDark, shape: Capsule()))
+                            .shadow(color: .black.opacity(isDark ? 0.34 : 0.08), radius: 12, y: 4)
                         }
 
                         if let err = model.authErrorMessage {
                             Text(err)
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(Color(red: 0.90, green: 0.22, blue: 0.22))
-                                .padding(.top, 4)
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(CicadaPalette.crimsonAccent(isDark: isDark))
+                                .padding(.horizontal, DesignMetrics.Spacing.s3)
+                                .padding(.vertical, 6)
+                                .background(glassBackground(isDark: isDark))
+                                .clipShape(Capsule())
+                                .padding(.top, DesignMetrics.Spacing.s1)
                         }
                     }
                     .padding(.bottom, model.isThemeHubOpen ? 390 : 80)
@@ -312,17 +315,29 @@ public struct PrivacyShieldOverlayView: View {
     }
 
     private func glassBackground(isDark: Bool) -> some View {
-        LinearGradient(
-            colors: isDark
-                ? [Color(red: 0.11, green: 0.13, blue: 0.17).opacity(0.84), Color(red: 0.06, green: 0.07, blue: 0.10).opacity(0.90)]
-                : [Color.white.opacity(0.88), Color.white.opacity(0.68)],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+        ZStack {
+            Rectangle().fill(.ultraThinMaterial)
+            LinearGradient(
+                colors: isDark
+                    ? [Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.72), Color(red: 0.06, green: 0.07, blue: 0.10).opacity(0.82)]
+                    : [Color.white.opacity(0.82), Color.white.opacity(0.62)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
     }
 
     private func glassBorder<S: InsettableShape>(isDark: Bool, shape: S) -> some View {
-        shape.strokeBorder(isDark ? Color.white.opacity(0.18) : Color.white.opacity(0.92), lineWidth: 1)
+        shape.strokeBorder(
+            LinearGradient(
+                colors: isDark
+                    ? [Color.white.opacity(0.24), Color.white.opacity(0.08)]
+                    : [Color.white, Color.black.opacity(0.08)],
+                startPoint: .top,
+                endPoint: .bottom
+            ),
+            lineWidth: 1
+        )
     }
 }
 
@@ -459,48 +474,52 @@ struct PrivacyShieldThemeHubView: View {
     let isDark: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text("幕帘材质")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(inkPrimary)
-                    Text("自动光影")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .background(CicadaPalette.jadeMid.opacity(isDark ? 0.22 : 0.12))
-                        .clipShape(Capsule())
-                }
-                Text("点选即切换，轻点空白处收起。")
-                    .font(.system(size: 12))
+        VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
+            VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
+                Text("幕帘材质")
+                    .font(CicadaTypography.sectionTitle)
+                    .tracking(-0.3)
+                    .foregroundStyle(inkPrimary)
+                Text("光影随所在时间与天气自动变化，点选即切换。")
+                    .font(CicadaTypography.caption)
                     .foregroundStyle(inkSecondary)
             }
 
-            HStack(spacing: 14) {
+            HStack(spacing: DesignMetrics.Spacing.s4) {
                 ForEach(PrivacyShieldTheme.allCases) { theme in
                     themeCard(theme)
                 }
             }
         }
-        .padding(22)
+        .padding(DesignMetrics.Spacing.s6)
         .frame(width: 740)
         .background(
-            LinearGradient(
-                colors: isDark
-                    ? [Color(red: 0.11, green: 0.13, blue: 0.17).opacity(0.90), Color(red: 0.06, green: 0.07, blue: 0.11).opacity(0.95)]
-                    : [Color.white.opacity(0.92), Color.white.opacity(0.78)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                LinearGradient(
+                    colors: isDark
+                        ? [Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.84), Color(red: 0.06, green: 0.07, blue: 0.10).opacity(0.92)]
+                        : [Color.white.opacity(0.88), Color.white.opacity(0.74)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
         )
-        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.x2l, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 30, style: .continuous)
-                .strokeBorder(isDark ? Color.white.opacity(0.16) : Color.white.opacity(0.94), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DesignMetrics.Radius.x2l, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: isDark
+                            ? [Color.white.opacity(0.22), Color.white.opacity(0.08)]
+                            : [Color.white, Color.black.opacity(0.08)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
         )
-        .shadow(color: .black.opacity(isDark ? 0.56 : 0.18), radius: 38, y: 18)
+        .shadow(color: .black.opacity(isDark ? 0.56 : 0.16), radius: 36, y: 16)
     }
 
     private func themeCard(_ theme: PrivacyShieldTheme) -> some View {
@@ -552,11 +571,11 @@ struct PrivacyShieldThemeHubView: View {
                 }
                 .padding(.horizontal, 2)
             }
-            .padding(10)
+            .padding(DesignMetrics.Spacing.s3)
             .background(bgColor)
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.lg, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                RoundedRectangle(cornerRadius: DesignMetrics.Radius.lg, style: .continuous)
                     .strokeBorder(borderColor, lineWidth: selected ? 1.5 : 1)
             )
         }
@@ -637,8 +656,8 @@ struct PrivacyShieldThemeHubView: View {
         }
     }
 
-    private var inkPrimary: Color { isDark ? Color(white: 0.97) : Color(white: 0.07) }
-    private var inkSecondary: Color { isDark ? Color.white.opacity(0.68) : Color(white: 0.42) }
+    private var inkPrimary: Color { CicadaPalette.inkPrimary(isDark: isDark) }
+    private var inkSecondary: Color { CicadaPalette.inkSecondary(isDark: isDark) }
 }
 
 // MARK: - Embedded Passive Touch ID / Apple Watch (LAAuthenticationView)

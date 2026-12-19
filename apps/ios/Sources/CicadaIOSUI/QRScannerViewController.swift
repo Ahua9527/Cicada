@@ -3,10 +3,15 @@ import AVFoundation
 import UIKit
 
 /// 原生 AVFoundation 二维码扫描器（仅用于扫描 Mac 端展示的 `cicada://pair?...` 配对码）。
+/// 采用暗场挖空遮罩 + 蝉翼翡翠青精密四角取景框 + 磨砂提示胶囊，聚焦扫码区域。
 public final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     private let onScanned: (String) -> Void
     private let session = AVCaptureSession()
     private var previewLayer: AVCaptureVideoPreviewLayer?
+    private let dimMaskLayer = CAShapeLayer()
+    private let cornerBracketLayer = CAShapeLayer()
+    private let reticleGuideView = UIView()
+    private let statusPill = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
     private let statusLabel = UILabel()
     private var didDeliver = false
 
@@ -24,6 +29,14 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
         super.viewDidLoad()
         view.backgroundColor = .black
         title = "扫码连接"
+
+        let navAppearance = UINavigationBarAppearance()
+        navAppearance.configureWithTransparentBackground()
+        navAppearance.titleTextAttributes = [.foregroundColor: UIColor.white]
+        navigationItem.standardAppearance = navAppearance
+        navigationItem.scrollEdgeAppearance = navAppearance
+        navigationController?.navigationBar.tintColor = .white
+
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             title: "取消",
             style: .plain,
@@ -37,6 +50,7 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        updateReticleOverlayPaths()
     }
 
     public override func viewWillDisappear(_ animated: Bool) {
@@ -45,32 +59,122 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
     }
 
     private func setupOverlayUI() {
-        let reticle = UIView()
-        reticle.translatesAutoresizingMaskIntoConstraints = false
-        reticle.layer.borderColor = UIColor.white.withAlphaComponent(0.88).cgColor
-        reticle.layer.borderWidth = 2
-        reticle.layer.cornerRadius = 24
-        reticle.backgroundColor = .clear
-        view.addSubview(reticle)
+        dimMaskLayer.fillRule = .evenOdd
+        dimMaskLayer.fillColor = UIColor.black.withAlphaComponent(0.54).cgColor
+        view.layer.addSublayer(dimMaskLayer)
+
+        cornerBracketLayer.fillColor = UIColor.clear.cgColor
+        cornerBracketLayer.strokeColor = GalleryPalette.jadeBright.cgColor
+        cornerBracketLayer.lineWidth = 3.5
+        cornerBracketLayer.lineCap = .round
+        cornerBracketLayer.lineJoin = .round
+        view.layer.addSublayer(cornerBracketLayer)
+
+        reticleGuideView.translatesAutoresizingMaskIntoConstraints = false
+        reticleGuideView.backgroundColor = .clear
+        reticleGuideView.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
+        reticleGuideView.layer.borderWidth = 1
+        reticleGuideView.layer.cornerRadius = GalleryMetrics.Radius.xl
+        reticleGuideView.layer.cornerCurve = .continuous
+        view.addSubview(reticleGuideView)
+
+        statusPill.translatesAutoresizingMaskIntoConstraints = false
+        statusPill.clipsToBounds = true
+        statusPill.layer.cornerRadius = 20
+        statusPill.layer.cornerCurve = .continuous
+        statusPill.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        statusPill.layer.borderWidth = 1
+        view.addSubview(statusPill)
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.text = "对准电脑「配对」页上的二维码"
-        statusLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        statusLabel.font = GalleryTypography.bodyStrong
         statusLabel.textColor = .white
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
-        view.addSubview(statusLabel)
+        statusPill.contentView.addSubview(statusLabel)
 
         NSLayoutConstraint.activate([
-            reticle.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            reticle.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -24),
-            reticle.widthAnchor.constraint(equalToConstant: 240),
-            reticle.heightAnchor.constraint(equalToConstant: 240),
+            reticleGuideView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            reticleGuideView.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -28),
+            reticleGuideView.widthAnchor.constraint(equalToConstant: 244),
+            reticleGuideView.heightAnchor.constraint(equalToConstant: 244),
 
-            statusLabel.topAnchor.constraint(equalTo: reticle.bottomAnchor, constant: 22),
-            statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 28),
-            statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -28),
+            statusPill.topAnchor.constraint(equalTo: reticleGuideView.bottomAnchor, constant: GalleryMetrics.Spacing.s6),
+            statusPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            statusPill.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -48),
+
+            statusLabel.topAnchor.constraint(equalTo: statusPill.contentView.topAnchor, constant: 10),
+            statusLabel.leadingAnchor.constraint(equalTo: statusPill.contentView.leadingAnchor, constant: 18),
+            statusLabel.trailingAnchor.constraint(equalTo: statusPill.contentView.trailingAnchor, constant: -18),
+            statusLabel.bottomAnchor.constraint(equalTo: statusPill.contentView.bottomAnchor, constant: -10),
         ])
+    }
+
+    private func updateReticleOverlayPaths() {
+        let holeRect = reticleGuideView.frame
+        guard holeRect.width > 0 else { return }
+
+        let maskPath = UIBezierPath(rect: view.bounds)
+        let cutoutPath = UIBezierPath(roundedRect: holeRect, cornerRadius: GalleryMetrics.Radius.xl)
+        maskPath.append(cutoutPath)
+        dimMaskLayer.frame = view.bounds
+        dimMaskLayer.path = maskPath.cgPath
+
+        let r: CGFloat = GalleryMetrics.Radius.xl
+        let arm: CGFloat = 24
+        let brackets = UIBezierPath()
+
+        // 左上角
+        brackets.move(to: CGPoint(x: holeRect.minX, y: holeRect.minY + r + arm))
+        brackets.addLine(to: CGPoint(x: holeRect.minX, y: holeRect.minY + r))
+        brackets.addArc(
+            withCenter: CGPoint(x: holeRect.minX + r, y: holeRect.minY + r),
+            radius: r,
+            startAngle: .pi,
+            endAngle: 1.5 * .pi,
+            clockwise: true
+        )
+        brackets.addLine(to: CGPoint(x: holeRect.minX + r + arm, y: holeRect.minY))
+
+        // 右上角
+        brackets.move(to: CGPoint(x: holeRect.maxX - r - arm, y: holeRect.minY))
+        brackets.addLine(to: CGPoint(x: holeRect.maxX - r, y: holeRect.minY))
+        brackets.addArc(
+            withCenter: CGPoint(x: holeRect.maxX - r, y: holeRect.minY + r),
+            radius: r,
+            startAngle: 1.5 * .pi,
+            endAngle: 0,
+            clockwise: true
+        )
+        brackets.addLine(to: CGPoint(x: holeRect.maxX, y: holeRect.minY + r + arm))
+
+        // 右下角
+        brackets.move(to: CGPoint(x: holeRect.maxX, y: holeRect.maxY - r - arm))
+        brackets.addLine(to: CGPoint(x: holeRect.maxX, y: holeRect.maxY - r))
+        brackets.addArc(
+            withCenter: CGPoint(x: holeRect.maxX - r, y: holeRect.maxY - r),
+            radius: r,
+            startAngle: 0,
+            endAngle: 0.5 * .pi,
+            clockwise: true
+        )
+        brackets.addLine(to: CGPoint(x: holeRect.maxX - r - arm, y: holeRect.maxY))
+
+        // 左下角
+        brackets.move(to: CGPoint(x: holeRect.minX + r + arm, y: holeRect.maxY))
+        brackets.addLine(to: CGPoint(x: holeRect.minX + r, y: holeRect.maxY))
+        brackets.addArc(
+            withCenter: CGPoint(x: holeRect.minX + r, y: holeRect.maxY - r),
+            radius: r,
+            startAngle: 0.5 * .pi,
+            endAngle: .pi,
+            clockwise: true
+        )
+        brackets.addLine(to: CGPoint(x: holeRect.minX, y: holeRect.maxY - r - arm))
+
+        cornerBracketLayer.frame = view.bounds
+        cornerBracketLayer.path = brackets.cgPath
     }
 
     private func configureCaptureSession() {

@@ -1,10 +1,11 @@
 import SwiftUI
 
-/// 通用容器卡片，供设置、维护区复用。
+/// 通用瓷质画廊容器卡片，供设置、维护区复用。
 struct Card<Header: View, Content: View>: View {
     let title: String
     @ViewBuilder let trailing: Header
     @ViewBuilder let content: () -> Content
+    @Environment(\.colorScheme) private var colorScheme
 
     init(title: String, @ViewBuilder trailing: () -> Header, @ViewBuilder content: @escaping () -> Content) {
         self.title = title
@@ -20,23 +21,19 @@ struct Card<Header: View, Content: View>: View {
     }
 
     var body: some View {
+        let isDark = colorScheme == .dark
         VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
-            HStack {
+            HStack(alignment: .center) {
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.cicadaTextSecondary)
+                    .font(CicadaTypography.cardTitle)
+                    .foregroundStyle(CicadaPalette.inkPrimary(isDark: isDark))
                 Spacer()
                 trailing
             }
             content()
         }
         .padding(DesignMetrics.Spacing.s5)
-        .background(Color.cicadaBgSurface2)
-        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.lg))
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignMetrics.Radius.lg)
-                .stroke(.cicadaBorderSubtle, lineWidth: 1)
-        )
+        .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.lg)
     }
 }
 
@@ -44,9 +41,9 @@ struct Card<Header: View, Content: View>: View {
     Card(title: "触发器") {
         VStack(alignment: .leading, spacing: 8) {
             Text("合盖触发")
-                .font(.subheadline)
+                .font(CicadaTypography.body)
             Text("电源断开触发")
-                .font(.subheadline)
+                .font(CicadaTypography.body)
         }
     }
     .padding()

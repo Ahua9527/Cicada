@@ -1,26 +1,31 @@
 import SwiftUI
 
-/// 内联消息（ok/err）。
+/// 内联状态消息（ok / err），连续曲率胶囊感微提示。
 struct InlineMessage: View {
     enum Kind { case ok, err }
     let kind: Kind
     let text: String
-
-    private var color: Color {
-        kind == .ok ? .cicadaAccent : .cicadaDanger
-    }
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let isDark = colorScheme == .dark
+        let color: Color = kind == .ok
+            ? CicadaPalette.jadeAccent(isDark: isDark)
+            : CicadaPalette.crimsonAccent(isDark: isDark)
+        let shape = RoundedRectangle(cornerRadius: DesignMetrics.Radius.xs, style: .continuous)
+
         HStack(spacing: DesignMetrics.Spacing.s2) {
             Image(systemName: kind == .ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                .font(.system(size: 12, weight: .semibold))
             Text(text)
+                .font(CicadaTypography.caption)
         }
-        .font(.caption)
         .padding(.horizontal, DesignMetrics.Spacing.s3)
-        .padding(.vertical, DesignMetrics.Spacing.s2)
-        .background(color.opacity(0.12))
+        .padding(.vertical, 6)
+        .background(color.opacity(isDark ? 0.15 : 0.10))
         .foregroundStyle(color)
-        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(color.opacity(0.24), lineWidth: 0.8))
     }
 }
 

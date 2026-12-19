@@ -5,6 +5,7 @@ import Security
 public struct ClientGrant: Codable, Equatable, Sendable {
     public let grantId: String
     public let deviceId: String
+    public let clientId: String?
     public let name: String
     public let tokenHash: String
     public let tokenPreview: String
@@ -17,6 +18,7 @@ public struct ClientGrant: Codable, Equatable, Sendable {
     public init(
         grantId: String,
         deviceId: String,
+        clientId: String? = nil,
         name: String,
         tokenHash: String,
         tokenPreview: String,
@@ -28,6 +30,7 @@ public struct ClientGrant: Codable, Equatable, Sendable {
     ) {
         self.grantId = grantId
         self.deviceId = deviceId
+        self.clientId = clientId
         self.name = name
         self.tokenHash = tokenHash
         self.tokenPreview = tokenPreview
@@ -46,6 +49,7 @@ public struct ClientGrant: Codable, Equatable, Sendable {
         ClientGrant(
             grantId: grantId,
             deviceId: deviceId,
+            clientId: clientId,
             name: name,
             tokenHash: tokenHash,
             tokenPreview: tokenPreview,
@@ -61,6 +65,13 @@ public struct ClientGrant: Codable, Equatable, Sendable {
 public struct ClientGrantCreateResult {
     public let grant: ClientGrant
     public let token: String
+    public let supersededGrants: [ClientGrant]
+
+    public init(grant: ClientGrant, token: String, supersededGrants: [ClientGrant] = []) {
+        self.grant = grant
+        self.token = token
+        self.supersededGrants = supersededGrants
+    }
 }
 
 public struct ClientGrantAuthorization {
@@ -85,17 +96,25 @@ public final class ClientGrantStore {
     public func create(
         deviceId: String,
         name: String,
+        clientId: String? = nil,
         commands: [String],
         ttlMs: Int64,
+        replaceExistingMatchingClient: Bool = false,
         now: Date = Date()
     ) throws -> ClientGrantCreateResult {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         let ttl = min(max(ttlMs, 1), Self.maxTtlMs)
         let token = "\(Self.tokenPrefix)\(Self.randomBase64URL(byteCount: 32))"
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmedName.isEmpty ? "Client" : trimmedName
+        let trimmedClientId = clientId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedClientId = (trimmedClientId?.isEmpty == false) ? trimmedClientId : nil
+
         let grant = ClientGrant(
             grantId: "grant-\(UUID().uuidString.lowercased())",
             deviceId: deviceId,
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Client" : name,
+            clientId: normalizedClientId,
+            name: resolvedName,
             tokenHash: Self.hashToken(token),
             tokenPreview: Self.previewToken(token),
             allowedCommands: Self.normalizeCommands(commands),
@@ -104,9 +123,30 @@ public final class ClientGrantStore {
             updatedAt: nowMs
         )
         var grants = try list()
+        var supersededGrants: [ClientGrant] = []
+        if replaceExistingMatchingClient {
+            for idx in grants.indices {
+                let existing = grants[idx]
+                guard existing.deviceId == deviceId,
+                      existing.revokedAt == nil,
+                      existing.expiresAt > nowMs
+                else { continue }
+
+                let matchesByClientId = normalizedClientId != nil && existing.clientId == normalizedClientId
+                let isLegacyClient = existing.clientId == nil || existing.clientId == "ios-client"
+                let matchesLegacyName = isLegacyClient
+                    && existing.name.caseInsensitiveCompare(resolvedName) == .orderedSame
+
+                if matchesByClientId || matchesLegacyName {
+                    let revoked = existing.revoked(now: nowMs)
+                    grants[idx] = revoked
+                    supersededGrants.append(revoked)
+                }
+            }
+        }
         grants.append(grant)
         try save(grants)
-        return ClientGrantCreateResult(grant: grant, token: token)
+        return ClientGrantCreateResult(grant: grant, token: token, supersededGrants: supersededGrants)
     }
 
     public func list() throws -> [ClientGrant] {

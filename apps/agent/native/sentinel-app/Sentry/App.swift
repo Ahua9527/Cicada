@@ -5,6 +5,7 @@
 //  Created by 秋星桥 on 5/24/25.
 //
 
+import AppKit
 import CicadaUI
 import SwiftUI
 
@@ -18,12 +19,13 @@ struct CicadaApp: SwiftUI.App {
                 .environmentObject(AppModel.shared)
                 .environmentObject(ControlCenterRouter.shared)
                 .hostMaintenanceInjections(appDelegate: appDelegate)
+                .background(MainWindowOpenBridge().frame(width: 0, height: 0))
         }
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(replacing: .appSettings) {
-                Button(String(localized: "Control Center...")) {
-                    _ = ControlCenterRouter.shared.open(.overview)
+                Button(String(localized: "Settings")) {
+                    _ = ControlCenterRouter.shared.open(.settings)
                 }
                 .keyboardShortcut(",", modifiers: [.command])
             }
@@ -38,38 +40,86 @@ struct CicadaApp: SwiftUI.App {
                     _ = ControlCenterRouter.shared.open(.overview)
                 }
 
-                Button(String(localized: "Connection")) {
-                    _ = ControlCenterRouter.shared.open(.settings)
-                }
-
                 Button(String(localized: "Pairing")) {
                     _ = ControlCenterRouter.shared.open(.maintenance)
+                }
+
+                Button(String(localized: "Settings")) {
+                    _ = ControlCenterRouter.shared.open(.settings)
                 }
             }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 920, height: 600)
         .windowResizability(.contentMinSize)
+    }
+}
 
-        MenuBarExtra {
-            MenuBarDropdown(onQuit: { NSApp.terminate(nil) })
-                .environmentObject(AppModel.shared)
-                .environmentObject(ControlCenterRouter.shared)
-                .environment(\.openControlCenter) { section in
-                    // ControlCenterRouter 共享单例是 @MainActor;nonisolated 闭包同步调
-                    // @MainActor 方法会触发并发硬错误,Task 派发(同 showSettings 模式)。
-                    Task { @MainActor in
-                        _ = ControlCenterRouter.shared.open(section)
-                    }
-                }
-        } label: {
-            ZStack {
-                Image(systemName: "eye")
-                MainWindowOpenBridge()
-                    .frame(width: 0, height: 0)
-            }
+/// 原生 AppKit 菜单栏眼睛图标控制器（替代 `MenuBarExtra(isInserted:)`，避免 SwiftUI 场景图在 macOS 27 下重建主菜单崩溃，并支持彻底隐藏/恢复顶部图标）。
+@MainActor
+final class MenuBarStatusItemController: NSObject {
+    static let shared = MenuBarStatusItemController()
+
+    private var statusItem: NSStatusItem?
+    private let popover: NSPopover = {
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = true
+        return pop
+    }()
+
+    private override init() {
+        super.init()
+    }
+
+    func setVisible(_ visible: Bool) {
+        if visible {
+            installIfNeeded()
+        } else {
+            remove()
         }
-        .menuBarExtraStyle(.window)
+    }
+
+    private func installIfNeeded() {
+        guard statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            button.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "Cicada")
+            button.image?.isTemplate = true
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+        }
+        statusItem = item
+    }
+
+    private func remove() {
+        popover.performClose(nil)
+        if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        guard let button = statusItem?.button else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+            return
+        }
+        let dropdown = MenuBarDropdown(onQuit: { NSApp.terminate(nil) })
+            .environmentObject(AppModel.shared)
+            .environmentObject(ControlCenterRouter.shared)
+            .environment(\.openControlCenter) { [weak self] section in
+                Task { @MainActor in
+                    self?.popover.performClose(nil)
+                    _ = ControlCenterRouter.shared.open(section)
+                }
+            }
+        let hosting = NSHostingController(rootView: dropdown)
+        hosting.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = hosting
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
     }
 }
 

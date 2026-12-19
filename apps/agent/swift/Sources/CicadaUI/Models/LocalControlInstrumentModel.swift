@@ -37,13 +37,14 @@ public struct AuthorizedClientRecord: Identifiable, Codable, Equatable, Sendable
         let lowerName = grant.name.lowercased()
         let kind: ClientKind = (lowerName.contains("mcp") || lowerName.contains("agent") || lowerName.contains("cli")) ? .mcp : .ios
         let expiresDate = Date(timeIntervalSince1970: Double(grant.expiresAt) / 1000.0)
+        let createdDate = Date(timeIntervalSince1970: Double(grant.createdAt) / 1000.0)
         let daysLeft = max(0, Int(ceil(expiresDate.timeIntervalSinceNow / 86_400.0)))
         let hasTest = grant.allowedCommands.contains("test_run_start")
         let hasShield = grant.allowedCommands.contains("privacy_shield_enable")
-        var tags: [String] = []
+        var tags: [String] = [Self.pairedTimeFormatter.string(from: createdDate) + " 配对"]
         if hasShield { tags.append("隐私幕帘") }
         if hasTest { tags.append("远程测试") }
-        if tags.isEmpty { tags.append("基础控制") }
+        if !hasShield && !hasTest { tags.append("基础控制") }
         tags.append("剩余 \(daysLeft) 天")
 
         return AuthorizedClientRecord(
@@ -55,6 +56,12 @@ public struct AuthorizedClientRecord: Identifiable, Codable, Equatable, Sendable
             expiresAt: expiresDate
         )
     }
+
+    private static let pairedTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM/dd HH:mm"
+        return formatter
+    }()
 }
 
 /// 本机离开保护三档模式。
@@ -121,6 +128,8 @@ public final class LocalInstrumentModel: ObservableObject {
     @Published public private(set) var rttHistory: [Int] = []
     /// LAN 直连监听端口（若 Bonjour 服务正在运行）。
     @Published public private(set) var localControlPort: UInt16?
+    /// 本机后台守护进程（cicada-agent）通过 UDS 控制通道是否可达。
+    @Published public private(set) var isDaemonReachable: Bool = false
     /// daemon 中是否已激活当前配对码（避免仅前端生成未注册导致扫码 403）。
     @Published public private(set) var hasActiveDaemonChallenge: Bool = false
     /// 当前真实运行中的工作会话剩余秒数（0 表示当前未处于定时租约中）。
@@ -209,7 +218,10 @@ public final class LocalInstrumentModel: ObservableObject {
         }
 
         if let daemonClient {
+            var responded = false
+
             if let policyResp = try? daemonClient.localPolicyGet(), policyResp.ok {
+                responded = true
                 if let policy = policyResp.localPolicy {
                     applyPolicy(policy)
                 }
@@ -222,6 +234,7 @@ public final class LocalInstrumentModel: ObservableObject {
                grantsResp.ok,
                let grants = grantsResp.clientGrants
             {
+                responded = true
                 authorizedClients = grants.filter(\.active).map(AuthorizedClientRecord.fromGrant)
             } else if let grantStore, let active = try? grantStore.activeGrants() {
                 authorizedClients = active.map(AuthorizedClientRecord.fromGrant)
@@ -230,6 +243,7 @@ public final class LocalInstrumentModel: ObservableObject {
             if let pendingResp = try? daemonClient.pairingPendingList(),
                pendingResp.ok
             {
+                responded = true
                 if let pending = pendingResp.pendingPairingRequests {
                     pendingPairingRequests = pending
                 }
@@ -245,11 +259,18 @@ public final class LocalInstrumentModel: ObservableObject {
             }
 
             if let wsResp = try? daemonClient.workSessionStatus(), wsResp.ok {
+                responded = true
                 let remaining = max(0, wsResp.workSessionRemainingSeconds ?? 0)
                 activeLeaseRemainingSeconds = remaining
                 if remaining > 0 {
                     nativePowerAssertionActive = true
                 }
+            }
+
+            isDaemonReachable = responded
+            if !responded {
+                localControlPort = nil
+                hasActiveDaemonChallenge = false
             }
         } else {
             if let policyStore {
@@ -266,6 +287,10 @@ public final class LocalInstrumentModel: ObservableObject {
     }
 
     public var isLocalDaemonReady: Bool {
+        isDaemonReachable || localControlPort != nil
+    }
+
+    public var isLocalNetworkReady: Bool {
         localControlPort != nil
     }
 
@@ -303,6 +328,7 @@ public final class LocalInstrumentModel: ObservableObject {
         )
         try? policyStore?.save(policy)
         if let resp = try? daemonClient?.localPolicySet(policy), resp.ok {
+            isDaemonReachable = true
             localControlPort = resp.localControlPort
         }
     }
@@ -347,6 +373,7 @@ public final class LocalInstrumentModel: ObservableObject {
            resp.ok,
            let code = resp.pairingCode
         {
+            isDaemonReachable = true
             pairingCode = code
             hasActiveDaemonChallenge = true
             localControlPort = resp.localControlPort ?? localControlPort
@@ -365,6 +392,7 @@ public final class LocalInstrumentModel: ObservableObject {
            resp.ok,
            let code = resp.pairingCode
         {
+            isDaemonReachable = true
             pairingCode = code
             hasActiveDaemonChallenge = true
             localControlPort = resp.localControlPort ?? localControlPort
@@ -467,6 +495,7 @@ public final class LocalInstrumentModel: ObservableObject {
                 approveClient(AuthorizedClientRecord.fromGrant(grant))
             }
             pendingPairingRequests.removeAll { $0.requestId == requestId }
+            refreshFromHost()
             return
         }
         toastMessage = "连接失败，请确认后台服务已开启"

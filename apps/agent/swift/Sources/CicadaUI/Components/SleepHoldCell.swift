@@ -1,27 +1,31 @@
 import SwiftUI
 
-/// SleepHold 数据卡片。
+/// SleepHold 状态指标微卡（内凹瓷槽 + 高对比数据层级）。
 struct SleepHoldCell: View {
     let cell: SleepHoldCellData
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+
         VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
             Text(cell.label)
-                .font(.caption2)
-                .foregroundStyle(.cicadaTextTertiary)
-                .textCase(.uppercase)
-                .tracking(0.5)
+                .font(CicadaTypography.caption)
+                .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
             Text(cell.value)
-                .font(cell.isMono ? .caption.monospaced() : .subheadline.weight(.medium))
-                .foregroundStyle(cell.ok ? AnyShapeStyle(.cicadaAccent) : AnyShapeStyle(.cicadaTextPrimary))
+                .font(cell.isMono ? CicadaTypography.code : CicadaTypography.cardTitle)
+                .monospacedDigit()
+                .foregroundStyle(cell.ok ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.inkPrimary(isDark: isDark))
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(DesignMetrics.Spacing.s3)
-        .background(Color.cicadaBgBase)
-        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md))
+        .padding(.horizontal, DesignMetrics.Spacing.s3)
+        .padding(.vertical, DesignMetrics.Spacing.s3)
+        .background(CicadaPalette.recessedWell(isDark: isDark))
+        .clipShape(shape)
         .overlay(
-            RoundedRectangle(cornerRadius: DesignMetrics.Radius.md)
-                .stroke(.cicadaBorderSubtle, lineWidth: 1)
+            shape.strokeBorder(CicadaPalette.hairline(isDark: isDark), lineWidth: 1)
         )
     }
 }

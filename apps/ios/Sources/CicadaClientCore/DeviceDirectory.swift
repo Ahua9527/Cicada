@@ -95,6 +95,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
     public var vpnEndpoint: URL?
     public var relayEndpoint: URL?
     public var isOnline: Bool
+    public var authorizationExpired: Bool
     public var activeRoute: RouteChannel
     public var latencyMs: Int?
     public var protectionMode: ProtectionVisualMode
@@ -115,6 +116,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         vpnEndpoint: URL? = nil,
         relayEndpoint: URL? = nil,
         isOnline: Bool = false,
+        authorizationExpired: Bool = false,
         activeRoute: RouteChannel = .relay,
         latencyMs: Int? = nil,
         protectionMode: ProtectionVisualMode = .awake,
@@ -134,6 +136,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.vpnEndpoint = vpnEndpoint
         self.relayEndpoint = relayEndpoint
         self.isOnline = isOnline
+        self.authorizationExpired = authorizationExpired
         self.activeRoute = activeRoute
         self.latencyMs = latencyMs
         self.protectionMode = protectionMode
@@ -144,6 +147,38 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.activeTestSessionId = activeTestSessionId
         self.testProgressFraction = testProgressFraction
         self.lastSeenAt = lastSeenAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceId, displayName, formFactor, publicKeyFingerprint
+        case lanEndpoint, vpnEndpoint, relayEndpoint
+        case isOnline, authorizationExpired, activeRoute, latencyMs
+        case protectionMode, shieldTheme, leaseMinutes
+        case lidCloseGuardEnabled, sentryArmed
+        case activeTestSessionId, testProgressFraction, lastSeenAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.deviceId = try c.decode(String.self, forKey: .deviceId)
+        self.displayName = try c.decode(String.self, forKey: .displayName)
+        self.formFactor = try c.decode(MacFormFactor.self, forKey: .formFactor)
+        self.publicKeyFingerprint = try c.decode(String.self, forKey: .publicKeyFingerprint)
+        self.lanEndpoint = try c.decodeIfPresent(URL.self, forKey: .lanEndpoint)
+        self.vpnEndpoint = try c.decodeIfPresent(URL.self, forKey: .vpnEndpoint)
+        self.relayEndpoint = try c.decodeIfPresent(URL.self, forKey: .relayEndpoint)
+        self.isOnline = try c.decodeIfPresent(Bool.self, forKey: .isOnline) ?? false
+        self.authorizationExpired = try c.decodeIfPresent(Bool.self, forKey: .authorizationExpired) ?? false
+        self.activeRoute = try c.decodeIfPresent(RouteChannel.self, forKey: .activeRoute) ?? .relay
+        self.latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs)
+        self.protectionMode = try c.decodeIfPresent(ProtectionVisualMode.self, forKey: .protectionMode) ?? .awake
+        self.shieldTheme = try c.decodeIfPresent(ShieldMaterialTheme.self, forKey: .shieldTheme) ?? .sheerSilk
+        self.leaseMinutes = try c.decodeIfPresent(Int.self, forKey: .leaseMinutes) ?? 120
+        self.lidCloseGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .lidCloseGuardEnabled) ?? true
+        self.sentryArmed = try c.decodeIfPresent(Bool.self, forKey: .sentryArmed) ?? false
+        self.activeTestSessionId = try c.decodeIfPresent(String.self, forKey: .activeTestSessionId)
+        self.testProgressFraction = try c.decodeIfPresent(Double.self, forKey: .testProgressFraction) ?? 0
+        self.lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt) ?? Date()
     }
 }
 

@@ -9,7 +9,7 @@ struct FolderGridButton: View {
     }
 
     private var columns: [GridItem] {
-        Array(repeating: GridItem(.flexible()), count: Self.columnCount(for: actions.count))
+        Array(repeating: GridItem(.flexible(), spacing: DesignMetrics.Spacing.s3), count: Self.columnCount(for: actions.count))
     }
 
     var body: some View {
@@ -21,10 +21,11 @@ struct FolderGridButton: View {
     }
 }
 
-/// 单个文件夹操作按钮。
+/// 单个文件夹操作按钮（连续曲率瓷槽 + 语义化悬停描边 + 触感反馈）。
 struct FolderButton: View {
     let action: FolderAction
     @State private var hover = false
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -38,7 +39,10 @@ struct FolderButton: View {
                     content
                 }
             } else {
-                Button(action: action.action) {
+                Button {
+                    CicadaHaptics.tap()
+                    action.action()
+                } label: {
                     content
                 }
                 .buttonStyle(.plain)
@@ -46,7 +50,6 @@ struct FolderButton: View {
         }
         .onHover { isHovering in
             if reduceMotion {
-                // 减弱动态效果：只保留颜色变化，不做弹簧动画。
                 hover = isHovering
             } else {
                 withAnimation(CicadaMotion.hoverSpring) {
@@ -57,25 +60,39 @@ struct FolderButton: View {
     }
 
     private var content: some View {
-        VStack(spacing: DesignMetrics.Spacing.s2) {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+        let accentHover: Color = action.isDanger
+            ? CicadaPalette.crimsonMid
+            : CicadaPalette.jadeMid
+
+        return VStack(spacing: DesignMetrics.Spacing.s2) {
             Image(systemName: action.systemImage)
-                .font(.title3)
-                .foregroundStyle(action.isDanger ? .cicadaDanger : .cicadaTextPrimary)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(action.isDanger ? CicadaPalette.crimsonAccent(isDark: isDark) : (hover ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.inkPrimary(isDark: isDark)))
+                .frame(width: 34, height: 34)
+                .background(
+                    hover
+                        ? accentHover.opacity(isDark ? 0.18 : 0.11)
+                        : CicadaPalette.elevatedCard(isDark: isDark)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
             Text(action.label)
-                .font(.caption)
-                .foregroundStyle(.cicadaTextSecondary)
+                .font(CicadaTypography.caption)
+                .foregroundStyle(action.isDanger ? CicadaPalette.crimsonAccent(isDark: isDark) : CicadaPalette.inkSecondary(isDark: isDark))
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity)
-        .padding(DesignMetrics.Spacing.s4)
-        .background(hover ? Color.cicadaAccent.opacity(0.12) : Color.cicadaBgBase)
+        .padding(.vertical, DesignMetrics.Spacing.s4)
+        .padding(.horizontal, DesignMetrics.Spacing.s3)
+        .background(hover ? accentHover.opacity(isDark ? 0.12 : 0.07) : CicadaPalette.recessedWell(isDark: isDark))
+        .clipShape(shape)
         .overlay(
-            RoundedRectangle(cornerRadius: DesignMetrics.Radius.md)
-                .stroke(
-                    hover ? AnyShapeStyle(.cicadaAccent.opacity(0.3)) : AnyShapeStyle(.cicadaBorderSubtle),
-                    lineWidth: 1
-                )
+            shape.strokeBorder(
+                hover ? accentHover.opacity(0.36) : CicadaPalette.hairline(isDark: isDark),
+                lineWidth: 1
+            )
         )
-        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md))
         .scaleEffect(CicadaMotion.hoverScale(isHovering: hover, reduceMotion: reduceMotion))
     }
 }

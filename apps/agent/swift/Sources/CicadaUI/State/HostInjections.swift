@@ -261,6 +261,40 @@ extension EnvironmentValues {
     }
 }
 
+// MARK: - Menu Bar Icon Visibility
+
+/// 菜单栏眼睛图标显示状态存储（避免在 `SwiftUI.App` 上直接放 `@AppStorage` 触发 `AppGraph` 菜单循环重建）。
+@MainActor
+public final class MenuBarIconStore: ObservableObject {
+    @Published public var isVisible: Bool {
+        didSet {
+            guard oldValue != isVisible else { return }
+            onChange(isVisible)
+        }
+    }
+
+    private let onChange: (Bool) -> Void
+
+    public init(
+        isVisible: Bool = true,
+        onChange: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.isVisible = isVisible
+        self.onChange = onChange
+    }
+}
+
+private struct MenuBarIconStoreKey: EnvironmentKey {
+    static let defaultValue: MenuBarIconStore? = nil
+}
+
+extension EnvironmentValues {
+    public var menuBarIconStore: MenuBarIconStore? {
+        get { self[MenuBarIconStoreKey.self] }
+        set { self[MenuBarIconStoreKey.self] = newValue }
+    }
+}
+
 // MARK: - Open Control Center
 
 private struct OpenControlCenterKey: EnvironmentKey {

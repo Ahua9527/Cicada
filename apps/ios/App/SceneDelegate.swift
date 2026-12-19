@@ -31,6 +31,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         rootController = root
 
         let window = UIWindow(windowScene: windowScene)
+        window.tintColor = GalleryPalette.jadeMid
         window.rootViewController = root
         window.makeKeyAndVisible()
         self.window = window

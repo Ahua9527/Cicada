@@ -2,33 +2,73 @@
 import CicadaClientCore
 import UIKit
 
+public enum GalleryMetrics {
+    /// 4pt / 8pt 网格间距体系（与 macOS `DesignMetrics.Spacing` 同源）。
+    public enum Spacing {
+        public static let s1: CGFloat = 4
+        public static let s2: CGFloat = 8
+        public static let s3: CGFloat = 12
+        public static let s4: CGFloat = 16
+        public static let s5: CGFloat = 20
+        public static let s6: CGFloat = 24
+        public static let s8: CGFloat = 32
+    }
+
+    /// 连续曲率圆角层级（同心圆角定律，全端收敛为 5 档）。
+    public enum Radius {
+        public static let xs: CGFloat = 8
+        public static let sm: CGFloat = 12
+        public static let md: CGFloat = 16
+        public static let lg: CGFloat = 20
+        public static let xl: CGFloat = 24
+    }
+
+    /// 统一屏幕水平边距。
+    public static let screenMargin: CGFloat = 20
+}
+
+public enum GalleryTypography {
+    public static let brand = UIFont.systemFont(ofSize: 25, weight: .bold)
+    public static let displayMetric = UIFont.monospacedDigitSystemFont(ofSize: 28, weight: .bold)
+    public static let heroTitle = UIFont.systemFont(ofSize: 22, weight: .bold)
+    public static let cardTitle = UIFont.systemFont(ofSize: 15, weight: .semibold)
+    public static let body = UIFont.systemFont(ofSize: 13.5, weight: .regular)
+    public static let bodyStrong = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
+    public static let sectionHeader = UIFont.systemFont(ofSize: 13, weight: .semibold)
+    public static let caption = UIFont.systemFont(ofSize: 12, weight: .medium)
+    /// 中英混排 + 数字场景使用等宽数字系统字体，避免中文回退到僵硬等宽字形。
+    public static let tabularCaption = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+    /// 纯 URL / 终端日志专用等宽字体。
+    public static let code = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+}
+
 public enum GalleryPalette {
-    /// 建筑感画廊底布：微暖柔灰，让纯白瓷质卡片真正浮起形成层次。
+    /// 建筑感画廊底布：微冷瓷灰（Light `#F4F5F7`）/ 黑曜石（Dark `#0B0C10`），与 macOS 完全同源。
     public static var canvas: UIColor {
         UIColor { traits in
             traits.userInterfaceStyle == .dark
                 ? UIColor(red: 0.043, green: 0.047, blue: 0.063, alpha: 1) // #0B0C10
-                : UIColor(red: 0.953, green: 0.957, blue: 0.965, alpha: 1) // #F3F4F6
+                : UIColor(red: 0.957, green: 0.961, blue: 0.969, alpha: 1) // #F4F5F7
         }
     }
 
-    /// 抬升态纯白瓷质卡片表面。
+    /// 抬升态纯白瓷质卡片表面（Light `#FFFFFF` / Dark `#15171E`）。
     public static var elevatedCard: UIColor {
         UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.094, green: 0.102, blue: 0.125, alpha: 1) // #181A20
+                ? UIColor(red: 0.082, green: 0.090, blue: 0.118, alpha: 1) // #15171E
                 : UIColor.white                                           // #FFFFFF
         }
     }
 
     public static var ceramicTile: UIColor { elevatedCard }
 
-    /// 凹槽轨道色（瓷白石英分段底槽、滑块底槽、次级按钮）。
+    /// 凹槽轨道色（瓷白石英分段底槽、滑块底槽、次级输入槽）。
     public static var recessedTrack: UIColor {
         UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.114, green: 0.122, blue: 0.149, alpha: 1) // #1D1F26
-                : UIColor(red: 0.922, green: 0.930, blue: 0.945, alpha: 1) // #EBECEF
+                ? UIColor(red: 0.110, green: 0.118, blue: 0.149, alpha: 1) // #1C1E26
+                : UIColor(red: 0.925, green: 0.933, blue: 0.949, alpha: 1) // #ECEEF2
         }
     }
 
@@ -36,7 +76,7 @@ public enum GalleryPalette {
     public static var segmentThumb: UIColor {
         UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.188, green: 0.204, blue: 0.251, alpha: 1)
+                ? UIColor(red: 0.145, green: 0.157, blue: 0.204, alpha: 1) // #252834
                 : UIColor.white
         }
     }
@@ -45,24 +85,44 @@ public enum GalleryPalette {
     public static var hairline: UIColor {
         UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.085)
-                : UIColor.black.withAlphaComponent(0.055)
+                ? UIColor.white.withAlphaComponent(0.09)
+                : UIColor.black.withAlphaComponent(0.07)
         }
     }
 
+    /// 悬停/交互强化边线。
+    public static var hairlineStrong: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.16)
+                : UIColor.black.withAlphaComponent(0.12)
+        }
+    }
+
+    /// 主文字墨色（Light `#111318` / Dark `#F5F7FA`，对比度 > 16:1）。
     public static var inkPrimary: UIColor {
         UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.965, green: 0.970, blue: 0.980, alpha: 1)
-                : UIColor(red: 0.067, green: 0.071, blue: 0.086, alpha: 1) // #111216
+                ? UIColor(red: 0.961, green: 0.969, blue: 0.980, alpha: 1) // #F5F7FA
+                : UIColor(red: 0.067, green: 0.075, blue: 0.094, alpha: 1) // #111318
         }
     }
 
+    /// 次级正文墨色（Light `#525866` / Dark `#9CA3B2`，对比度 > 6.3:1）。
     public static var inkSecondary: UIColor {
         UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.56)
-                : UIColor(red: 0.36, green: 0.38, blue: 0.42, alpha: 1)
+                ? UIColor(red: 0.612, green: 0.639, blue: 0.698, alpha: 1) // #9CA3B2
+                : UIColor(red: 0.322, green: 0.345, blue: 0.400, alpha: 1) // #525866
+        }
+    }
+
+    /// 辅助元数据墨色（Light `#666D7C` / Dark `#7E8696`，满足 WCAG AA ≥ 4.6:1）。
+    public static var inkTertiary: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.494, green: 0.525, blue: 0.588, alpha: 1) // #7E8696
+                : UIColor(red: 0.400, green: 0.427, blue: 0.486, alpha: 1) // #666D7C
         }
     }
 
@@ -92,6 +152,15 @@ public enum GalleryPalette {
         }
     }
 
+    /// 专供文字与小图标的高对比翡翠前景色（Light `#0B7A55` ≥ 4.7:1 / Dark `#3DDCA7`）。
+    public static var jadeText: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.239, green: 0.863, blue: 0.655, alpha: 1) // #3DDCA7
+                : UIColor(red: 0.043, green: 0.478, blue: 0.333, alpha: 1) // #0B7A55
+        }
+    }
+
     // MARK: - 哨兵熔岩琥珀（Sentry Amber-Ember）
 
     public static let emberDeep = UIColor(red: 0.722, green: 0.231, blue: 0.043, alpha: 1)   // #B83B0B
@@ -102,44 +171,116 @@ public enum GalleryPalette {
     public static var obsidianPillText: UIColor { .white }
 
     public static let emerald = UIColor(red: 0.071, green: 0.604, blue: 0.427, alpha: 1)
-    public static let amber = UIColor(red: 0.851, green: 0.467, blue: 0.024, alpha: 1)
-    public static let crimson = UIColor(red: 0.863, green: 0.149, blue: 0.149, alpha: 1)
+    public static var amber: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.961, green: 0.620, blue: 0.043, alpha: 1) // #F59E0B
+                : UIColor(red: 0.706, green: 0.325, blue: 0.035, alpha: 1) // #B45309
+        }
+    }
+    public static var crimson: UIColor {
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.973, green: 0.443, blue: 0.443, alpha: 1) // #F87171
+                : UIColor(red: 0.784, green: 0.118, blue: 0.118, alpha: 1) // #C81E1E
+        }
+    }
 }
 
+@MainActor
 public enum GalleryStyle {
-    /// 为瓷质卡片施加柔和漫散射阴影与细腻边缘高光（选中态使用蝉翼翡翠青微亮边）。
+    /// 为瓷质卡片施加柔和漫散射阴影与细腻边缘高光，并自动响应系统深浅色切换重新解析 `CGColor`。
     public static func applyCardElevation(
         _ view: UIView,
-        cornerRadius: CGFloat = 22,
+        cornerRadius: CGFloat = GalleryMetrics.Radius.lg,
         emphasized: Bool = false
     ) {
         view.backgroundColor = GalleryPalette.elevatedCard
         view.layer.cornerRadius = cornerRadius
         view.layer.cornerCurve = .continuous
-        view.layer.borderWidth = emphasized ? 1.4 : (1 / UIScreen.main.scale)
-        view.layer.borderColor = emphasized
-            ? GalleryPalette.jadeMid.withAlphaComponent(0.45).cgColor
-            : GalleryPalette.hairline.cgColor
-        view.layer.shadowColor = (emphasized ? GalleryPalette.jadeDeep : UIColor.black).cgColor
-        view.layer.shadowOpacity = emphasized ? 0.14 : 0.055
-        view.layer.shadowRadius = emphasized ? 20 : 16
-        view.layer.shadowOffset = CGSize(width: 0, height: emphasized ? 8 : 6)
         view.layer.masksToBounds = false
+
+        let updateLayers: (UIView) -> Void = { target in
+            let traits = target.traitCollection
+            let isDark = traits.userInterfaceStyle == .dark
+            target.layer.borderWidth = emphasized ? 1.35 : (1 / max(1, target.traitCollection.displayScale))
+            target.layer.borderColor = emphasized
+                ? GalleryPalette.jadeMid.resolvedColor(with: traits).withAlphaComponent(isDark ? 0.52 : 0.44).cgColor
+                : GalleryPalette.hairline.resolvedColor(with: traits).cgColor
+            target.layer.shadowColor = (emphasized
+                ? GalleryPalette.jadeDeep.resolvedColor(with: traits)
+                : UIColor.black).cgColor
+            target.layer.shadowOpacity = isDark
+                ? (emphasized ? 0.36 : 0.30)
+                : (emphasized ? 0.13 : 0.06)
+            target.layer.shadowRadius = emphasized ? 18 : 14
+            target.layer.shadowOffset = CGSize(width: 0, height: emphasized ? 7 : 5)
+        }
+
+        updateLayers(view)
+        view.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (target: UIView, _) in
+            updateLayers(target)
+        }
     }
 
-    /// 为任意 UIControl / UIButton 附加统一弹性微交互按压动画与触感反馈。
+    /// 统一的内凹输入槽样式（连续曲率圆角 + 自适应细边 + 左右留白）。
+    public static func applyInputWell(
+        _ field: UITextField,
+        cornerRadius: CGFloat = GalleryMetrics.Radius.sm,
+        height: CGFloat = 44
+    ) {
+        field.borderStyle = .none
+        field.backgroundColor = GalleryPalette.recessedTrack
+        field.textColor = GalleryPalette.inkPrimary
+        field.tintColor = GalleryPalette.jadeMid
+        field.layer.cornerRadius = cornerRadius
+        field.layer.cornerCurve = .continuous
+        field.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 14, height: 1))
+        field.leftViewMode = .always
+        if field.clearButtonMode == .never {
+            field.rightView = UIView(frame: CGRect(x: 0, y: 0, width: 14, height: 1))
+            field.rightViewMode = .always
+        }
+        field.heightAnchor.constraint(equalToConstant: height).isActive = true
+
+        let updateBorder: (UITextField) -> Void = { target in
+            let traits = target.traitCollection
+            target.layer.borderWidth = 1 / max(1, traits.displayScale)
+            target.layer.borderColor = GalleryPalette.hairline.resolvedColor(with: traits).cgColor
+        }
+        updateBorder(field)
+        field.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (target: UITextField, _) in
+            updateBorder(target)
+        }
+    }
+
+    /// 为任意 UIControl / UIButton 附加统一弹性微交互按压动画与触感反馈（尊重减弱动态效果）。
     public static func attachTactileFeedback(
         to control: UIControl,
         pressedScale: CGFloat = 0.955,
         hapticStyle: UIImpactFeedbackGenerator.FeedbackStyle = .light
     ) {
         control.addAction(UIAction { [weak control] _ in
+            guard let control else { return }
+            if UIAccessibility.isReduceMotionEnabled {
+                UIView.animate(withDuration: 0.10, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+                    control.alpha = 0.82
+                }
+                return
+            }
             UIView.animate(withDuration: 0.11, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
-                control?.transform = CGAffineTransform(scaleX: pressedScale, y: pressedScale)
+                control.transform = CGAffineTransform(scaleX: pressedScale, y: pressedScale)
             }
         }, for: [.touchDown, .touchDragEnter])
 
         control.addAction(UIAction { [weak control] _ in
+            guard let control else { return }
+            if UIAccessibility.isReduceMotionEnabled {
+                UIView.animate(withDuration: 0.14, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+                    control.alpha = 1
+                }
+                return
+            }
             UIView.animate(
                 withDuration: 0.30,
                 delay: 0,
@@ -147,12 +288,19 @@ public enum GalleryStyle {
                 initialSpringVelocity: 0.55,
                 options: [.allowUserInteraction, .beginFromCurrentState]
             ) {
-                control?.transform = .identity
+                control.transform = .identity
             }
         }, for: [.touchCancel, .touchDragExit, .touchUpOutside])
 
         control.addAction(UIAction { [weak control] _ in
             UIImpactFeedbackGenerator(style: hapticStyle).impactOccurred()
+            guard let control else { return }
+            if UIAccessibility.isReduceMotionEnabled {
+                UIView.animate(withDuration: 0.14, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+                    control.alpha = 1
+                }
+                return
+            }
             UIView.animate(
                 withDuration: 0.32,
                 delay: 0,
@@ -160,12 +308,12 @@ public enum GalleryStyle {
                 initialSpringVelocity: 0.6,
                 options: [.allowUserInteraction, .beginFromCurrentState]
             ) {
-                control?.transform = .identity
+                control.transform = .identity
             }
         }, for: .touchUpInside)
     }
 
-    /// 构造统一的「蝉翼翡翠青」主操作按钮（带阴影与弹性按压微交互）。
+    /// 构造统一的「蝉翼翡翠青」主操作按钮（连续曲率 + 动态阴影 + 弹性按压微交互）。
     public static func makePrimaryJadeButton(
         title: String,
         symbol: String? = nil,
@@ -183,16 +331,26 @@ public enum GalleryStyle {
             )
             config.imagePadding = 8
         }
-        config.cornerStyle = .large
+        config.cornerStyle = .fixed
+        config.background.cornerRadius = GalleryMetrics.Radius.md
         config.baseBackgroundColor = GalleryPalette.jadeMid
         config.baseForegroundColor = .white
 
         let button = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
         button.heightAnchor.constraint(equalToConstant: height).isActive = true
-        button.layer.shadowColor = GalleryPalette.jadeDeep.cgColor
-        button.layer.shadowOpacity = 0.28
-        button.layer.shadowRadius = 12
-        button.layer.shadowOffset = CGSize(width: 0, height: 6)
+        button.layer.cornerCurve = .continuous
+        let applyShadow: (UIButton) -> Void = { target in
+            let traits = target.traitCollection
+            let isDark = traits.userInterfaceStyle == .dark
+            target.layer.shadowColor = GalleryPalette.jadeDeep.resolvedColor(with: traits).cgColor
+            target.layer.shadowOpacity = isDark ? 0.38 : 0.26
+            target.layer.shadowRadius = 12
+            target.layer.shadowOffset = CGSize(width: 0, height: 6)
+        }
+        applyShadow(button)
+        button.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (target: UIButton, _) in
+            applyShadow(target)
+        }
         attachTactileFeedback(to: button, pressedScale: 0.96, hapticStyle: .medium)
         return button
     }
@@ -677,7 +835,7 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         // 右侧 4h 像素级反色标签对
         for label in [rightDarkLabel, rightWhiteLabel] {
             label.text = "4h"
-            label.font = .monospacedSystemFont(ofSize: 12.5, weight: .semibold)
+            label.font = GalleryTypography.tabularCaption
             label.textAlignment = .right
             label.isUserInteractionEnabled = false
             addSubview(label)
@@ -722,8 +880,8 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
             UIColor.white.withAlphaComponent(0.32).cgColor,
             UIColor.white.withAlphaComponent(0.0).cgColor,
         ]
-        rightDarkLabel.textColor = isDark ? UIColor.white.withAlphaComponent(0.55) : UIColor(white: 0.42, alpha: 1)
-        capsuleRimView.layer.borderColor = (isDark ? UIColor.white.withAlphaComponent(0.14) : UIColor.black.withAlphaComponent(0.075)).cgColor
+        rightDarkLabel.textColor = GalleryPalette.inkSecondary.resolvedColor(with: traitCollection)
+        capsuleRimView.layer.borderColor = GalleryPalette.hairline.resolvedColor(with: traitCollection).cgColor
     }
 
     public func setMinutes(_ newMinutes: Int, animated: Bool = false) {

@@ -12,55 +12,55 @@ public struct MonitoringOverlayContent: View {
             VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
                 HStack(spacing: 7) {
                     Circle()
-                        .fill(Color(red: 0.96, green: 0.52, blue: 0.14))
+                        .fill(CicadaPalette.emberBright)
                         .frame(width: 6.5, height: 6.5)
-                        .shadow(color: Color(red: 0.96, green: 0.52, blue: 0.14).opacity(0.8), radius: 5)
+                        .shadow(color: CicadaPalette.emberMid.opacity(0.85), radius: 5)
                     Text("离席守护")
-                        .font(.system(size: 11, weight: .semibold))
-                        .tracking(0.8)
-                        .foregroundStyle(.white.opacity(0.68))
+                        .font(CicadaTypography.caption)
+                        .tracking(0.6)
+                        .foregroundStyle(.white.opacity(0.78))
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 5)
-                .background(.white.opacity(0.06))
+                .background(.white.opacity(0.07))
                 .clipShape(Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.10), lineWidth: 0.8))
+                .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 0.8))
 
                 Spacer()
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("正在守护")
-                        .font(.system(size: 28, weight: .heavy))
-                        .tracking(-0.4)
+                        .font(.system(size: 28, weight: .bold))
+                        .tracking(-0.5)
                         .foregroundStyle(.white)
 
                     Text("电脑已锁定，正在守护现场安全。")
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundStyle(.white.opacity(0.72))
+                        .font(CicadaTypography.body)
+                        .foregroundStyle(.white.opacity(0.76))
                 }
 
                 Text("合盖、断电或断网将立即报警")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.42))
-                    .padding(.top, 8)
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(.white.opacity(0.56))
+                    .padding(.top, DesignMetrics.Spacing.s2)
             }
-            .padding(32)
+            .padding(DesignMetrics.Spacing.s8)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
 
             // 极细光学分隔丝
             Rectangle()
                 .fill(
                     LinearGradient(
-                        colors: [.clear, .white.opacity(0.14), .clear],
+                        colors: [.clear, .white.opacity(0.16), .clear],
                         startPoint: .top,
                         endPoint: .bottom
                     )
                 )
                 .frame(width: 1)
-                .padding(.vertical, 28)
+                .padding(.vertical, DesignMetrics.Spacing.s7)
 
             AlarmEye(mode: .armed)
-                .padding(.horizontal, 34)
+                .padding(.horizontal, DesignMetrics.Spacing.s8)
                 .accessibilityHidden(true)
         }
         .frame(width: 660, height: 316, alignment: .center)
@@ -72,5 +72,5 @@ public struct MonitoringOverlayContent: View {
 #Preview {
     MonitoringOverlayContent()
         .background(Color(red: 0.08, green: 0.07, blue: 0.09).opacity(0.9))
-        .clipShape(RoundedRectangle(cornerRadius: 34))
+        .clipShape(RoundedRectangle(cornerRadius: 34, style: .continuous))
 }

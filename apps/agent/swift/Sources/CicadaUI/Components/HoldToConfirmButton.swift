@@ -113,14 +113,14 @@ struct HoldToConfirmButton<Label: View>: View {
                         .opacity(reduceMotion ? progress : 1)
                         .allowsHitTesting(false)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.accessibilityLabel)
         .accessibilityHint(copy.accessibilityHint)
         .overlay {
             Color.clear
-                .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .accessibilityHidden(true)
                 .onLongPressGesture(
                     minimumDuration: HoldToConfirmTiming.holdDuration,

@@ -1,3 +1,4 @@
+import CicadaUI
 import SwiftUI
 
 struct NotchNotificationWindowView: View {
@@ -62,24 +63,26 @@ struct NotchNotificationWindowView: View {
 
     private var header: some View {
         HStack {
-            Text("Cicada")
+            Text("cicada.")
+                .font(CicadaTypography.brand)
+                .tracking(-0.5)
                 .foregroundStyle(.white)
             Spacer()
             Button(action: vm.dismissNotification) {
                 Image(systemName: "xmark")
-                    .foregroundStyle(.white)
-                    .frame(width: 28, height: 28)
-                    .background(dismissHover ? Color.white.opacity(0.08) : Color.clear)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .contentShape(Rectangle())
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(dismissHover ? 1 : 0.72))
+                    .frame(width: 26, height: 26)
+                    .background(dismissHover ? Color.white.opacity(0.14) : Color.white.opacity(0.06))
+                    .clipShape(Circle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .onHover { dismissHover = $0 }
             .onDisappear { dismissHover = false }
-            .animation(.easeOut(duration: 0.1), value: dismissHover)
+            .animation(.easeOut(duration: 0.12), value: dismissHover)
             .accessibilityLabel(String(localized: "Dismiss notification"))
         }
-        .font(.system(.headline, design: .rounded))
     }
 
     private var notch: some View {

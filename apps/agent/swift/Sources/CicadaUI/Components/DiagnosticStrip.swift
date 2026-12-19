@@ -1,26 +1,33 @@
 import SwiftUI
 
-/// 琥珀色告警条，仅在 `diagnostic != nil` 时出现。
+/// 语义告警条（支持 `.warn` 琥珀与 `.danger` 绯红），仅在 `diagnostic != nil` 时出现。
 struct DiagnosticStrip: View {
     let diag: Diagnostic
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let isDark = colorScheme == .dark
+        let tint: Color = diag.level == .danger
+            ? CicadaPalette.crimsonAccent(isDark: isDark)
+            : CicadaPalette.amberAccent(isDark: isDark)
+        let shape = RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+
         HStack(alignment: .top, spacing: DesignMetrics.Spacing.s3) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.cicadaWarn)
+            Image(systemName: diag.level == .danger ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.top, 1)
             Text(diag.message)
-                .font(.caption)
-                .foregroundStyle(.cicadaWarn)
+                .font(CicadaTypography.caption)
+                .foregroundStyle(tint)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer()
         }
         .padding(.horizontal, DesignMetrics.Spacing.s4)
         .padding(.vertical, DesignMetrics.Spacing.s3)
-        .background(Color.cicadaWarn.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md))
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignMetrics.Radius.md)
-                .stroke(.cicadaWarn.opacity(0.2), lineWidth: 1)
-        )
+        .background(tint.opacity(isDark ? 0.14 : 0.09))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(tint.opacity(0.28), lineWidth: 1))
     }
 }
 

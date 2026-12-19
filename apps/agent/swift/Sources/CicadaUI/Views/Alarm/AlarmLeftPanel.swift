@@ -9,17 +9,17 @@ struct AlarmLeftPanel: View {
         VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(Color(red: 1.0, green: 0.32, blue: 0.28))
+                    .fill(CicadaPalette.crimsonBright)
                     .frame(width: 7, height: 7)
-                    .shadow(color: Color.red.opacity(0.9), radius: 6)
+                    .shadow(color: CicadaPalette.crimsonMid.opacity(0.9), radius: 6)
                 Text("异常警报")
-                    .font(.system(size: 11, weight: .bold))
-                    .tracking(0.8)
-                    .foregroundStyle(.white.opacity(0.92))
+                    .font(CicadaTypography.caption)
+                    .tracking(0.6)
+                    .foregroundStyle(.white.opacity(0.94))
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 11)
             .padding(.vertical, 5)
-            .background(Color.red.opacity(0.28))
+            .background(CicadaPalette.crimsonMid.opacity(0.32))
             .clipShape(Capsule())
             .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8))
 
@@ -27,19 +27,19 @@ struct AlarmLeftPanel: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("发现异常")
-                    .font(.system(size: 27, weight: .heavy))
-                    .tracking(-0.4)
+                    .font(.system(size: 28, weight: .bold))
+                    .tracking(-0.5)
                     .foregroundStyle(.white)
 
                 if !reason.isEmpty {
                     Text(reason)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(CicadaTypography.cardTitle)
                         .foregroundStyle(Color(red: 1.0, green: 0.86, blue: 0.78))
                 }
 
                 Text("已记录本次异常并发送提醒。")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(.white.opacity(0.76))
+                    .font(CicadaTypography.body)
+                    .foregroundStyle(.white.opacity(0.80))
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel(alertSummary)
@@ -48,9 +48,9 @@ struct AlarmLeftPanel: View {
                 Label("解除警报", systemImage: "stop.fill")
             }
             .buttonStyle(AlarmStopButtonStyle())
-            .padding(.top, 10)
+            .padding(.top, DesignMetrics.Spacing.s3)
         }
-        .padding(32)
+        .padding(DesignMetrics.Spacing.s8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
@@ -62,18 +62,38 @@ struct AlarmLeftPanel: View {
 
 private struct AlarmStopButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 13, weight: .semibold))
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(.white.opacity(configuration.isPressed ? 0.78 : 0.94))
-            .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.10))
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(Color.red.opacity(0.55), lineWidth: 1.2)
-            )
-            .shadow(color: .black.opacity(0.26), radius: 10, y: 4)
+        AlarmStopButtonBody(configuration: configuration)
+    }
+
+    private struct AlarmStopButtonBody: View {
+        let configuration: Configuration
+        @State private var isHovered = false
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            configuration.label
+                .font(CicadaTypography.bodyStrong)
+                .padding(.horizontal, DesignMetrics.Spacing.s5)
+                .frame(height: 40)
+                .background(.white.opacity(configuration.isPressed ? 0.82 : (isHovered ? 1.0 : 0.94)))
+                .foregroundStyle(CicadaPalette.inkPrimary(isDark: false))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(CicadaPalette.crimsonMid.opacity(isHovered ? 0.65 : 0.45), lineWidth: 1.2)
+                )
+                .shadow(color: .black.opacity(0.28), radius: isHovered ? 14 : 10, y: 4)
+                .scaleEffect(configuration.isPressed ? 0.955 : (isHovered ? 1.02 : 1.0))
+                .animation(
+                    reduceMotion ? .easeOut(duration: 0.1) : .spring(response: 0.22, dampingFraction: 0.66),
+                    value: configuration.isPressed
+                )
+                .animation(.easeOut(duration: 0.14), value: isHovered)
+                .onHover { isHovered = $0 }
+                .onChange(of: configuration.isPressed) { pressed in
+                    if pressed { CicadaHaptics.confirm() }
+                }
+        }
     }
 }
 

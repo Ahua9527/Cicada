@@ -1,3 +1,4 @@
+import CicadaUI
 import SwiftUI
 
 enum NotchNotificationLevel: String, Codable, Equatable {
@@ -15,11 +16,24 @@ enum NotchNotificationLevel: String, Codable, Equatable {
         case .info:
             Color(red: 0.38, green: 0.66, blue: 1.0)
         case .success:
-            Color(red: 0.27, green: 0.84, blue: 0.50)
+            CicadaPalette.jadeDarkBright
         case .warning:
-            Color(red: 1.0, green: 0.70, blue: 0.22)
+            CicadaPalette.amberDark
         case .error:
-            Color(red: 0.97, green: 0.38, blue: 0.38)
+            CicadaPalette.crimsonBright
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .info:
+            "info.circle.fill"
+        case .success:
+            "checkmark.circle.fill"
+        case .warning:
+            "exclamationmark.triangle.fill"
+        case .error:
+            "xmark.octagon.fill"
         }
     }
 }
@@ -46,36 +60,49 @@ struct NotchNotificationCardView: View {
     let vm: NotchNotificationViewModel
 
     var body: some View {
-        HStack(spacing: 14) {
-            Circle()
-                .fill(payload.level.accent)
-                .frame(width: 12, height: 12)
-                .shadow(color: payload.level.accent.opacity(0.8), radius: 8)
+        HStack(spacing: DesignMetrics.Spacing.s3) {
+            Image(systemName: payload.level.symbolName)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(payload.level.accent)
+                .frame(width: 34, height: 34)
+                .background(payload.level.accent.opacity(0.16))
+                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+                        .strokeBorder(payload.level.accent.opacity(0.28), lineWidth: 0.8)
+                )
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(payload.title)
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .font(CicadaTypography.cardTitle)
                     .foregroundStyle(.white)
                     .lineLimit(1)
 
                 if let message = payload.message, !message.isEmpty {
                     Text(message)
-                        .font(.system(size: 12, weight: .medium, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.78))
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(.white.opacity(0.76))
                         .lineLimit(1)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.horizontal, DesignMetrics.Spacing.s4)
+        .padding(.vertical, DesignMetrics.Spacing.s3)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
             RoundedRectangle(cornerRadius: vm.cornerRadius, style: .continuous)
-                .fill(Color.white.opacity(0.09))
+                .fill(Color.white.opacity(0.08))
                 .overlay(
                     RoundedRectangle(cornerRadius: vm.cornerRadius, style: .continuous)
-                        .stroke(payload.level.accent.opacity(0.35), lineWidth: 1)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [payload.level.accent.opacity(0.38), Color.white.opacity(0.08)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1
+                        )
                 )
         )
     }
