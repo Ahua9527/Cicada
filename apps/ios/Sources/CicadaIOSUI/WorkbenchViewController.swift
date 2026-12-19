@@ -40,6 +40,8 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private let fleetGridStack = UIStackView()
 
     // Toast Feedback
+    private let toastContainer = UIView()
+    private let toastDot = UIView()
     private let toastLabel = UILabel()
     private let refreshControl = UIRefreshControl()
     private var toastHideWorkItem: DispatchWorkItem?
@@ -129,27 +131,44 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         scrollView.alwaysBounceVertical = true
         scrollView.delaysContentTouches = false
         scrollView.showsVerticalScrollIndicator = false
-        scrollView.contentInset = UIEdgeInsets(top: 10, left: 0, bottom: 34, right: 0)
+        scrollView.contentInset = UIEdgeInsets(top: 12, left: 0, bottom: 36, right: 0)
         scrollView.refreshControl = refreshControl
         view.addSubview(scrollView)
 
         contentStack.axis = .vertical
-        contentStack.spacing = 17
+        contentStack.spacing = GalleryMetrics.Spacing.s3
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         scrollView.addSubview(contentStack)
 
-        toastLabel.translatesAutoresizingMaskIntoConstraints = false
-        toastLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        toastContainer.translatesAutoresizingMaskIntoConstraints = false
+        toastContainer.backgroundColor = GalleryPalette.jadeDeep
+        toastContainer.layer.cornerRadius = 20
+        toastContainer.layer.cornerCurve = .continuous
+        toastContainer.layer.shadowColor = UIColor.black.cgColor
+        toastContainer.layer.shadowOpacity = 0.22
+        toastContainer.layer.shadowRadius = 14
+        toastContainer.layer.shadowOffset = CGSize(width: 0, height: 6)
+        toastContainer.alpha = 0
+        toastContainer.isUserInteractionEnabled = false
+        view.addSubview(toastContainer)
+
+        toastDot.translatesAutoresizingMaskIntoConstraints = false
+        toastDot.backgroundColor = GalleryPalette.jadeBright
+        toastDot.layer.cornerRadius = 3
+        toastDot.widthAnchor.constraint(equalToConstant: 6).isActive = true
+        toastDot.heightAnchor.constraint(equalToConstant: 6).isActive = true
+
+        toastLabel.font = GalleryTypography.caption
         toastLabel.textColor = .white
-        toastLabel.backgroundColor = GalleryPalette.jadeDeep
-        toastLabel.textAlignment = .center
+        toastLabel.textAlignment = .left
         toastLabel.numberOfLines = 2
-        toastLabel.layer.cornerRadius = 19
-        toastLabel.layer.cornerCurve = .continuous
-        toastLabel.clipsToBounds = true
-        toastLabel.alpha = 0
-        toastLabel.isUserInteractionEnabled = false
-        view.addSubview(toastLabel)
+
+        let toastRow = UIStackView(arrangedSubviews: [toastDot, toastLabel])
+        toastRow.axis = .horizontal
+        toastRow.alignment = .center
+        toastRow.spacing = GalleryMetrics.Spacing.s2
+        toastRow.translatesAutoresizingMaskIntoConstraints = false
+        toastContainer.addSubview(toastRow)
 
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
@@ -158,34 +177,48 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
-            contentStack.leadingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.leadingAnchor, constant: 22),
-            contentStack.trailingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -22),
+            contentStack.leadingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.leadingAnchor, constant: GalleryMetrics.screenMargin),
+            contentStack.trailingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -GalleryMetrics.screenMargin),
             contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
 
-            toastLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            toastLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
-            toastLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -48),
-            toastLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 38),
+            toastContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            toastContainer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
+            toastContainer.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -40),
+
+            toastRow.topAnchor.constraint(equalTo: toastContainer.topAnchor, constant: 10),
+            toastRow.leadingAnchor.constraint(equalTo: toastContainer.leadingAnchor, constant: 16),
+            toastRow.trailingAnchor.constraint(equalTo: toastContainer.trailingAnchor, constant: -16),
+            toastRow.bottomAnchor.constraint(equalTo: toastContainer.bottomAnchor, constant: -10),
         ])
 
-        contentStack.addArrangedSubview(makeHeaderRow())
-        contentStack.addArrangedSubview(makeHeroStage())
-        contentStack.addArrangedSubview(makeLeaseControlCard())
-        contentStack.addArrangedSubview(makeProtectionSection())
-        contentStack.addArrangedSubview(makeFleetSection())
+        let headerRow = makeHeaderRow()
+        let heroStage = makeHeroStage()
+        let leaseCard = makeLeaseControlCard()
+        let protectionSection = makeProtectionSection()
+        let fleetSection = makeFleetSection()
+
+        contentStack.addArrangedSubview(headerRow)
+        contentStack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: headerRow)
+        contentStack.addArrangedSubview(heroStage)
+        contentStack.setCustomSpacing(GalleryMetrics.Spacing.s5, after: heroStage)
+        contentStack.addArrangedSubview(leaseCard)
+        contentStack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: leaseCard)
+        contentStack.addArrangedSubview(protectionSection)
+        contentStack.setCustomSpacing(GalleryMetrics.Spacing.s6, after: protectionSection)
+        contentStack.addArrangedSubview(fleetSection)
     }
 
     private func makeHeaderRow() -> UIView {
         let row = UIStackView()
         row.axis = .horizontal
         row.alignment = .center
-        row.spacing = 10
+        row.spacing = GalleryMetrics.Spacing.s2
 
         let brandAttr = NSMutableAttributedString(
             string: "cicada.",
             attributes: [
-                .font: UIFont.systemFont(ofSize: 25, weight: .bold),
-                .kern: -0.9,
+                .font: GalleryTypography.brand,
+                .kern: -0.8,
                 .foregroundColor: GalleryPalette.inkPrimary,
             ]
         )
@@ -193,19 +226,31 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
         var routeConfig = UIButton.Configuration.filled()
         routeConfig.cornerStyle = .capsule
-        routeConfig.baseForegroundColor = GalleryPalette.jadeMid
+        routeConfig.baseForegroundColor = GalleryPalette.jadeText
         routeConfig.baseBackgroundColor = GalleryPalette.elevatedCard
         routeConfig.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 12)
         routeConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var copy = incoming
-            copy.font = .monospacedSystemFont(ofSize: 11.5, weight: .semibold)
+            copy.font = GalleryTypography.tabularCaption
             return copy
         }
         routeBadgeButton.configuration = routeConfig
-        routeBadgeButton.layer.shadowColor = UIColor.black.cgColor
-        routeBadgeButton.layer.shadowOpacity = 0.06
-        routeBadgeButton.layer.shadowRadius = 10
-        routeBadgeButton.layer.shadowOffset = CGSize(width: 0, height: 4)
+        let updateRouteChrome: (UIButton) -> Void = { btn in
+            let traits = btn.traitCollection
+            let isDark = traits.userInterfaceStyle == .dark
+            btn.layer.borderWidth = 1 / max(1, traits.displayScale)
+            btn.layer.borderColor = GalleryPalette.hairline.resolvedColor(with: traits).cgColor
+            btn.layer.shadowColor = UIColor.black.cgColor
+            btn.layer.shadowOpacity = isDark ? 0.28 : 0.06
+            btn.layer.shadowRadius = 10
+            btn.layer.shadowOffset = CGSize(width: 0, height: 3)
+        }
+        routeBadgeButton.layer.cornerRadius = 16
+        routeBadgeButton.layer.cornerCurve = .continuous
+        updateRouteChrome(routeBadgeButton)
+        routeBadgeButton.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (btn: UIButton, _) in
+            updateRouteChrome(btn)
+        }
         GalleryStyle.attachTactileFeedback(to: routeBadgeButton, pressedScale: 0.94)
 
         var addConfig = UIButton.Configuration.filled()
@@ -215,12 +260,20 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         addConfig.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .bold))
         addDeviceButton.configuration = addConfig
         addDeviceButton.accessibilityLabel = "添加电脑"
-        addDeviceButton.layer.shadowColor = GalleryPalette.jadeDeep.cgColor
-        addDeviceButton.layer.shadowOpacity = 0.28
-        addDeviceButton.layer.shadowRadius = 10
-        addDeviceButton.layer.shadowOffset = CGSize(width: 0, height: 4)
-        addDeviceButton.widthAnchor.constraint(equalToConstant: 38).isActive = true
-        addDeviceButton.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        let updateAddShadow: (UIButton) -> Void = { btn in
+            let traits = btn.traitCollection
+            let isDark = traits.userInterfaceStyle == .dark
+            btn.layer.shadowColor = GalleryPalette.jadeDeep.resolvedColor(with: traits).cgColor
+            btn.layer.shadowOpacity = isDark ? 0.38 : 0.26
+            btn.layer.shadowRadius = 10
+            btn.layer.shadowOffset = CGSize(width: 0, height: 4)
+        }
+        updateAddShadow(addDeviceButton)
+        addDeviceButton.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (btn: UIButton, _) in
+            updateAddShadow(btn)
+        }
+        addDeviceButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        addDeviceButton.heightAnchor.constraint(equalToConstant: 36).isActive = true
         GalleryStyle.attachTactileFeedback(to: addDeviceButton, pressedScale: 0.90, hapticStyle: .medium)
 
         row.addArrangedSubview(titleLabel)
@@ -236,35 +289,42 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         let stack = UIStackView()
         stack.axis = .vertical
         stack.alignment = .center
-        stack.spacing = 5
+        stack.spacing = GalleryMetrics.Spacing.s1
         stack.isUserInteractionEnabled = false
         stack.translatesAutoresizingMaskIntoConstraints = false
         heroContainer.addSubview(stack)
 
         heroImageView.contentMode = .scaleAspectFit
         heroImageView.translatesAutoresizingMaskIntoConstraints = false
-        heroImageView.layer.shadowColor = UIColor.black.cgColor
-        heroImageView.layer.shadowOpacity = 0.20
-        heroImageView.layer.shadowRadius = 26
-        heroImageView.layer.shadowOffset = CGSize(width: 0, height: 18)
+        let updateHeroShadow: (UIImageView) -> Void = { img in
+            let isDark = img.traitCollection.userInterfaceStyle == .dark
+            img.layer.shadowColor = UIColor.black.cgColor
+            img.layer.shadowOpacity = isDark ? 0.50 : 0.16
+            img.layer.shadowRadius = 24
+            img.layer.shadowOffset = CGSize(width: 0, height: 14)
+        }
+        updateHeroShadow(heroImageView)
+        heroImageView.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (img: UIImageView, _) in
+            updateHeroShadow(img)
+        }
 
-        heroDeviceNameLabel.font = .systemFont(ofSize: 22, weight: .bold)
+        heroDeviceNameLabel.font = GalleryTypography.heroTitle
         heroDeviceNameLabel.textColor = GalleryPalette.inkPrimary
 
-        heroSubtitlePill.font = .systemFont(ofSize: 12.5, weight: .medium)
+        heroSubtitlePill.font = GalleryTypography.caption
         heroSubtitlePill.textColor = GalleryPalette.inkSecondary
 
         stack.addArrangedSubview(heroImageView)
-        stack.setCustomSpacing(10, after: heroImageView)
+        stack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: heroImageView)
         stack.addArrangedSubview(heroDeviceNameLabel)
         stack.addArrangedSubview(heroSubtitlePill)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: heroContainer.topAnchor, constant: 2),
+            stack.topAnchor.constraint(equalTo: heroContainer.topAnchor, constant: 4),
             stack.leadingAnchor.constraint(equalTo: heroContainer.leadingAnchor, constant: 8),
             stack.trailingAnchor.constraint(equalTo: heroContainer.trailingAnchor, constant: -8),
-            stack.bottomAnchor.constraint(equalTo: heroContainer.bottomAnchor, constant: -2),
-            heroImageView.heightAnchor.constraint(equalToConstant: 146),
+            stack.bottomAnchor.constraint(equalTo: heroContainer.bottomAnchor, constant: -4),
+            heroImageView.heightAnchor.constraint(equalToConstant: 148),
             heroImageView.widthAnchor.constraint(equalTo: stack.widthAnchor, multiplier: 0.84),
         ])
 
@@ -275,23 +335,23 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
     private func makeLeaseControlCard() -> UIView {
         let card = UIView()
-        GalleryStyle.applyCardElevation(card, cornerRadius: 24)
+        GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.xl)
 
         let caption = UILabel()
         caption.text = "唤醒时长"
-        caption.font = .systemFont(ofSize: 13, weight: .semibold)
+        caption.font = GalleryTypography.sectionHeader
         caption.textColor = GalleryPalette.inkSecondary
 
-        leaseValueLabel.font = .monospacedDigitSystemFont(ofSize: 28, weight: .bold)
+        leaseValueLabel.font = GalleryTypography.displayMetric
         leaseValueLabel.textColor = GalleryPalette.inkPrimary
 
-        leaseMinutesBadge.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
-        leaseMinutesBadge.textColor = GalleryPalette.jadeMid
+        leaseMinutesBadge.font = GalleryTypography.tabularCaption
+        leaseMinutesBadge.textColor = GalleryPalette.jadeText
         leaseMinutesBadge.text = "合盖保持运行"
 
         let leftStack = UIStackView(arrangedSubviews: [caption, leaseMinutesBadge])
         leftStack.axis = .vertical
-        leftStack.spacing = 3
+        leftStack.spacing = GalleryMetrics.Spacing.s1
 
         let header = UIStackView(arrangedSubviews: [leftStack, UIView(), leaseValueLabel])
         header.axis = .horizontal
@@ -299,15 +359,15 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
         let vbox = UIStackView(arrangedSubviews: [header, leaseSlider])
         vbox.axis = .vertical
-        vbox.spacing = 14
+        vbox.spacing = GalleryMetrics.Spacing.s4
         vbox.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(vbox)
 
         NSLayoutConstraint.activate([
-            vbox.topAnchor.constraint(equalTo: card.topAnchor, constant: 18),
-            vbox.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 18),
-            vbox.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -18),
-            vbox.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -18),
+            vbox.topAnchor.constraint(equalTo: card.topAnchor, constant: GalleryMetrics.Spacing.s5),
+            vbox.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: GalleryMetrics.Spacing.s5),
+            vbox.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -GalleryMetrics.Spacing.s5),
+            vbox.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -GalleryMetrics.Spacing.s5),
         ])
         return card
     }
@@ -315,7 +375,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private func makeProtectionSection() -> UIView {
         let stack = UIStackView()
         stack.axis = .vertical
-        stack.spacing = 12
+        stack.spacing = GalleryMetrics.Spacing.s3
 
         slideToLockView.isHidden = true
 
@@ -327,14 +387,14 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private func makeFleetSection() -> UIView {
         let stack = UIStackView()
         stack.axis = .vertical
-        stack.spacing = 12
+        stack.spacing = GalleryMetrics.Spacing.s2
 
         fleetTitleLabel.text = "我的电脑"
-        fleetTitleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        fleetTitleLabel.font = GalleryTypography.sectionHeader
         fleetTitleLabel.textColor = GalleryPalette.inkSecondary
 
         fleetGridStack.axis = .vertical
-        fleetGridStack.spacing = 12
+        fleetGridStack.spacing = GalleryMetrics.Spacing.s3
 
         stack.addArrangedSubview(fleetTitleLabel)
         stack.addArrangedSubview(fleetGridStack)
@@ -363,8 +423,12 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     @objc private func heroTapped() {
-        if client.directory.activeDevice != nil {
-            openActiveDeviceDetail()
+        if let active = client.directory.activeDevice {
+            if active.authorizationExpired {
+                presentPairingSheet()
+            } else {
+                openActiveDeviceDetail()
+            }
         } else {
             presentPairingSheet()
         }
@@ -384,13 +448,28 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         if let active {
             heroImageView.image = HardwareCutoutLoader.image(for: active.formFactor)
             heroDeviceNameLabel.text = active.displayName
-            let statusText = active.isOnline ? "在线 · \(active.protectionMode.label)" : "电脑离线"
+            let statusText: String
+            if active.authorizationExpired {
+                statusText = "授权已失效 · 点击重新配对"
+            } else if active.isOnline {
+                statusText = "在线 · \(active.protectionMode.label)"
+            } else {
+                statusText = "电脑离线"
+            }
             heroSubtitlePill.text = "\(active.formFactor.displayLabel) · \(statusText)"
 
             var config = routeBadgeButton.configuration
-            let msSuffix = active.latencyMs.map { " \($0)ms" } ?? ""
-            config?.title = "● \(active.activeRoute.label)\(msSuffix)"
-            config?.baseForegroundColor = active.isOnline ? GalleryPalette.jadeMid : GalleryPalette.amber
+            if active.authorizationExpired {
+                config?.title = "● 需重新配对"
+                config?.baseForegroundColor = GalleryPalette.crimson
+            } else if active.isOnline {
+                let msSuffix = active.latencyMs.map { " \($0)ms" } ?? ""
+                config?.title = "● \(active.activeRoute.label)\(msSuffix)"
+                config?.baseForegroundColor = GalleryPalette.jadeText
+            } else {
+                config?.title = "● 离线"
+                config?.baseForegroundColor = GalleryPalette.amber
+            }
             routeBadgeButton.configuration = config
 
             let clampedMinutes = min(max(active.leaseMinutes, 30), 240)
@@ -469,21 +548,21 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
     private func makeFleetTile(device: MacDeviceRecord, isSelected: Bool) -> UIView {
         let tile = UIControl()
-        GalleryStyle.applyCardElevation(tile, cornerRadius: 22, emphasized: isSelected)
+        GalleryStyle.applyCardElevation(tile, cornerRadius: GalleryMetrics.Radius.lg, emphasized: isSelected)
         tile.accessibilityIdentifier = device.deviceId
 
         let iconBadge = UIView()
         iconBadge.backgroundColor = isSelected ? GalleryPalette.jadeMid : GalleryPalette.recessedTrack
-        iconBadge.layer.cornerRadius = 12
+        iconBadge.layer.cornerRadius = GalleryMetrics.Radius.sm
         iconBadge.layer.cornerCurve = .continuous
         iconBadge.translatesAutoresizingMaskIntoConstraints = false
-        iconBadge.widthAnchor.constraint(equalToConstant: 34).isActive = true
-        iconBadge.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        iconBadge.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        iconBadge.heightAnchor.constraint(equalToConstant: 36).isActive = true
 
         let icon = UIImageView(
             image: UIImage(
                 systemName: device.formFactor.symbolName,
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
             )
         )
         icon.tintColor = isSelected ? .white : GalleryPalette.inkPrimary
@@ -496,11 +575,14 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         ])
 
         let dot = UIView()
-        dot.backgroundColor = device.isOnline ? GalleryPalette.jadeBright : GalleryPalette.amber
+        let dotColor: UIColor = device.authorizationExpired
+            ? GalleryPalette.crimson
+            : (device.isOnline ? GalleryPalette.jadeBright : GalleryPalette.amber)
+        dot.backgroundColor = dotColor
         dot.layer.cornerRadius = 4
-        dot.layer.shadowColor = (device.isOnline ? GalleryPalette.jadeBright : GalleryPalette.amber).cgColor
-        dot.layer.shadowOpacity = 0.55
-        dot.layer.shadowRadius = 5
+        dot.layer.shadowColor = dotColor.cgColor
+        dot.layer.shadowOpacity = 0.50
+        dot.layer.shadowRadius = 4
         dot.layer.shadowOffset = .zero
         dot.translatesAutoresizingMaskIntoConstraints = false
         dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
@@ -512,14 +594,22 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
         let name = UILabel()
         name.text = device.displayName
-        name.font = .systemFont(ofSize: 15, weight: .semibold)
+        name.font = GalleryTypography.cardTitle
         name.textColor = GalleryPalette.inkPrimary
         name.lineBreakMode = .byTruncatingTail
 
         let meta = UILabel()
-        meta.text = "\(device.activeRoute.label) · \(device.protectionMode.label)"
-        meta.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
-        meta.textColor = GalleryPalette.inkSecondary
+        if device.authorizationExpired {
+            meta.text = "需重新扫码配对"
+            meta.textColor = GalleryPalette.crimson
+        } else if device.isOnline {
+            meta.text = "\(device.activeRoute.label) · \(device.protectionMode.label)"
+            meta.textColor = GalleryPalette.inkSecondary
+        } else {
+            meta.text = "电脑离线"
+            meta.textColor = GalleryPalette.amber
+        }
+        meta.font = GalleryTypography.caption
 
         let progress = UIProgressView(progressViewStyle: .bar)
         progress.progress = Float(min(max(device.testProgressFraction > 0 ? device.testProgressFraction : Double(device.leaseMinutes) / 240.0, 0.08), 1.0))
@@ -530,18 +620,18 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
         let stack = UIStackView(arrangedSubviews: [topRow, name, meta, progress])
         stack.axis = .vertical
-        stack.spacing = 6
-        stack.setCustomSpacing(12, after: topRow)
-        stack.setCustomSpacing(10, after: meta)
+        stack.spacing = GalleryMetrics.Spacing.s1
+        stack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: topRow)
+        stack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: meta)
         stack.isUserInteractionEnabled = false
         stack.translatesAutoresizingMaskIntoConstraints = false
         tile.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: tile.topAnchor, constant: 15),
-            stack.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: 15),
-            stack.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -15),
-            stack.bottomAnchor.constraint(equalTo: tile.bottomAnchor, constant: -15),
+            stack.topAnchor.constraint(equalTo: tile.topAnchor, constant: GalleryMetrics.Spacing.s4),
+            stack.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
+            stack.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
+            stack.bottomAnchor.constraint(equalTo: tile.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
             progress.heightAnchor.constraint(equalToConstant: 4),
         ])
 
@@ -666,15 +756,16 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
     private func showToast(_ text: String, isError: Bool) {
         toastHideWorkItem?.cancel()
-        toastLabel.text = "   \(text)   "
-        toastLabel.backgroundColor = isError ? GalleryPalette.crimson : GalleryPalette.jadeDeep
+        toastLabel.text = text
+        toastContainer.backgroundColor = isError ? GalleryPalette.crimson : UIColor(red: 0.08, green: 0.09, blue: 0.12, alpha: 0.96)
+        toastDot.backgroundColor = isError ? .white : GalleryPalette.jadeBright
         toastLabel.textColor = .white
         UIView.animate(withDuration: 0.22) {
-            self.toastLabel.alpha = 1
+            self.toastContainer.alpha = 1
         }
         let work = DispatchWorkItem { [weak self] in
             UIView.animate(withDuration: 0.25) {
-                self?.toastLabel.alpha = 0
+                self?.toastContainer.alpha = 0
             }
         }
         toastHideWorkItem = work
@@ -706,6 +797,10 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     @objc private func presentRouteSheet() {
+        if client.directory.activeDevice?.authorizationExpired == true {
+            presentPairingSheet()
+            return
+        }
         let sheet = RouteSheetViewController(client: client) { [weak self] in
             self?.reloadFromDirectory()
         }

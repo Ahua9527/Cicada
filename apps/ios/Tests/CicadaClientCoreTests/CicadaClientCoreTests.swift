@@ -471,4 +471,53 @@ final class CicadaClientCoreTests: XCTestCase {
         XCTAssertEqual(hydrated.leaseMinutes, 90)
         XCTAssertEqual(hydrated.activeTestSessionId, "tst_live01")
     }
+
+    func testUnauthorizedResponseMarksDeviceOfflineAndAuthorizationExpired() async throws {
+        let lanURL = try XCTUnwrap(URL(string: "http://192.168.1.33:18787"))
+        let http = StubHTTPPerformer { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/v1/local/health") {
+                let body = """
+                {"ok":true,"auth_required":true,"device_id":"\(self.deviceA)","public_key_fingerprint":"\(self.fpA)"}
+                """
+                return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            return (Data(#"{"ok":false,"code":"grant_revoked"}"#.utf8), HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let directory = DeviceDirectory(initialDevices: [
+            MacDeviceRecord(
+                deviceId: deviceA,
+                displayName: "Huxley",
+                formFactor: .macBookPro,
+                publicKeyFingerprint: fpA,
+                lanEndpoint: lanURL,
+                isOnline: true,
+                activeRoute: .lan,
+                latencyMs: 3
+            ),
+        ])
+        let store = AuthorizationStore(keychain: InMemoryKeychainStore())
+        try store.save(
+            DeviceAuthorizationGrant(
+                grantId: "grant-revoked-old",
+                deviceId: deviceA,
+                publicKeyFingerprint: fpA,
+                bearerToken: "cicada_tk_revoked",
+                scopes: ClientScope.allCases,
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+        )
+        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http))
+        let client = CicadaControlClient(directory: directory, authorizationStore: store, routeSelector: selector, http: http)
+
+        let res = await client.execute(ControlCommandRequest(deviceId: deviceA, command: "status"))
+        guard case .failure(.unauthorizedDevice) = res else {
+            return XCTFail("Expected unauthorizedDevice, got \(res)")
+        }
+        let updated = try XCTUnwrap(directory.device(for: deviceA))
+        XCTAssertFalse(updated.isOnline)
+        XCTAssertTrue(updated.authorizationExpired)
+        XCTAssertNil(updated.latencyMs)
+    }
 }

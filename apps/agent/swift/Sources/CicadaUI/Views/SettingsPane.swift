@@ -1,14 +1,16 @@
 import SwiftUI
 
-/// 设置页：PaneHeader + SettingsTabBar + 4 个 Card（按 tab 切换）。
+/// 设置页：PaneHeader + 瓷白石英分段条 + 4 个瓷质卡片（按 tab 切换）。
 struct SettingsPane: View {
     @SceneStorage("settings.tab") private var tab: SettingsTab = .connection
     @EnvironmentObject var appModel: AppModel
     @EnvironmentObject var router: ControlCenterRouter
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showHelp = false
 
     var body: some View {
+        let isDark = colorScheme == .dark
         ScrollView {
             VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s5) {
                 PaneHeader(
@@ -46,6 +48,7 @@ struct SettingsPane: View {
             .animation(.easeOut(duration: 0.2), value: sentrySaveError)
             .padding(DesignMetrics.Spacing.s6)
         }
+        .background(CicadaPalette.canvas(isDark: isDark))
         .onAppear { consumePendingTab() }
         .onChange(of: router.pendingSettingsTab) { _ in consumePendingTab() }
     }
@@ -82,66 +85,46 @@ public enum SettingsTab: String, CaseIterable, Hashable {
         case .recording:  return "抓拍"
         }
     }
+
+    var systemImage: String {
+        switch self {
+        case .connection: return "network"
+        case .protection: return "shield"
+        case .alerts:     return "bell"
+        case .recording:  return "camera"
+        }
+    }
+
+    var activeSystemImage: String {
+        switch self {
+        case .connection: return "network"
+        case .protection: return "shield.fill"
+        case .alerts:     return "bell.fill"
+        case .recording:  return "camera.fill"
+        }
+    }
 }
 
-/// 横向 Tab 条：HStack of SettingsTabChip。
+/// 统一使用瓷白石英液态玻璃分段胶囊，与主控台保持 100% 视觉同源。
 struct SettingsTabBar: View {
     @Binding var selection: SettingsTab
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        HStack(spacing: DesignMetrics.Spacing.s2) {
-            ForEach(SettingsTab.allCases, id: \.self) { tab in
-                SettingsTabChip(tab: tab, isSelected: selection == tab) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        selection = tab
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// 单个 Tab chip。
-struct SettingsTabChip: View {
-    let tab: SettingsTab
-    let isSelected: Bool
-    let action: () -> Void
-
-    @State private var hover = false
-
-    var body: some View {
-        Button(action: action) {
-            Text(tab.title)
-                .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? AnyShapeStyle(.cicadaTextPrimary) : AnyShapeStyle(.cicadaTextTertiary))
-                .padding(.horizontal, DesignMetrics.Spacing.s4)
-                .padding(.vertical, DesignMetrics.Spacing.s2)
-                .background(isSelected ? Color.cicadaBGElevated : (hover ? Color.cicadaBGElevated.opacity(0.5) : Color.cicadaBgSurface))
-                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md))
-                .overlay(
-                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.md)
-                        .stroke(isSelected ? AnyShapeStyle(.cicadaBorder) : AnyShapeStyle(.cicadaBorderSubtle),
-                                lineWidth: 1)
+        CicadaGlassSegmentedControl(
+            options: SettingsTab.allCases.map {
+                CicadaSegmentOption(
+                    value: $0,
+                    title: $0.title,
+                    systemImage: $0.systemImage,
+                    activeSystemImage: $0.activeSystemImage
                 )
-                .animation(.easeOut(duration: 0.1), value: hover)
-        }
-        .buttonStyle(SettingsTabChipButtonStyle())
-        .onHover { hover = $0 }
-        .accessibilityAddTraits(accessibilityTraits)
-    }
-
-    private var accessibilityTraits: AccessibilityTraits {
-        var traits: AccessibilityTraits = []
-        if isSelected { _ = traits.insert(.isSelected) }
-        return traits
-    }
-}
-
-/// Tab chip 按压反馈：isPressed 降不透明度。
-private struct SettingsTabChipButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.8 : 1)
+            },
+            selection: $selection,
+            height: 38,
+            isDark: colorScheme == .dark
+        )
+        .frame(maxWidth: 360)
     }
 }
 

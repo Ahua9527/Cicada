@@ -19,13 +19,15 @@ struct MaintenancePane: View {
     @Environment(\.launchSleepHoldInstaller) private var launchSleepHoldInstaller
     @Environment(\.openSetupGuide) private var openSetupGuide
     @Environment(\.copyTextToPasteboard) private var copyTextToPasteboard
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("app.interfaceLanguage") private var fallbackInterfaceLanguage: String = "auto"
     @State private var showHelp = false
 
     var body: some View {
+        let isDark = colorScheme == .dark
         ScrollView {
-            VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
+            VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s5) {
                 PaneHeader(
                     title: "系统维护",
                     subtitle: "开机启动、本地文件与服务状态",
@@ -72,7 +74,8 @@ struct MaintenancePane: View {
                                 ? "一键开启后台唤醒服务，无需复杂操作"
                                 : (recoveryAction == .install
                                     ? "复制下方命令在终端执行即可开启"
-                                    : "服务暂未响应，可在终端执行命令修复")
+                                    : "服务暂未响应，可在终端执行命令修复"),
+                            showDivider: false
                         ) {
                             if let launchSleepHoldInstaller {
                                 Button("一键开启") {
@@ -96,14 +99,18 @@ struct MaintenancePane: View {
                         }
                         if launchSleepHoldInstaller == nil {
                             Text(sleepHoldInstallCommand)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.cicadaTextSecondary)
+                                .font(CicadaTypography.code)
+                                .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
                                 .textSelection(.enabled)
                                 .padding(.horizontal, DesignMetrics.Spacing.s3)
                                 .padding(.vertical, DesignMetrics.Spacing.s2)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.cicadaBgBase)
-                                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm))
+                                .background(CicadaPalette.recessedWell(isDark: isDark))
+                                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+                                        .strokeBorder(CicadaPalette.hairline(isDark: isDark), lineWidth: 1)
+                                )
                                 .accessibilityLabel(sleepHoldInstallCommand)
                         }
                     }
@@ -125,9 +132,14 @@ struct MaintenancePane: View {
                                 .id(d.motionKey)
                                 .transition(diagnosticTransition)
                         } else {
-                            Text("当前一切正常")
-                                .font(.caption)
-                                .foregroundStyle(.cicadaTextTertiary)
+                            HStack(spacing: DesignMetrics.Spacing.s2) {
+                                Circle()
+                                    .fill(CicadaPalette.jadeAccent(isDark: isDark))
+                                    .frame(width: 6, height: 6)
+                                Text("当前一切正常")
+                                    .font(CicadaTypography.caption)
+                                    .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
+                            }
                         }
                     }
                     .animation(.easeOut(duration: 0.2), value: appModel.startupDiagnostic?.motionKey)
@@ -135,6 +147,7 @@ struct MaintenancePane: View {
             }
             .padding(DesignMetrics.Spacing.s6)
         }
+        .background(CicadaPalette.canvas(isDark: isDark))
     }
 
     private var diagnosticTransition: AnyTransition {
@@ -157,7 +170,8 @@ private struct InterfaceLanguageRow: View {
     var body: some View {
         SettingRow(
             title: "界面语言",
-            desc: "切换应用显示语言"
+            desc: "切换应用显示语言",
+            showDivider: false
         ) {
             Picker("", selection: $interfaceLanguage) {
                 Text(String(localized: "跟随系统", bundle: .module)).tag("auto")

@@ -88,7 +88,7 @@ private enum OnboardingStep: Int, CaseIterable, Identifiable {
 struct OnboardingPermissionsSheet: View {
     @ObservedObject var appModel: AppModel
     @ObservedObject private var localInstrument: LocalInstrumentModel
-    let onClose: () -> Void
+    let onClose: (Bool) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -114,18 +114,19 @@ struct OnboardingPermissionsSheet: View {
     @State private var sentryToggleEnabled = true
     @StateObject private var locationPermission = OnboardingLocationPermissionController()
 
-    init(appModel: AppModel, onClose: @escaping () -> Void) {
+    init(appModel: AppModel, onClose: @escaping (Bool) -> Void) {
         self.appModel = appModel
         self._localInstrument = ObservedObject(wrappedValue: appModel.localInstrument)
         self.onClose = onClose
     }
 
     private var isDark: Bool { colorScheme == .dark }
-    private var canvasBg: Color { isDark ? Color(red: 0.06, green: 0.06, blue: 0.08) : Color.white }
-    private var softSurface: Color { isDark ? Color(red: 0.09, green: 0.10, blue: 0.12) : Color(red: 0.96, green: 0.965, blue: 0.975) }
-    private var inkPrimary: Color { isDark ? Color(white: 0.97) : Color(white: 0.07) }
-    private var inkSecondary: Color { isDark ? Color(red: 0.58, green: 0.60, blue: 0.65) : Color(red: 0.46, green: 0.48, blue: 0.53) }
-    private var hairline: Color { isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.07) }
+    private var canvasBg: Color { CicadaPalette.canvas(isDark: isDark) }
+    private var elevatedCard: Color { CicadaPalette.elevatedCard(isDark: isDark) }
+    private var recessedWell: Color { CicadaPalette.recessedWell(isDark: isDark) }
+    private var inkPrimary: Color { CicadaPalette.inkPrimary(isDark: isDark) }
+    private var inkSecondary: Color { CicadaPalette.inkSecondary(isDark: isDark) }
+    private var hairline: Color { CicadaPalette.hairline(isDark: isDark) }
 
     private var isAgentReady: Bool {
         localInstrument.isLocalDaemonReady || isDaemonPortReachable
@@ -135,14 +136,24 @@ struct OnboardingPermissionsSheet: View {
         sleepHoldSMStatus == .enabled || isSleepHoldSocketReady
     }
 
+    private var hasCompletedCoreSetup: Bool {
+        OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
+            isDaemonReady: isAgentReady,
+            isDesktop: hardware.isDesktop,
+            isSleepHoldReady: isSleepHoldReady,
+            isLocationAuthorized: locationPermission.isAuthorized,
+            isCameraAuthorized: cameraAuthStatus == .authorized
+        ) || (isAgentReady && (hardware.isDesktop || isSleepHoldReady))
+    }
+
     var body: some View {
         ZStack {
             canvasBg.ignoresSafeArea()
 
             VStack(spacing: 0) {
                 topHeader
-                    .frame(height: 58)
-                    .padding(.horizontal, 34)
+                    .frame(height: 60)
+                    .padding(.horizontal, DesignMetrics.Spacing.s8)
 
                 Group {
                     switch step {
@@ -150,7 +161,6 @@ struct OnboardingPermissionsSheet: View {
                         welcomeStage
                     case .engine:
                         splitStage(
-                            stepLabel: "01 / 03",
                             title: "后台服务",
                             subtitle: "开机自动就绪，随时响应手机连接与保护。"
                         ) {
@@ -158,7 +168,6 @@ struct OnboardingPermissionsSheet: View {
                         }
                     case .protection:
                         splitStage(
-                            stepLabel: "02 / 03",
                             title: "离席保护",
                             subtitle: "按需开启常用保护，随时可在主界面调整。"
                         ) {
@@ -166,7 +175,6 @@ struct OnboardingPermissionsSheet: View {
                         }
                     case .pair:
                         splitStage(
-                            stepLabel: "03 / 03",
                             title: "配对手机",
                             subtitle: "用手机端扫码或输入数字，即可远程控制。"
                         ) {
@@ -201,22 +209,18 @@ struct OnboardingPermissionsSheet: View {
     // MARK: - Top Minimalist Header
 
     private var topHeader: some View {
-        HStack {
-            HStack(spacing: 10) {
+        HStack(spacing: 0) {
+            HStack(spacing: DesignMetrics.Spacing.s3) {
                 Text("cicada.")
-                    .font(.system(size: 17, weight: .bold))
+                    .font(CicadaTypography.brand)
                     .tracking(-0.5)
                     .foregroundStyle(inkPrimary)
 
                 Text(hardware.displayName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(CicadaPalette.jadeMid.opacity(isDark ? 0.18 : 0.10))
-                    .clipShape(Capsule())
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(inkSecondary)
             }
-            .frame(width: 240, alignment: .leading)
+            .frame(width: 248, alignment: .leading)
 
             Spacer()
 
@@ -228,10 +232,10 @@ struct OnboardingPermissionsSheet: View {
                         .fill(
                             active
                                 ? AnyShapeStyle(CicadaPalette.jadeGradient(isDark: isDark))
-                                : AnyShapeStyle(isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08))
+                                : AnyShapeStyle(CicadaPalette.hairlineStrong(isDark: isDark))
                         )
                         .frame(width: item == step ? 34 : 16, height: 4.5)
-                        .animation(.spring(response: 0.34, dampingFraction: 0.82), value: step)
+                        .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.34, dampingFraction: 0.82), value: step)
                 }
             }
 
@@ -240,19 +244,14 @@ struct OnboardingPermissionsSheet: View {
             HStack {
                 Spacer()
                 Button {
-                    onClose()
+                    onClose(step == .pair || hasCompletedCoreSetup)
                 } label: {
                     Text(step == .pair ? "完成" : "稍后设置")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(inkSecondary)
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .background(softSurface)
-                        .clipShape(Capsule())
+                        .padding(.horizontal, DesignMetrics.Spacing.s3)
                 }
-                .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.95, hoverScale: 1.02))
+                .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
             }
-            .frame(width: 240, alignment: .trailing)
+            .frame(width: 248, alignment: .trailing)
         }
     }
 
@@ -260,7 +259,7 @@ struct OnboardingPermissionsSheet: View {
 
     private var welcomeStage: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 16)
+            Spacer(minLength: DesignMetrics.Spacing.s4)
 
             ZStack {
                 RadialGradient(
@@ -278,10 +277,11 @@ struct OnboardingPermissionsSheet: View {
                     .resizable()
                     .scaledToFit()
                     .frame(maxHeight: hardware.isDesktop ? 210 : 235)
-                    .shadow(color: .black.opacity(isDark ? 0.62 : 0.12), radius: 26, y: 14)
+                    .shadow(color: .black.opacity(isDark ? 0.42 : 0.08), radius: 6, y: 4)
+                    .shadow(color: .black.opacity(isDark ? 0.62 : 0.14), radius: 26, y: 16)
             }
 
-            VStack(spacing: 10) {
+            VStack(spacing: DesignMetrics.Spacing.s2) {
                 Text("安心离席")
                     .font(.system(size: 28, weight: .bold))
                     .tracking(-0.7)
@@ -291,9 +291,9 @@ struct OnboardingPermissionsSheet: View {
                     .font(.system(size: 14))
                     .foregroundStyle(inkSecondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 520)
+                    .frame(maxWidth: 480)
             }
-            .padding(.top, 14)
+            .padding(.top, DesignMetrics.Spacing.s4)
 
             // 「开始设置」按钮适度上移，留出优雅呼吸底距
             Button {
@@ -301,121 +301,117 @@ struct OnboardingPermissionsSheet: View {
                     step = .engine
                 }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: DesignMetrics.Spacing.s2) {
                     Text("开始设置")
                     Image(systemName: "arrow.right")
                         .font(.system(size: 13, weight: .semibold))
                 }
-                .padding(.horizontal, 34)
+                .padding(.horizontal, DesignMetrics.Spacing.s8)
             }
             .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 46))
-            .padding(.top, 28)
+            .padding(.top, DesignMetrics.Spacing.s7)
 
-            Spacer(minLength: 62)
+            Spacer(minLength: 60)
         }
-        .padding(.horizontal, 48)
+        .padding(.horizontal, DesignMetrics.Spacing.s12)
     }
 
     // MARK: - Unified Split Grid (Steps 1–3, Identical Left Column + Top Baseline)
 
     private func splitStage<RightContent: View>(
-        stepLabel: String,
         title: String,
         subtitle: String,
         @ViewBuilder right: () -> RightContent
     ) -> some View {
-        HStack(alignment: .top, spacing: 44) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(stepLabel)
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(CicadaPalette.jadeMid.opacity(isDark ? 0.18 : 0.10))
-                    .clipShape(Capsule())
-
+        HStack(alignment: .top, spacing: DesignMetrics.Spacing.s10) {
+            VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s3) {
                 Text(title)
-                    .font(.system(size: 26, weight: .bold))
-                    .tracking(-0.6)
+                    .font(CicadaTypography.heroTitle)
+                    .tracking(-0.5)
                     .foregroundStyle(inkPrimary)
 
                 Text(subtitle)
-                    .font(.system(size: 13.5))
+                    .font(CicadaTypography.body)
                     .foregroundStyle(inkSecondary)
                     .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Spacer()
 
-                // 左下方极简本机机型缩影提示
-                HStack(spacing: 12) {
+                // 左下方本机机型卡片提示
+                HStack(spacing: DesignMetrics.Spacing.s3) {
                     Image(hardware.assetName, bundle: CicadaUIAssetBundle.bundle)
                         .resizable()
                         .scaledToFit()
                         .frame(width: 52, height: 38)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(hardware.displayName)
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(CicadaTypography.bodyStrong)
                             .foregroundStyle(inkPrimary)
                         Text(hardware.isDesktop ? "已适配台式机熄屏运行" : "已适配笔记本合盖运行")
-                            .font(.system(size: 11))
+                            .font(CicadaTypography.caption)
                             .foregroundStyle(inkSecondary)
                     }
                 }
-                .padding(.vertical, 10)
+                .padding(.horizontal, DesignMetrics.Spacing.s3)
+                .padding(.vertical, DesignMetrics.Spacing.s3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.md)
             }
-            .frame(width: 312, alignment: .leading)
-            .padding(.top, 24)
+            .frame(width: 300, alignment: .leading)
+            .padding(.top, DesignMetrics.Spacing.s5)
 
             right()
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.top, 24)
+                .padding(.top, DesignMetrics.Spacing.s5)
         }
-        .padding(.horizontal, 42)
-        .padding(.bottom, 16)
+        .padding(.horizontal, DesignMetrics.Spacing.s10)
+        .padding(.bottom, DesignMetrics.Spacing.s5)
     }
 
-    // MARK: - Step 1 Right: 后台引擎（零框套框）
+    // MARK: - Step 1 Right: 后台引擎
 
     private var engineRightStage: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 16) {
+        VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s5) {
+            HStack(spacing: DesignMetrics.Spacing.s4) {
                 ZStack {
                     Circle()
-                        .fill(isAgentReady ? CicadaPalette.jadeMid.opacity(0.14) : CicadaPalette.emberMid.opacity(0.12))
+                        .fill(isAgentReady ? CicadaPalette.jadeMid.opacity(isDark ? 0.20 : 0.12) : CicadaPalette.emberMid.opacity(isDark ? 0.20 : 0.12))
                         .frame(width: 52, height: 52)
                     Image(systemName: isAgentReady ? "checkmark.circle.fill" : "bolt.horizontal.circle.fill")
                         .font(.system(size: 24, weight: .semibold))
                         .foregroundStyle(isAgentReady ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.emberMid)
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
                     Text(isAgentReady ? "服务已开" : "服务未开")
-                        .font(.system(size: 17, weight: .bold))
+                        .font(CicadaTypography.sectionTitle)
                         .foregroundStyle(inkPrimary)
                     Text(
                         isAgentReady
                             ? "后台运行正常，点击下一步继续。"
                             : "一键开启后台服务，无需复杂配置。"
                     )
-                    .font(.system(size: 12.5))
+                    .font(CicadaTypography.body)
                     .foregroundStyle(inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            Divider().opacity(0.6)
+            Rectangle()
+                .fill(hairline)
+                .frame(height: 1)
 
             if isAgentReady {
-                HStack(spacing: 8) {
+                HStack(spacing: DesignMetrics.Spacing.s2) {
                     Image(systemName: "checkmark.seal.fill")
                         .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
                     Text("已准备就绪，请点右下角「下一步」")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(CicadaTypography.bodyStrong)
                         .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
                 }
             } else {
-                HStack(spacing: 12) {
+                HStack(spacing: DesignMetrics.Spacing.s3) {
                     Button {
                         enableAgentService()
                     } label: {
@@ -427,7 +423,7 @@ struct OnboardingPermissionsSheet: View {
                             }
                             Text(agentSMStatus == .requiresApproval ? "前往允许" : "开启服务")
                         }
-                        .padding(.horizontal, 22)
+                        .padding(.horizontal, DesignMetrics.Spacing.s5)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 42))
                     .disabled(isInstallingAgent)
@@ -439,7 +435,7 @@ struct OnboardingPermissionsSheet: View {
                         actionFeedback = "已复制备用命令"
                     } label: {
                         Text(copiedFallbackCmd ? "已复制 ✓" : "复制命令")
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, DesignMetrics.Spacing.s4)
                     }
                     .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 42))
                 }
@@ -447,35 +443,33 @@ struct OnboardingPermissionsSheet: View {
 
             if let feedback = actionFeedback {
                 Text(feedback)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(CicadaTypography.caption)
                     .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
             }
 
             Spacer()
         }
-        .padding(26)
+        .padding(DesignMetrics.Spacing.s6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(softSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(hairline, lineWidth: 1))
+        .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
     }
 
-    // MARK: - Step 2 Right: 权限与离席防护（单一极简列表，零框套框）
+    // MARK: - Step 2 Right: 权限与离席防护
 
     private var protectionRightStage: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Row 1: 合盖/熄屏防休眠守护
-            HStack(spacing: 16) {
+            HStack(spacing: DesignMetrics.Spacing.s4) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(hardware.onboardingSleepTitle)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(CicadaTypography.cardTitle)
                         .foregroundStyle(inkPrimary)
                     Text(hardware.onboardingSleepSubtitle)
-                        .font(.system(size: 12))
+                        .font(CicadaTypography.caption)
                         .foregroundStyle(inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 16)
+                Spacer(minLength: DesignMetrics.Spacing.s4)
                 if isSleepHoldReady {
                     CicadaFluidToggle(
                         isOn: $sleepToggleEnabled,
@@ -492,35 +486,35 @@ struct OnboardingPermissionsSheet: View {
                         enableSleepHoldService()
                     } label: {
                         Text(isInstallingSleepHold ? "开启中…" : "一键开启")
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, DesignMetrics.Spacing.s4)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
                     .disabled(isInstallingSleepHold)
                 }
             }
-            .padding(.vertical, 14)
+            .padding(.vertical, DesignMetrics.Spacing.s4)
 
-            Divider().opacity(0.6)
+            Rectangle().fill(hairline).frame(height: 1)
 
             // Row 2: 天气光影定位权限
-            HStack(spacing: 16) {
+            HStack(spacing: DesignMetrics.Spacing.s4) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("天气光影")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(CicadaTypography.cardTitle)
                         .foregroundStyle(inkPrimary)
                     Text("按所在地日照与天气自动变化幕帘光影")
-                        .font(.system(size: 12))
+                        .font(CicadaTypography.caption)
                         .foregroundStyle(inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 16)
+                Spacer(minLength: DesignMetrics.Spacing.s4)
                 if locationPermission.isAuthorized {
                     readyBadge("已开启")
                 } else if locationPermission.authorizationStatus == .notDetermined {
                     Button {
                         locationPermission.requestAuthorization()
                     } label: {
-                        Text("开启定位").padding(.horizontal, 16)
+                        Text("开启定位").padding(.horizontal, DesignMetrics.Spacing.s4)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
                 } else {
@@ -528,71 +522,65 @@ struct OnboardingPermissionsSheet: View {
                         locationPermission.openSystemSettings()
                     } label: {
                         Text("前往设置")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(inkPrimary)
-                            .padding(.horizontal, 14)
-                            .frame(height: 34)
-                            .background(canvasBg)
-                            .clipShape(Capsule())
-                            .overlay(Capsule().strokeBorder(hairline, lineWidth: 1))
+                            .padding(.horizontal, DesignMetrics.Spacing.s4)
                     }
-                    .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.95, hoverScale: 1.02))
+                    .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 34))
                 }
             }
-            .padding(.vertical, 14)
+            .padding(.vertical, DesignMetrics.Spacing.s4)
 
-            Divider().opacity(0.6)
+            Rectangle().fill(hairline).frame(height: 1)
 
             // Row 3: 异常抓拍权限
-            HStack(spacing: 16) {
+            HStack(spacing: DesignMetrics.Spacing.s4) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("异常抓拍")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(CicadaTypography.cardTitle)
                         .foregroundStyle(inkPrimary)
                     Text("锁屏后有人乱动电脑时自动录制现场视频")
-                        .font(.system(size: 12))
+                        .font(CicadaTypography.caption)
                         .foregroundStyle(inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 16)
+                Spacer(minLength: DesignMetrics.Spacing.s4)
                 if cameraAuthStatus == .authorized {
                     readyBadge("已开启")
                 } else if cameraAuthStatus == .notDetermined {
                     Button {
                         requestCameraAccess()
                     } label: {
-                        Text("开启相机").padding(.horizontal, 16)
+                        Text("开启相机").padding(.horizontal, DesignMetrics.Spacing.s4)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
                 } else {
                     PermissionFlowButton(pane: .camera) { _ in
                         Text("前往设置")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(CicadaTypography.caption)
                             .foregroundStyle(inkPrimary)
-                            .padding(.horizontal, 14)
+                            .padding(.horizontal, DesignMetrics.Spacing.s4)
                             .frame(height: 34)
-                            .background(canvasBg)
+                            .background(recessedWell)
                             .clipShape(Capsule())
                             .overlay(Capsule().strokeBorder(hairline, lineWidth: 1))
                     }
                     .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.95, hoverScale: 1.02))
                 }
             }
-            .padding(.vertical, 14)
+            .padding(.vertical, DesignMetrics.Spacing.s4)
 
-            Divider().opacity(0.6)
+            Rectangle().fill(hairline).frame(height: 1)
 
             // Row 4: 离席守护开关
-            HStack(spacing: 16) {
+            HStack(spacing: DesignMetrics.Spacing.s4) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(hardware.barkTriggerTitle)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(CicadaTypography.cardTitle)
                         .foregroundStyle(inkPrimary)
                     Text(hardware.barkTriggerSubtitle)
-                        .font(.system(size: 12))
+                        .font(CicadaTypography.caption)
                         .foregroundStyle(inkSecondary)
                 }
-                Spacer(minLength: 16)
+                Spacer(minLength: DesignMetrics.Spacing.s4)
                 CicadaFluidToggle(
                     isOn: $sentryToggleEnabled,
                     isDark: isDark,
@@ -605,38 +593,40 @@ struct OnboardingPermissionsSheet: View {
                     appModel.config.sentry.sentryTriggersPowerEnabled = enabled
                 }
             }
-            .padding(.vertical, 14)
+            .padding(.vertical, DesignMetrics.Spacing.s4)
 
             Spacer()
         }
-        .padding(.horizontal, 26)
-        .padding(.vertical, 10)
+        .padding(.horizontal, DesignMetrics.Spacing.s6)
+        .padding(.vertical, DesignMetrics.Spacing.s2)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(softSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(hairline, lineWidth: 1))
+        .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
     }
 
     // MARK: - Step 3 Right: 阳极氧化黑曜石二维码票据
 
     private var pairRightStage: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: DesignMetrics.Spacing.s4) {
             HStack {
                 Text("配对码")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color(white: 0.65))
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(Color.white.opacity(0.68))
                 Spacer()
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.emberBright)
+                        .fill(localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark)
                         .frame(width: 6, height: 6)
+                        .shadow(
+                            color: (localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark).opacity(0.6),
+                            radius: 4
+                        )
                     Text(localInstrument.hasActiveDaemonChallenge ? "扫码连接" : "等待服务")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color(white: 0.68))
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(Color.white.opacity(0.72))
                 }
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: DesignMetrics.Spacing.s1)
 
             if localInstrument.hasActiveDaemonChallenge,
                let qrImage = makeQRCodeImage(
@@ -651,68 +641,84 @@ struct OnboardingPermissionsSheet: View {
                     .resizable()
                     .scaledToFit()
                     .frame(width: 148, height: 148)
-                    .padding(12)
+                    .padding(DesignMetrics.Spacing.s3)
                     .background(Color.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+                    .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: 20, y: 10)
 
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(localInstrument.pairingCode, forType: .string)
                     copiedPairCode = true
                 } label: {
-                    VStack(spacing: 4) {
+                    VStack(spacing: DesignMetrics.Spacing.s1) {
                         Text(localInstrument.pairingCode)
                             .font(.system(size: 26, weight: .semibold))
                             .monospacedDigit()
-                            .tracking(4)
+                            .tracking(3.6)
                             .foregroundStyle(.white)
                         Text(copiedPairCode ? "已复制配对码 ✓" : "点击复制数字，或直接用手机扫码")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Color(white: 0.62))
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(copiedPairCode ? CicadaPalette.jadeDarkBright : Color.white.opacity(0.64))
                     }
                 }
                 .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
             } else {
-                VStack(spacing: 12) {
+                VStack(spacing: DesignMetrics.Spacing.s3) {
                     Image(systemName: "qrcode")
-                        .font(.system(size: 42, weight: .ultraLight))
-                        .foregroundStyle(Color(white: 0.55))
+                        .font(.system(size: 40, weight: .ultraLight))
+                        .foregroundStyle(Color.white.opacity(0.56))
                     Text("请先开启后台服务以生成二维码")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Color(white: 0.68))
+                        .font(CicadaTypography.body)
+                        .foregroundStyle(Color.white.opacity(0.72))
                     Button {
                         enableAgentService()
                     } label: {
-                        Text("开启服务").padding(.horizontal, 18)
+                        Text("开启服务").padding(.horizontal, DesignMetrics.Spacing.s5)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 36))
                 }
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: DesignMetrics.Spacing.s1)
 
             if !localInstrument.authorizedClients.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(CicadaPalette.jadeDarkBright)
                     Text("已连接 \(localInstrument.authorizedClients.count) 台设备")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(CicadaTypography.caption)
+                        .monospacedDigit()
                         .foregroundStyle(.white)
                 }
             }
         }
-        .padding(24)
+        .padding(DesignMetrics.Spacing.s6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
             LinearGradient(
-                colors: [Color(red: 0.11, green: 0.12, blue: 0.15), Color(red: 0.05, green: 0.06, blue: 0.08)],
+                colors: [Color(red: 0.11, green: 0.12, blue: 0.15), Color(red: 0.05, green: 0.055, blue: 0.075)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
         )
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.xl, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignMetrics.Radius.xl, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.18), Color.white.opacity(0.06)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: .black.opacity(isDark ? 0.45 : 0.18), radius: 22, y: 10)
         .onAppear {
             localInstrument.ensurePairingChallenge()
         }
@@ -722,7 +728,7 @@ struct OnboardingPermissionsSheet: View {
 
     private var bottomNavigationDock: some View {
         VStack(spacing: 0) {
-            Divider().opacity(0.55)
+            Rectangle().fill(hairline).frame(height: 1)
             HStack {
                 Button {
                     withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.86)) {
@@ -736,7 +742,7 @@ struct OnboardingPermissionsSheet: View {
                             .font(.system(size: 12, weight: .semibold))
                         Text("上一步")
                     }
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, DesignMetrics.Spacing.s5)
                 }
                 .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 42))
 
@@ -749,7 +755,7 @@ struct OnboardingPermissionsSheet: View {
                         }
                     } else {
                         CicadaHaptics.confirm()
-                        onClose()
+                        onClose(true)
                     }
                 } label: {
                     HStack(spacing: 7) {
@@ -757,11 +763,11 @@ struct OnboardingPermissionsSheet: View {
                         Image(systemName: step == .pair ? "checkmark" : "arrow.right")
                             .font(.system(size: 12, weight: .semibold))
                     }
-                    .padding(.horizontal, 26)
+                    .padding(.horizontal, DesignMetrics.Spacing.s6)
                 }
                 .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 42))
             }
-            .padding(.horizontal, 42)
+            .padding(.horizontal, DesignMetrics.Spacing.s10)
             .frame(height: 91)
         }
         .frame(height: 92)
@@ -772,13 +778,14 @@ struct OnboardingPermissionsSheet: View {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 12))
             Text(title)
-                .font(.system(size: 12, weight: .semibold))
+                .font(CicadaTypography.caption)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, DesignMetrics.Spacing.s3)
         .frame(height: 30)
         .background(CicadaPalette.jadeMid.opacity(isDark ? 0.20 : 0.12))
         .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
         .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(CicadaPalette.jadeMid.opacity(0.24), lineWidth: 0.8))
     }
 
     // MARK: - Actions & Status Polling
@@ -853,6 +860,15 @@ struct OnboardingPermissionsSheet: View {
         isSleepHoldSocketReady = await Task.detached(priority: .utility) {
             candidateSockets.contains { Self.probeSleepHoldPing(path: $0) }
         }.value
+        if OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
+            isDaemonReady: isAgentReady,
+            isDesktop: hardware.isDesktop,
+            isSleepHoldReady: isSleepHoldReady,
+            isLocationAuthorized: locationPermission.isAuthorized,
+            isCameraAuthorized: cameraAuthStatus == .authorized
+        ) {
+            OnboardingCompletionPolicy.markCompleted()
+        }
     }
 
     private nonisolated static func probeSleepHoldPing(path: String) -> Bool {

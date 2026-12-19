@@ -20,6 +20,8 @@ public final class DeviceDetailViewController: UIViewController {
         height: 52
     )
     private let slideToLockView = SlideToLockView()
+    private let statusBannerContainer = UIView()
+    private let statusBannerDot = UIView()
     private let statusBannerLabel = UILabel()
     private let haptic = UIImpactFeedbackGenerator(style: .light)
 
@@ -90,7 +92,7 @@ public final class DeviceDetailViewController: UIViewController {
         view.addSubview(scroll)
 
         stackView.axis = .vertical
-        stackView.spacing = 16
+        stackView.spacing = GalleryMetrics.Spacing.s3
         stackView.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(stackView)
 
@@ -100,84 +102,128 @@ public final class DeviceDetailViewController: UIViewController {
             scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            stackView.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 16),
-            stackView.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: 20),
-            stackView.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -20),
-            stackView.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -32),
+            stackView.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: GalleryMetrics.Spacing.s4),
+            stackView.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: GalleryMetrics.screenMargin),
+            stackView.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -GalleryMetrics.screenMargin),
+            stackView.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -GalleryMetrics.Spacing.s8),
         ])
 
-        statusBannerLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        statusBannerContainer.backgroundColor = GalleryPalette.recessedTrack
+        statusBannerContainer.layer.cornerRadius = GalleryMetrics.Radius.sm
+        statusBannerContainer.layer.cornerCurve = .continuous
+        statusBannerContainer.isHidden = true
+
+        statusBannerDot.layer.cornerRadius = 3.5
+        statusBannerDot.translatesAutoresizingMaskIntoConstraints = false
+        statusBannerDot.widthAnchor.constraint(equalToConstant: 7).isActive = true
+        statusBannerDot.heightAnchor.constraint(equalToConstant: 7).isActive = true
+
+        statusBannerLabel.font = GalleryTypography.caption
         statusBannerLabel.textColor = GalleryPalette.inkSecondary
         statusBannerLabel.numberOfLines = 0
-        statusBannerLabel.isHidden = true
-        stackView.addArrangedSubview(statusBannerLabel)
+
+        let bannerRow = UIStackView(arrangedSubviews: [statusBannerDot, statusBannerLabel])
+        bannerRow.axis = .horizontal
+        bannerRow.alignment = .center
+        bannerRow.spacing = GalleryMetrics.Spacing.s2
+        bannerRow.translatesAutoresizingMaskIntoConstraints = false
+        statusBannerContainer.addSubview(bannerRow)
+        NSLayoutConstraint.activate([
+            bannerRow.topAnchor.constraint(equalTo: statusBannerContainer.topAnchor, constant: 10),
+            bannerRow.leadingAnchor.constraint(equalTo: statusBannerContainer.leadingAnchor, constant: 14),
+            bannerRow.trailingAnchor.constraint(equalTo: statusBannerContainer.trailingAnchor, constant: -14),
+            bannerRow.bottomAnchor.constraint(equalTo: statusBannerContainer.bottomAnchor, constant: -10),
+        ])
+        stackView.addArrangedSubview(statusBannerContainer)
 
         let formFactor = client.directory.device(for: deviceId)?.formFactor ?? .macBookPro
         let isDesktop = (formFactor == .macStudio || formFactor == .macMini)
-        stackView.addArrangedSubview(
-            makeToggleRow(
-                title: isDesktop ? "防休眠" : "防合盖",
-                subtitle: isDesktop ? "熄屏后继续运行任务，不断网" : "合盖后继续运行任务，不断网",
-                control: lidGuardSwitch
-            )
+        let lidRow = makeToggleRow(
+            title: isDesktop ? "防休眠" : "防合盖",
+            subtitle: isDesktop ? "熄屏后继续运行任务，不断网" : "合盖后继续运行任务，不断网",
+            control: lidGuardSwitch
         )
-        stackView.addArrangedSubview(
-            makeToggleRow(
-                title: "离席守护",
-                subtitle: "锁屏后合盖、断电或断网即提醒",
-                control: sentrySwitch
-            )
+        let sentryRow = makeToggleRow(
+            title: "离席守护",
+            subtitle: "立即锁屏并监测合盖、断电与断网异常",
+            control: sentrySwitch
         )
+        stackView.addArrangedSubview(lidRow)
+        stackView.addArrangedSubview(sentryRow)
+        stackView.setCustomSpacing(GalleryMetrics.Spacing.s6, after: sentryRow)
 
-        stackView.addArrangedSubview(makeSectionHeader("幕帘材质"))
+        let shieldHeader = makeSectionHeader("幕帘材质")
+        stackView.addArrangedSubview(shieldHeader)
+        stackView.setCustomSpacing(GalleryMetrics.Spacing.s2, after: shieldHeader)
         stackView.addArrangedSubview(shieldThemeSegment)
+        stackView.setCustomSpacing(GalleryMetrics.Spacing.s6, after: shieldThemeSegment)
 
-        stackView.addArrangedSubview(makeSectionHeader("屏幕控制"))
+        let displayHeader = makeSectionHeader("屏幕控制")
+        stackView.addArrangedSubview(displayHeader)
+        stackView.setCustomSpacing(GalleryMetrics.Spacing.s2, after: displayHeader)
 
         let displayRow = UIStackView(arrangedSubviews: [
-            makeActionButton(title: "点亮屏幕", symbol: "sun.max") { [weak self] in
+            makeActionButton(title: "点亮屏幕", symbol: "sun.max.fill") { [weak self] in
                 self?.triggerCommand("wake")
             },
-            makeActionButton(title: "熄灭屏幕", symbol: "moon.zzz") { [weak self] in
+            makeActionButton(title: "熄灭屏幕", symbol: "moon.zzz.fill") { [weak self] in
                 self?.triggerCommand("sleep_displays")
             },
         ])
         displayRow.axis = .horizontal
         displayRow.distribution = .fillEqually
-        displayRow.spacing = 12
+        displayRow.spacing = GalleryMetrics.Spacing.s3
         stackView.addArrangedSubview(displayRow)
+        stackView.setCustomSpacing(GalleryMetrics.Spacing.s6, after: displayRow)
 
-        stackView.addArrangedSubview(makeSectionHeader("远程测试"))
+        let testHeader = makeSectionHeader("远程测试")
+        stackView.addArrangedSubview(testHeader)
+        stackView.setCustomSpacing(GalleryMetrics.Spacing.s2, after: testHeader)
 
         let testRow = UIStackView(arrangedSubviews: [
-            makeActionButton(title: "快速测试", symbol: "terminal") { [weak self] in
+            makeActionButton(title: "快速测试", symbol: "terminal.fill") { [weak self] in
                 self?.startHeadlessTest(profile: "swiftpm")
             },
-            makeActionButton(title: "完整测试", symbol: "hammer") { [weak self] in
+            makeActionButton(title: "完整测试", symbol: "hammer.fill") { [weak self] in
                 self?.startHeadlessTest(profile: "xcodebuild")
             },
         ])
         testRow.axis = .horizontal
         testRow.distribution = .fillEqually
-        testRow.spacing = 12
+        testRow.spacing = GalleryMetrics.Spacing.s3
         stackView.addArrangedSubview(testRow)
 
-        stackView.addArrangedSubview(makeLiveLogEntryCard())
+        let logCard = makeLiveLogEntryCard()
+        stackView.addArrangedSubview(logCard)
+        stackView.setCustomSpacing(GalleryMetrics.Spacing.s6, after: logCard)
 
         stackView.addArrangedSubview(slideToLockView)
+        stackView.setCustomSpacing(GalleryMetrics.Spacing.s6, after: slideToLockView)
 
         if pairingManager != nil {
             var revokeConfig = UIButton.Configuration.filled()
             var attr = AttributedString("移除设备")
-            attr.font = .systemFont(ofSize: 14, weight: .semibold)
+            attr.font = .systemFont(ofSize: 14.5, weight: .semibold)
             revokeConfig.attributedTitle = attr
             revokeConfig.baseForegroundColor = GalleryPalette.crimson
             revokeConfig.baseBackgroundColor = GalleryPalette.crimson.withAlphaComponent(0.10)
-            revokeConfig.cornerStyle = .large
+            revokeConfig.cornerStyle = .fixed
+            revokeConfig.background.cornerRadius = GalleryMetrics.Radius.md
             let revokeButton = UIButton(configuration: revokeConfig, primaryAction: UIAction { [weak self] _ in
                 self?.confirmRevokeDevice()
             })
             revokeButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+            revokeButton.layer.cornerRadius = GalleryMetrics.Radius.md
+            revokeButton.layer.cornerCurve = .continuous
+            let updateRevokeBorder: (UIButton) -> Void = { btn in
+                let traits = btn.traitCollection
+                btn.layer.borderWidth = 1
+                btn.layer.borderColor = GalleryPalette.crimson.resolvedColor(with: traits).withAlphaComponent(0.24).cgColor
+            }
+            updateRevokeBorder(revokeButton)
+            revokeButton.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (btn: UIButton, _) in
+                updateRevokeBorder(btn)
+            }
             GalleryStyle.attachTactileFeedback(to: revokeButton, pressedScale: 0.96)
             stackView.addArrangedSubview(revokeButton)
         }
@@ -198,23 +244,35 @@ public final class DeviceDetailViewController: UIViewController {
 
     private func makeLiveLogEntryCard() -> UIView {
         let card = UIControl()
-        GalleryStyle.applyCardElevation(card, cornerRadius: 20)
+        GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.lg)
+
+        let iconWell = UIView()
+        iconWell.backgroundColor = GalleryPalette.jadeMid.withAlphaComponent(0.12)
+        iconWell.layer.cornerRadius = GalleryMetrics.Radius.sm
+        iconWell.layer.cornerCurve = .continuous
+        iconWell.translatesAutoresizingMaskIntoConstraints = false
+        iconWell.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        iconWell.heightAnchor.constraint(equalToConstant: 36).isActive = true
 
         let icon = UIImageView(
             image: UIImage(systemName: "doc.text.magnifyingglass", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
         )
-        icon.tintColor = GalleryPalette.jadeMid
+        icon.tintColor = GalleryPalette.jadeText
         icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        iconWell.addSubview(icon)
+        NSLayoutConstraint.activate([
+            icon.centerXAnchor.constraint(equalTo: iconWell.centerXAnchor),
+            icon.centerYAnchor.constraint(equalTo: iconWell.centerYAnchor),
+        ])
 
         let titleLbl = UILabel()
         titleLbl.text = "运行日志"
-        titleLbl.font = .systemFont(ofSize: 14.5, weight: .semibold)
+        titleLbl.font = GalleryTypography.cardTitle
         titleLbl.textColor = GalleryPalette.inkPrimary
 
         let subLbl = UILabel()
         subLbl.text = "实时查看远程测试进度与输出"
-        subLbl.font = .systemFont(ofSize: 12)
+        subLbl.font = GalleryTypography.caption
         subLbl.textColor = GalleryPalette.inkSecondary
 
         let textCol = UIStackView(arrangedSubviews: [titleLbl, subLbl])
@@ -224,21 +282,21 @@ public final class DeviceDetailViewController: UIViewController {
         let chevron = UIImageView(
             image: UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
         )
-        chevron.tintColor = GalleryPalette.inkSecondary
+        chevron.tintColor = GalleryPalette.inkTertiary
 
-        let row = UIStackView(arrangedSubviews: [icon, textCol, UIView(), chevron])
+        let row = UIStackView(arrangedSubviews: [iconWell, textCol, UIView(), chevron])
         row.axis = .horizontal
         row.alignment = .center
-        row.spacing = 12
+        row.spacing = GalleryMetrics.Spacing.s3
         row.isUserInteractionEnabled = false
         row.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(row)
 
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 15),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -15),
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: GalleryMetrics.Spacing.s4),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
         ])
 
         GalleryStyle.attachTactileFeedback(to: card, pressedScale: 0.97)
@@ -251,23 +309,23 @@ public final class DeviceDetailViewController: UIViewController {
     private func makeSectionHeader(_ text: String) -> UILabel {
         let label = UILabel()
         label.text = text
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.font = GalleryTypography.sectionHeader
         label.textColor = GalleryPalette.inkSecondary
         return label
     }
 
     private func makeToggleRow(title: String, subtitle: String, control: CicadaFluidToggleView) -> UIView {
         let card = UIView()
-        GalleryStyle.applyCardElevation(card, cornerRadius: 22)
+        GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.lg)
 
         let titleLbl = UILabel()
         titleLbl.text = title
-        titleLbl.font = .systemFont(ofSize: 15.5, weight: .semibold)
+        titleLbl.font = GalleryTypography.cardTitle
         titleLbl.textColor = GalleryPalette.inkPrimary
 
         let subLbl = UILabel()
         subLbl.text = subtitle
-        subLbl.font = .systemFont(ofSize: 12.5)
+        subLbl.font = GalleryTypography.caption
         subLbl.textColor = GalleryPalette.inkSecondary
         subLbl.numberOfLines = 0
 
@@ -278,15 +336,15 @@ public final class DeviceDetailViewController: UIViewController {
         let row = UIStackView(arrangedSubviews: [textCol, control])
         row.axis = .horizontal
         row.alignment = .center
-        row.spacing = 12
+        row.spacing = GalleryMetrics.Spacing.s3
         row.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(row)
 
         NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 16),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 18),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -18),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -16),
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: GalleryMetrics.Spacing.s4),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
         ])
         return card
     }
@@ -294,12 +352,13 @@ public final class DeviceDetailViewController: UIViewController {
     private func makeActionButton(title: String, symbol: String, action: @escaping () -> Void) -> UIButton {
         var config = UIButton.Configuration.filled()
         var attr = AttributedString(title)
-        attr.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        attr.font = GalleryTypography.bodyStrong
         config.attributedTitle = attr
         config.titleLineBreakMode = .byTruncatingTail
         config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold))
         config.imagePadding = 7
-        config.cornerStyle = .large
+        config.cornerStyle = .fixed
+        config.background.cornerRadius = GalleryMetrics.Radius.md
         config.baseBackgroundColor = GalleryPalette.elevatedCard
         config.baseForegroundColor = GalleryPalette.inkPrimary
 
@@ -308,12 +367,7 @@ public final class DeviceDetailViewController: UIViewController {
             action()
         })
         button.heightAnchor.constraint(equalToConstant: 52).isActive = true
-        button.layer.cornerRadius = 18
-        button.layer.cornerCurve = .continuous
-        button.layer.shadowColor = UIColor.black.cgColor
-        button.layer.shadowOpacity = 0.055
-        button.layer.shadowRadius = 12
-        button.layer.shadowOffset = CGSize(width: 0, height: 5)
+        GalleryStyle.applyCardElevation(button, cornerRadius: GalleryMetrics.Radius.md)
         GalleryStyle.attachTactileFeedback(to: button, pressedScale: 0.96)
         return button
     }
@@ -340,10 +394,67 @@ public final class DeviceDetailViewController: UIViewController {
 
     private func sentryChanged(on: Bool) {
         client.directory.update(deviceId: deviceId) { $0.sentryArmed = on }
-        triggerCommand(on ? "sentry_start" : "sentry_stop", isHighRisk: !on) { [weak self] in
+        guard on else {
+            triggerCommand("sentry_stop", isHighRisk: true) { [weak self] in
+                guard let self else { return }
+                self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = true }
+                self.sentrySwitch.setOn(true, animated: true)
+            }
+            return
+        }
+
+        // 开启「离席守护」前先锁定电脑屏幕，再启动异常监测：
+        // 避免电脑未锁屏时桌面直接弹出锁屏守护浮层，同时确保回到座位 Touch ID 解锁后自动解除守护。
+        let needsLockFirst = client.directory.device(for: deviceId)?.protectionMode != .systemLock
+        Task { [weak self] in
             guard let self else { return }
-            self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = !on }
-            self.sentrySwitch.setOn(!on, animated: true)
+            if needsLockFirst {
+                let lockRes = await self.client.execute(
+                    ControlCommandRequest(deviceId: self.deviceId, command: "lock"),
+                    isHighRisk: true
+                )
+                if case let .failure(err) = lockRes {
+                    await MainActor.run {
+                        self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = false }
+                        self.sentrySwitch.setOn(false, animated: true)
+                        self.showBanner(err.localizedChineseDescription, isError: true)
+                    }
+                    return
+                }
+                if case let .success(output) = lockRes, !output.response.ok {
+                    await MainActor.run {
+                        self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = false }
+                        self.sentrySwitch.setOn(false, animated: true)
+                        self.showBanner(output.response.error ?? output.response.message ?? "锁屏未成功", isError: true)
+                    }
+                    return
+                }
+            }
+
+            let armRes = await self.client.execute(
+                ControlCommandRequest(deviceId: self.deviceId, command: "sentry_start"),
+                isHighRisk: false
+            )
+            await MainActor.run {
+                switch armRes {
+                case let .success(output):
+                    if output.response.ok {
+                        self.client.directory.update(deviceId: self.deviceId) {
+                            $0.sentryArmed = true
+                            $0.protectionMode = .systemLock
+                        }
+                        self.showBanner("已锁屏并开启离席守护", isError: false)
+                    } else {
+                        self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = false }
+                        self.sentrySwitch.setOn(false, animated: true)
+                        self.showBanner(output.response.error ?? output.response.message ?? "开启离席守护失败", isError: true)
+                    }
+                case let .failure(err):
+                    self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = false }
+                    self.sentrySwitch.setOn(false, animated: true)
+                    self.showBanner(err.localizedChineseDescription, isError: true)
+                }
+            }
         }
     }
 
@@ -441,8 +552,11 @@ public final class DeviceDetailViewController: UIViewController {
 
     private func showBanner(_ text: String, isError: Bool) {
         statusBannerLabel.text = text
-        statusBannerLabel.textColor = isError ? GalleryPalette.crimson : GalleryPalette.jadeMid
-        statusBannerLabel.isHidden = false
+        let tint = isError ? GalleryPalette.crimson : GalleryPalette.jadeText
+        statusBannerLabel.textColor = tint
+        statusBannerDot.backgroundColor = tint
+        statusBannerContainer.backgroundColor = tint.withAlphaComponent(0.10)
+        statusBannerContainer.isHidden = false
     }
 }
 
@@ -466,12 +580,15 @@ public final class PairingRadarSheetViewController: UIViewController {
 
     public init(
         pairingManager: PairingManager,
-        pairingClient: LocalHTTPPairingClient = LocalHTTPPairingClient(),
+        pairingClient: LocalHTTPPairingClient? = nil,
         prefilledURI: String? = nil,
         onPaired: @escaping () -> Void
     ) {
         self.pairingManager = pairingManager
-        self.pairingClient = pairingClient
+        self.pairingClient = pairingClient ?? LocalHTTPPairingClient(
+            clientId: LocalHTTPPairingClient.persistentClientId(),
+            clientName: UIDevice.current.name
+        )
         self.prefilledURI = prefilledURI
         self.onPaired = onPaired
         super.init(nibName: nil, bundle: nil)
@@ -546,28 +663,25 @@ public final class PairingRadarSheetViewController: UIViewController {
 
         uriField.placeholder = "cicada://pair?..."
         uriField.text = prefilledURI
-        uriField.borderStyle = .none
-        uriField.backgroundColor = GalleryPalette.elevatedCard
-        uriField.layer.cornerRadius = 14
-        uriField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        uriField.font = GalleryTypography.code
         uriField.autocapitalizationType = .none
         uriField.autocorrectionType = .no
-        uriField.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 1))
-        uriField.leftViewMode = .always
-        uriField.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        GalleryStyle.applyInputWell(uriField, cornerRadius: GalleryMetrics.Radius.sm, height: 44)
         advancedContainer.addArrangedSubview(uriField)
 
         var btnConfig = UIButton.Configuration.filled()
         var pairTitle = AttributedString("连接电脑")
-        pairTitle.font = .systemFont(ofSize: 14, weight: .semibold)
+        pairTitle.font = GalleryTypography.bodyStrong
         btnConfig.attributedTitle = pairTitle
-        btnConfig.cornerStyle = .large
+        btnConfig.cornerStyle = .fixed
+        btnConfig.background.cornerRadius = GalleryMetrics.Radius.md
         btnConfig.baseBackgroundColor = GalleryPalette.elevatedCard
         btnConfig.baseForegroundColor = GalleryPalette.inkPrimary
         let pairBtn = UIButton(configuration: btnConfig, primaryAction: UIAction { [weak self] _ in
             self?.submitPairingURI()
         })
         pairBtn.heightAnchor.constraint(equalToConstant: 46).isActive = true
+        GalleryStyle.applyCardElevation(pairBtn, cornerRadius: GalleryMetrics.Radius.md)
         GalleryStyle.attachTactileFeedback(to: pairBtn, pressedScale: 0.96)
         advancedContainer.addArrangedSubview(pairBtn)
         stack.addArrangedSubview(advancedContainer)
@@ -594,9 +708,9 @@ public final class PairingRadarSheetViewController: UIViewController {
     }
 
     private func buildOTPCard() {
-        GalleryStyle.applyCardElevation(otpCard, cornerRadius: 22, emphasized: true)
+        GalleryStyle.applyCardElevation(otpCard, cornerRadius: GalleryMetrics.Radius.lg, emphasized: true)
 
-        otpTargetLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        otpTargetLabel.font = GalleryTypography.bodyStrong
         otpTargetLabel.textColor = GalleryPalette.inkPrimary
         otpTargetLabel.numberOfLines = 0
 
@@ -605,8 +719,9 @@ public final class PairingRadarSheetViewController: UIViewController {
         otpField.textAlignment = .center
         otpField.font = .monospacedDigitSystemFont(ofSize: 24, weight: .bold)
         otpField.textColor = GalleryPalette.inkPrimary
+        otpField.tintColor = GalleryPalette.jadeMid
         otpField.backgroundColor = GalleryPalette.recessedTrack
-        otpField.layer.cornerRadius = 14
+        otpField.layer.cornerRadius = GalleryMetrics.Radius.sm
         otpField.layer.cornerCurve = .continuous
         otpField.heightAnchor.constraint(equalToConstant: 52).isActive = true
 
@@ -647,23 +762,23 @@ public final class PairingRadarSheetViewController: UIViewController {
         for item in discovered {
             let card = UIControl()
             let isSelected = selectedDiscoveredDevice?.deviceId == item.deviceId
-            GalleryStyle.applyCardElevation(card, cornerRadius: 18, emphasized: isSelected)
+            GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.md, emphasized: isSelected)
 
             let nameLbl = UILabel()
             nameLbl.text = item.displayName
-            nameLbl.font = .systemFont(ofSize: 15, weight: .semibold)
+            nameLbl.font = GalleryTypography.cardTitle
             nameLbl.textColor = GalleryPalette.inkPrimary
 
             let authorized = pairingManager.isAuthorized(deviceId: item.deviceId)
             let subLbl = UILabel()
             subLbl.text = "同网直连 · \(item.lanEndpoint.host ?? "附近")"
-            subLbl.font = .systemFont(ofSize: 12, weight: .medium)
+            subLbl.font = GalleryTypography.caption
             subLbl.textColor = GalleryPalette.inkSecondary
 
             let badge = UILabel()
             badge.text = authorized ? "已连接" : "可配对"
-            badge.font = .systemFont(ofSize: 11.5, weight: .semibold)
-            badge.textColor = authorized ? GalleryPalette.jadeMid : GalleryPalette.inkSecondary
+            badge.font = GalleryTypography.tabularCaption
+            badge.textColor = authorized ? GalleryPalette.jadeText : GalleryPalette.inkSecondary
 
             let leftCol = UIStackView(arrangedSubviews: [nameLbl, subLbl])
             leftCol.axis = .vertical
@@ -754,7 +869,7 @@ public final class PairingRadarSheetViewController: UIViewController {
             switch result {
             case let .success(record):
                 self.statusLabel.text = "已连接 \(record.displayName)"
-                self.statusLabel.textColor = GalleryPalette.jadeMid
+                self.statusLabel.textColor = GalleryPalette.jadeText
                 self.otpCard.isHidden = true
                 self.reloadDiscoveredList()
                 self.onPaired()
@@ -838,18 +953,16 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
 
         if let active = client.directory.activeDevice {
             let relayCard = UIView()
-            GalleryStyle.applyCardElevation(relayCard, cornerRadius: 20)
+            GalleryStyle.applyCardElevation(relayCard, cornerRadius: GalleryMetrics.Radius.lg)
 
             let titleLbl = UILabel()
             titleLbl.text = "远程地址"
-            titleLbl.font = .systemFont(ofSize: 13, weight: .semibold)
+            titleLbl.font = GalleryTypography.sectionHeader
             titleLbl.textColor = GalleryPalette.inkPrimary
 
             relayField.placeholder = "https://your-relay.workers.dev"
             relayField.text = active.relayEndpoint?.absoluteString
-            relayField.font = .monospacedSystemFont(ofSize: 12.5, weight: .regular)
-            relayField.backgroundColor = GalleryPalette.recessedTrack
-            relayField.layer.cornerRadius = 12
+            relayField.font = GalleryTypography.code
             relayField.autocapitalizationType = .none
             relayField.autocorrectionType = .no
             relayField.keyboardType = .URL
@@ -858,24 +971,22 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             relayField.delegate = self
             relayField.inputAccessoryView = makeKeyboardAccessoryBar()
             relayField.addTarget(self, action: #selector(relayFieldDidBeginEditing), for: .editingDidBegin)
-            relayField.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 1))
-            relayField.leftViewMode = .always
-            relayField.heightAnchor.constraint(equalToConstant: 42).isActive = true
+            GalleryStyle.applyInputWell(relayField, cornerRadius: GalleryMetrics.Radius.sm, height: 44)
 
-            let saveBtn = GalleryStyle.makePrimaryJadeButton(title: "保存地址", height: 44) { [weak self] in
+            let saveBtn = GalleryStyle.makePrimaryJadeButton(title: "保存地址", height: 46) { [weak self] in
                 self?.saveRelayEndpoint()
             }
 
             let cardStack = UIStackView(arrangedSubviews: [titleLbl, relayField, saveBtn])
             cardStack.axis = .vertical
-            cardStack.spacing = 10
+            cardStack.spacing = GalleryMetrics.Spacing.s3
             cardStack.translatesAutoresizingMaskIntoConstraints = false
             relayCard.addSubview(cardStack)
             NSLayoutConstraint.activate([
-                cardStack.topAnchor.constraint(equalTo: relayCard.topAnchor, constant: 16),
-                cardStack.leadingAnchor.constraint(equalTo: relayCard.leadingAnchor, constant: 16),
-                cardStack.trailingAnchor.constraint(equalTo: relayCard.trailingAnchor, constant: -16),
-                cardStack.bottomAnchor.constraint(equalTo: relayCard.bottomAnchor, constant: -16),
+                cardStack.topAnchor.constraint(equalTo: relayCard.topAnchor, constant: GalleryMetrics.Spacing.s4),
+                cardStack.leadingAnchor.constraint(equalTo: relayCard.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
+                cardStack.trailingAnchor.constraint(equalTo: relayCard.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
+                cardStack.bottomAnchor.constraint(equalTo: relayCard.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
             ])
             relayCardView = relayCard
             stack.addArrangedSubview(relayCard)
@@ -998,31 +1109,37 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             return
         }
 
-        let channels: [(title: String, endpoint: String, active: Bool, rtt: String)] = [
+        var channels: [(title: String, endpoint: String, active: Bool, rtt: String)] = [
             ("同网直连", device.lanEndpoint?.host ?? "未发现", device.activeRoute == .lan && device.isOnline, device.activeRoute == .lan ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
-            ("专网直连", device.vpnEndpoint?.host ?? "未设置", device.activeRoute == .vpn && device.isOnline, device.activeRoute == .vpn ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
-            ("远程连接", device.relayEndpoint?.host ?? "未设置", device.activeRoute == .relay && device.isOnline, device.activeRoute == .relay ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
         ]
+        if let vpnHost = device.vpnEndpoint?.host {
+            channels.append(
+                ("专网直连", vpnHost, device.activeRoute == .vpn && device.isOnline, device.activeRoute == .vpn ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命")
+            )
+        }
+        channels.append(
+            ("远程连接", device.relayEndpoint?.host ?? "未设置", device.activeRoute == .relay && device.isOnline, device.activeRoute == .relay ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命")
+        )
 
         for ch in channels {
             let card = UIView()
-            GalleryStyle.applyCardElevation(card, cornerRadius: 18, emphasized: ch.active)
+            GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.md, emphasized: ch.active)
 
             let titleLbl = UILabel()
             titleLbl.text = ch.title
-            titleLbl.font = .systemFont(ofSize: 14.5, weight: .semibold)
+            titleLbl.font = GalleryTypography.cardTitle
             titleLbl.textColor = GalleryPalette.inkPrimary
 
             let epLbl = UILabel()
             epLbl.text = ch.endpoint
-            epLbl.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+            epLbl.font = GalleryTypography.code
             epLbl.textColor = GalleryPalette.inkSecondary
             epLbl.lineBreakMode = .byTruncatingMiddle
 
             let badge = UILabel()
             badge.text = ch.active ? "● \(ch.rtt)" : ch.rtt
-            badge.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
-            badge.textColor = ch.active ? GalleryPalette.jadeMid : GalleryPalette.inkSecondary
+            badge.font = GalleryTypography.tabularCaption
+            badge.textColor = ch.active ? GalleryPalette.jadeText : GalleryPalette.inkSecondary
 
             let col = UIStackView(arrangedSubviews: [titleLbl, epLbl])
             col.axis = .vertical
@@ -1031,22 +1148,28 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             let row = UIStackView(arrangedSubviews: [col, UIView(), badge])
             row.axis = .horizontal
             row.alignment = .center
-            row.spacing = 10
+            row.spacing = GalleryMetrics.Spacing.s3
             row.translatesAutoresizingMaskIntoConstraints = false
             card.addSubview(row)
             NSLayoutConstraint.activate([
                 row.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
-                row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
-                row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+                row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
+                row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
                 row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
             ])
             channelsStack.addArrangedSubview(card)
         }
 
         let trustLabel = UILabel()
-        trustLabel.text = "加密连接已开启，仅响应你的电脑"
-        trustLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        trustLabel.textColor = GalleryPalette.jadeMid
+        if device.authorizationExpired {
+            trustLabel.text = "当前授权已失效，请返回主页重新扫码配对"
+            trustLabel.textColor = GalleryPalette.crimson
+        } else {
+            trustLabel.text = "加密连接已开启，仅响应你的电脑"
+            trustLabel.textColor = GalleryPalette.jadeText
+        }
+        trustLabel.font = GalleryTypography.caption
+        trustLabel.numberOfLines = 0
         channelsStack.addArrangedSubview(trustLabel)
     }
 
@@ -1061,7 +1184,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
                 switch res {
                 case let .success(output):
                     self.probeStatusLabel.text = "连接正常 · \(output.route.channel.label) \(output.route.latencyMs)ms"
-                    self.probeStatusLabel.textColor = GalleryPalette.jadeMid
+                    self.probeStatusLabel.textColor = GalleryPalette.jadeText
                 case let .failure(err):
                     self.probeStatusLabel.text = err.localizedChineseDescription
                     self.probeStatusLabel.textColor = GalleryPalette.crimson
@@ -1084,7 +1207,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             client.directory.update(deviceId: device.deviceId) { $0.relayEndpoint = url }
             client.routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
             probeStatusLabel.text = "远程地址已保存"
-            probeStatusLabel.textColor = GalleryPalette.jadeMid
+            probeStatusLabel.textColor = GalleryPalette.jadeText
         } else {
             probeStatusLabel.text = "请输入有效的 https:// 地址"
             probeStatusLabel.textColor = GalleryPalette.crimson
@@ -1131,20 +1254,27 @@ public final class LiveLogSheetViewController: UIViewController {
         )
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
+        statusLabel.font = GalleryTypography.caption
         statusLabel.textColor = GalleryPalette.inkSecondary
         view.addSubview(statusLabel)
 
         textView.translatesAutoresizingMaskIntoConstraints = false
         textView.isEditable = false
-        textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        textView.font = GalleryTypography.code
         textView.backgroundColor = GalleryPalette.elevatedCard
         textView.textColor = GalleryPalette.inkPrimary
-        textView.layer.cornerRadius = 20
+        textView.layer.cornerRadius = GalleryMetrics.Radius.lg
         textView.layer.cornerCurve = .continuous
-        textView.layer.borderWidth = 1 / UIScreen.main.scale
-        textView.layer.borderColor = GalleryPalette.hairline.cgColor
-        textView.textContainerInset = UIEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
+        let updateLogBorder: (UITextView) -> Void = { tv in
+            let traits = tv.traitCollection
+            tv.layer.borderWidth = 1 / max(1, traits.displayScale)
+            tv.layer.borderColor = GalleryPalette.hairline.resolvedColor(with: traits).cgColor
+        }
+        updateLogBorder(textView)
+        textView.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (tv: UITextView, _) in
+            updateLogBorder(tv)
+        }
+        textView.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
         textView.text = "暂无测试输出，开始测试后在此实时显示。\n"
         view.addSubview(textView)
 
@@ -1154,18 +1284,18 @@ public final class LiveLogSheetViewController: UIViewController {
         view.addSubview(actionButton)
 
         NSLayoutConstraint.activate([
-            statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-            statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: GalleryMetrics.Spacing.s3),
+            statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: GalleryMetrics.screenMargin),
+            statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -GalleryMetrics.screenMargin),
 
-            textView.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 10),
-            textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            textView.bottomAnchor.constraint(equalTo: actionButton.topAnchor, constant: -14),
+            textView.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: GalleryMetrics.Spacing.s3),
+            textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: GalleryMetrics.screenMargin),
+            textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -GalleryMetrics.screenMargin),
+            textView.bottomAnchor.constraint(equalTo: actionButton.topAnchor, constant: -GalleryMetrics.Spacing.s4),
 
-            actionButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            actionButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            actionButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
+            actionButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: GalleryMetrics.screenMargin),
+            actionButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -GalleryMetrics.screenMargin),
+            actionButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
             actionButton.heightAnchor.constraint(equalToConstant: 48),
         ])
 
@@ -1205,7 +1335,8 @@ public final class LiveLogSheetViewController: UIViewController {
 
     private func refreshActionButton() {
         var config = UIButton.Configuration.filled()
-        config.cornerStyle = .large
+        config.cornerStyle = .fixed
+        config.background.cornerRadius = GalleryMetrics.Radius.md
         if testSessionId != nil {
             statusLabel.text = "正在运行 · 实时同步中"
             var title = AttributedString("停止测试")
@@ -1352,6 +1483,21 @@ public final class CicadaIOSRootViewController: UINavigationController {
         let workbench = WorkbenchViewController(client: client, pairingManager: pairingManager)
         self.workbench = workbench
         super.init(rootViewController: workbench)
+        configureGalleryNavigationAppearance()
+    }
+
+    private func configureGalleryNavigationAppearance() {
+        navigationBar.tintColor = GalleryPalette.jadeMid
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = GalleryPalette.canvas
+        appearance.shadowColor = .clear
+        appearance.titleTextAttributes = [
+            .foregroundColor: GalleryPalette.inkPrimary,
+            .font: UIFont.systemFont(ofSize: 17, weight: .semibold),
+        ]
+        navigationBar.standardAppearance = appearance
+        navigationBar.scrollEdgeAppearance = appearance
     }
 
     @available(*, unavailable)

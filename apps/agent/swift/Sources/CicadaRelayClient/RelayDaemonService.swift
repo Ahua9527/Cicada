@@ -135,15 +135,22 @@ public final class RelayDaemonService: NSObject {
 
     public func createClientGrant(
         name: String,
+        clientId: String? = nil,
         commands: [String],
-        ttlMs: Int64 = ClientGrantStore.defaultTtlMs
+        ttlMs: Int64 = ClientGrantStore.defaultTtlMs,
+        replaceExistingMatchingClient: Bool = false
     ) throws -> ClientGrantCreateResult {
         let result = try clientGrantStore.create(
             deviceId: config.deviceId,
             name: name,
+            clientId: clientId,
             commands: commands,
-            ttlMs: ttlMs
+            ttlMs: ttlMs,
+            replaceExistingMatchingClient: replaceExistingMatchingClient
         )
+        for superseded in result.supersededGrants {
+            sendGrantUpdate(state: "revoked", grant: superseded)
+        }
         sendGrantUpdate(state: "active", grant: result.grant)
         return result
     }

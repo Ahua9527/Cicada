@@ -3,13 +3,35 @@ import CicadaCore
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-/// 定稿画廊极简版 macOS 本机控制仪（920×600 · 纯白/黑曜石无框画廊空间 · 蝉翼翡翠青品牌色系）。
+/// 画廊极简版 macOS 本机控制仪（920×600 · 纯白/黑曜石无框画廊空间 · 蝉翼翡翠青品牌色系）。
 ///
-/// 三分区顶栏胶囊与现有 `NavSection` 保持 1:1 映射：
-/// - `.overview`    → 「本机」：自动识别机型无框硬件舞台 + 一体成型翡翠青液态胶囊租约滑块 + 瓷白石英三档分段 + 2×2 流体开关便当 + Bark 快捷底条
-/// - `.settings`    → 「转发」：自部署转发配置 + 实时延迟心跳曲线（去重精简） + Bonjour 局域网流体开关声呐
-/// - `.maintenance` → 「配对」：阳极氧化黑曜石一次性二维码票据卡 + 已授权客户端撤销列表 + 维护诊断入口
+/// 三分区顶栏胶囊与现有 `NavSection` 保持 1:1 映射，彻底收敛历史重复入口与多重弹窗：
+/// - `.overview`    → 「本机」：无框硬件舞台 + 翡翠青液态胶囊租约滑块 + 三档离开模式 + 2×2 核心开关便当
+/// - `.maintenance` → 「配对」：黑曜石一次性二维码票据卡 + 待确认配对审批 + 已连设备列表（支持单端移除）
+/// - `.settings`    → 「设置」：统一三段式设置中心（连接 / 守护与通知 / 系统），零重叠弹窗、零重复配置项
 struct GalleryControlCenterView: View {
+    private enum UnifiedSettingsSection: String, CaseIterable, Hashable {
+        case connection
+        case protection
+        case system
+
+        var title: String {
+            switch self {
+            case .connection: return "连接"
+            case .protection: return "守护与通知"
+            case .system: return "系统"
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .connection: return "管理远程转发地址与局域网直连"
+            case .protection: return "离席报警条件、手机推送与异常抓拍"
+            case .system: return "开机启动、权限引导、本地文件与后台服务"
+            }
+        }
+    }
+
     @EnvironmentObject var appModel: AppModel
     @EnvironmentObject var router: ControlCenterRouter
     @ObservedObject var localInstrument: LocalInstrumentModel
@@ -17,39 +39,63 @@ struct GalleryControlCenterView: View {
     @ObservedObject var config: ConfigModel
     @ObservedObject var sentinels: SentinelsModel
     @ObservedObject var sleepHold: SleepHoldModel
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.daemonInstallCommand) private var daemonInstallCommand
+    @Environment(\.sleepHoldInstallCommand) private var sleepHoldInstallCommand
     @Environment(\.launchDaemonInstaller) private var launchDaemonInstaller
     @Environment(\.launchSleepHoldInstaller) private var launchSleepHoldInstaller
     @Environment(\.openSetupGuide) private var openSetupGuide
+    @Environment(\.launchAtLoginToggle) private var launchAtLoginToggle
+    @Environment(\.interfaceLanguageStore) private var languageStore
+    @Environment(\.menuBarIconStore) private var menuBarIconStore
+    @Environment(\.folderActions) private var folderActions
+    @Environment(\.runStartupChecks) private var runStartupChecks
+    @Environment(\.copyTextToPasteboard) private var copyTextToPasteboard
+    @Environment(\.cameraAuthorizationStatus) private var cameraAuthorizationStatus
+    @Environment(\.requestCameraPermission) private var requestCameraPermission
+    @Environment(\.cameraOptions) private var cameraOptions
+
+    @AppStorage("app.interfaceLanguage") private var fallbackInterfaceLanguage: String = "auto"
+    @State private var fallbackShowMenuBarIcon: Bool = true
 
     private let hardware = MacHardwareProfile.current
 
+    @State private var settingsSection: UnifiedSettingsSection = .connection
     @State private var showLockConfirmSheet = false
     @State private var isPreparingSleepGuard = false
-    @State private var showBarkSheet = false
-    @State private var showAdvancedSettingsSheet = false
-    @State private var showMaintenanceSheet = false
     @State private var copiedPairCode = false
     @State private var copiedDaemonCmd = false
     @State private var pendingGrantShieldScope = true
     @State private var pendingGrantTestScope = true
     @State private var pendingGrantHighRiskScope = true
 
+    // 远程连接保存反馈
+    @State private var connectionSaveBanner: (ok: Bool, text: String)?
+    @FocusState private var relayURLFocused: Bool
+
+    // Bark 推送测试状态
+    @State private var isTestingBarkPush = false
+    @State private var barkTestFeedback: (ok: Bool, text: String)?
+    @FocusState private var barkURLFocused: Bool
+
+    // 异常抓拍相机状态
+    @State private var cameraAuthStatus: CameraAuthorizationStatus?
+    @State private var isRequestingCameraPermission = false
+    @State private var availableCameras: [CameraOption] = []
+
     private var isDark: Bool { colorScheme == .dark }
-    private var inkPrimary: Color { isDark ? Color(white: 0.97) : Color(white: 0.07) }
-    private var inkSecondary: Color { isDark ? Color(red: 0.56, green: 0.57, blue: 0.61) : Color(red: 0.48, green: 0.49, blue: 0.53) }
-    private var softSurface: Color { isDark ? Color(red: 0.09, green: 0.10, blue: 0.12) : Color(red: 0.96, green: 0.96, blue: 0.97) }
-    private var canvasBg: Color { isDark ? Color(red: 0.06, green: 0.06, blue: 0.08) : Color.white }
-    private var hairline: Color { isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.065) }
+    private var inkPrimary: Color { CicadaPalette.inkPrimary(isDark: isDark) }
+    private var inkSecondary: Color { CicadaPalette.inkSecondary(isDark: isDark) }
+    private var inkTertiary: Color { CicadaPalette.inkTertiary(isDark: isDark) }
+    private var elevatedCard: Color { CicadaPalette.elevatedCard(isDark: isDark) }
+    private var recessedWell: Color { CicadaPalette.recessedWell(isDark: isDark) }
+    private var canvasBg: Color { CicadaPalette.canvas(isDark: isDark) }
+    private var hairline: Color { CicadaPalette.hairline(isDark: isDark) }
 
     private var activeTab: NavSection { router.selection ?? .overview }
-
-    private var isBarkConfigured: Bool {
-        let ep = config.sentry.sentryNotificationConfigBark.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        return config.sentry.sentryAlarmsNotificationType == .bark && ep.count > 10 && ep != "https://"
-    }
 
     private var currentAwayMode: AwayProtectionMode {
         if appModel.sentinels.state == .running || appModel.sentinels.state == .warning {
@@ -58,48 +104,80 @@ struct GalleryControlCenterView: View {
         return appModel.privacyShield.isEngaged ? .privacyShield : .awake
     }
 
+    private var barkEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { config.sentry.sentryAlarmsNotificationType == .bark },
+            set: { enabled in
+                withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.30, dampingFraction: 0.84)) {
+                    config.sentry.sentryAlarmsNotificationType = enabled ? .bark : .none
+                }
+                if !enabled {
+                    barkTestFeedback = nil
+                }
+            }
+        )
+    }
+
+    private var recordingEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { config.sentry.sentryRecordingEnabled },
+            set: { enabled in
+                config.sentry.sentryRecordingEnabled = enabled
+                if enabled, cameraAuthStatus == .notDetermined {
+                    requestCameraAccess()
+                }
+            }
+        )
+    }
+
+    private var sentrySaveError: String? {
+        guard case let .err(error) = appModel.config.sentrySaveState else { return nil }
+        return error
+    }
+
     var body: some View {
         ZStack {
             canvasBg.ignoresSafeArea()
 
             VStack(spacing: 0) {
                 headerBar
-                    .frame(height: 58)
-                    .padding(.horizontal, 26)
+                    .frame(height: 60)
+                    .padding(.horizontal, DesignMetrics.Spacing.s8)
 
                 Group {
                     switch activeTab {
                     case .overview:
                         localInstrumentTab
-                    case .settings:
-                        relayTab
                     case .maintenance:
                         pairingTab
+                    case .settings:
+                        unifiedSettingsTab
                     }
                 }
-                .padding(.horizontal, 34)
-                .padding(.top, 4)
-                .padding(.bottom, 28)
+                .padding(.horizontal, DesignMetrics.Spacing.s8)
+                .padding(.top, DesignMetrics.Spacing.s2)
+                .padding(.bottom, DesignMetrics.Spacing.s7)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(minWidth: 880, maxWidth: .infinity, minHeight: 600, maxHeight: .infinity)
         .overlay(alignment: .bottom) {
             if let toast = appModel.localInstrument.toastMessage, !toast.isEmpty {
-                HStack(spacing: 8) {
+                HStack(spacing: DesignMetrics.Spacing.s2) {
                     Circle()
-                        .fill(CicadaPalette.jadeAccent(isDark: isDark))
+                        .fill(CicadaPalette.jadeDarkBright)
                         .frame(width: 6, height: 6)
                     Text(toast)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(isDark ? Color.black : Color.white)
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(isDark ? CicadaPalette.inkPrimary(isDark: false) : Color.white)
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, DesignMetrics.Spacing.s4)
                 .padding(.vertical, 9)
-                .background(isDark ? Color.white : Color(white: 0.09))
+                .background(isDark ? Color(red: 0.96, green: 0.97, blue: 0.98) : Color(red: 0.08, green: 0.09, blue: 0.12))
                 .clipShape(Capsule())
-                .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
-                .padding(.bottom, 18)
+                .overlay(Capsule().strokeBorder(isDark ? Color.black.opacity(0.08) : Color.white.opacity(0.12), lineWidth: 1))
+                .shadow(color: .black.opacity(0.22), radius: 16, y: 6)
+                .padding(.bottom, DesignMetrics.Spacing.s5)
                 .transition(.opacity)
                 .allowsHitTesting(false)
                 .task(id: toast) {
@@ -128,69 +206,21 @@ struct GalleryControlCenterView: View {
                 .transition(.opacity)
             }
         }
-        .sheet(isPresented: $showBarkSheet) {
-            BarkNotificationConfigSheet(
-                config: config,
-                hardware: hardware,
-                isDark: isDark,
-                onToast: { msg in
-                    appModel.localInstrument.toastMessage = msg
-                },
-                onClose: {
-                    showBarkSheet = false
-                }
-            )
+        .onAppear {
+            consumePendingSettingsTab()
+            refreshCameraState()
         }
-        .sheet(isPresented: $showAdvancedSettingsSheet) {
-            VStack(spacing: 0) {
-                HStack {
-                    Text("更多设置")
-                        .font(.headline)
-                    Spacer()
-                    Button {
-                        showAdvancedSettingsSheet = false
-                    } label: {
-                        Text("完成").padding(.horizontal, 14)
-                    }
-                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 30))
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                Divider()
-                SettingsPane()
-                    .environmentObject(appModel)
-                    .environmentObject(router)
+        .onChange(of: router.pendingSettingsTab) { _ in
+            consumePendingSettingsTab()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                refreshCameraState()
             }
-            .frame(width: 680, height: 560)
         }
-        .sheet(isPresented: $showMaintenanceSheet) {
-            VStack(spacing: 0) {
-                HStack {
-                    Text("系统维护")
-                        .font(.headline)
-                    Spacer()
-                    Button {
-                        showMaintenanceSheet = false
-                    } label: {
-                        Text("完成").padding(.horizontal, 14)
-                    }
-                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 30))
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                Divider()
-                MaintenancePane()
-                    .environmentObject(appModel)
-            }
-            .frame(width: 680, height: 540)
-        }
-        .onChange(of: router.pendingSettingsTab) { newValue in
-            if let tab = newValue {
-                if tab == .alerts {
-                    showBarkSheet = true
-                } else {
-                    showAdvancedSettingsSheet = true
-                }
+        .onChange(of: config.draft.relayURL) { _ in
+            if connectionSaveBanner != nil {
+                connectionSaveBanner = nil
             }
         }
         .task(id: appModel.localInstrument.isLocalDaemonReady) {
@@ -205,25 +235,23 @@ struct GalleryControlCenterView: View {
         }
     }
 
-    // MARK: - Top Minimalist Gallery Header
+    // MARK: - Top Minimalist Gallery Header（仅保留：品牌字标 + 三段主导航 + 单一状态胶囊）
 
     private var headerBar: some View {
-        HStack {
-            HStack(spacing: 10) {
-                Text("cicada.")
-                    .font(.system(size: 17, weight: .bold))
-                    .tracking(-0.5)
-                    .foregroundStyle(inkPrimary)
-            }
-            .frame(width: 210, alignment: .leading)
+        HStack(spacing: 0) {
+            Text("cicada.")
+                .font(CicadaTypography.brand)
+                .tracking(-0.5)
+                .foregroundStyle(inkPrimary)
+                .frame(width: 210, alignment: .leading)
 
             Spacer()
 
             CicadaGlassSegmentedControl(
                 options: [
                     CicadaSegmentOption(value: NavSection.overview, title: "本机"),
-                    CicadaSegmentOption(value: NavSection.settings, title: "连接"),
                     CicadaSegmentOption(value: NavSection.maintenance, title: "配对"),
+                    CicadaSegmentOption(value: NavSection.settings, title: "设置"),
                 ],
                 selection: Binding(
                     get: { activeTab },
@@ -236,19 +264,22 @@ struct GalleryControlCenterView: View {
                 height: 36,
                 isDark: isDark
             )
-            .frame(width: 224)
+            .frame(width: 244)
 
             Spacer()
 
-            HStack(spacing: 8) {
+            HStack {
+                Spacer()
                 Button {
                     if !appModel.localInstrument.isLocalDaemonReady {
                         if let openSetupGuide {
                             openSetupGuide()
                         } else {
-                            router.selection = .maintenance
+                            settingsSection = .system
+                            router.selection = .settings
                         }
                     } else if relayConnected {
+                        settingsSection = .connection
                         router.selection = .settings
                     } else {
                         router.selection = .maintenance
@@ -258,104 +289,76 @@ struct GalleryControlCenterView: View {
                         Circle()
                             .fill(headerStatusDotColor)
                             .frame(width: 6, height: 6)
+                            .shadow(color: headerStatusDotColor.opacity(0.45), radius: 3)
                         Text(headerStatusBadgeText)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(CicadaTypography.caption)
                             .monospacedDigit()
-                            .foregroundStyle(appModel.localInstrument.isLocalDaemonReady ? inkSecondary : Color(red: 0.90, green: 0.55, blue: 0.04))
+                            .foregroundStyle(
+                                appModel.localInstrument.isLocalDaemonReady
+                                    ? inkSecondary
+                                    : CicadaPalette.amberAccent(isDark: isDark)
+                            )
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, DesignMetrics.Spacing.s3)
                     .frame(height: 32)
-                    .background(softSurface)
+                    .background(elevatedCard)
                     .clipShape(Capsule())
-                    .overlay(Capsule().strokeBorder(hairline, lineWidth: 0.8))
+                    .overlay(Capsule().strokeBorder(hairline, lineWidth: 1))
+                    .shadow(color: Color.black.opacity(isDark ? 0.24 : 0.04), radius: 3, y: 1)
                 }
                 .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.95, hoverScale: 1.02))
-
-                // 显式 Bark 告警通知入口（蝉翼翡翠青铃铛）
-                Button {
-                    showBarkSheet = true
-                } label: {
-                    Image(systemName: isBarkConfigured ? "bell.badge.fill" : "bell")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(isBarkConfigured ? CicadaPalette.jadeAccent(isDark: isDark) : inkPrimary)
-                }
-                .buttonStyle(CicadaIconCircleButtonStyle(
-                    size: 32,
-                    isDark: isDark,
-                    accentTint: isBarkConfigured ? CicadaPalette.jadeMid : nil
-                ))
-                .help("手机通知设置")
-
-                if let openSetupGuide {
-                    Button {
-                        openSetupGuide()
-                    } label: {
-                        Image(systemName: "checkmark.shield")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(appModel.localInstrument.isLocalDaemonReady ? inkPrimary : Color(red: 0.90, green: 0.55, blue: 0.04))
-                    }
-                    .buttonStyle(CicadaIconCircleButtonStyle(size: 32, isDark: isDark))
-                    .help("权限与初始引导")
-                }
-
-                Button {
-                    showAdvancedSettingsSheet = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(inkPrimary)
-                }
-                .buttonStyle(CicadaIconCircleButtonStyle(size: 32, isDark: isDark))
-                .help("更多设置")
             }
-            .frame(width: 266, alignment: .trailing)
+            .frame(width: 210, alignment: .trailing)
         }
     }
 
-    // MARK: - Tab 1: 本机画廊主控台
+    // MARK: - Tab 1: 本机画廊主控台（去除冗余底栏快捷跳转，专注本机日常操控）
 
     private var localInstrumentTab: some View {
-        HStack(spacing: 36) {
-            // 左区：自动识别机型的无框硬件舞台 + 编辑部标题 + 一体成型翡翠青液态胶囊租约滑块
+        HStack(spacing: DesignMetrics.Spacing.s8) {
+            // 左区：自动识别机型的无框硬件舞台 + 标题与租约时间 + 翡翠青液态胶囊滑块
             VStack(alignment: .leading, spacing: 0) {
                 ZStack {
                     RadialGradient(
                         colors: [
                             currentAwayMode == .systemLock
-                                ? CicadaPalette.emberMid.opacity(0.20)
-                                : (isDark ? CicadaPalette.jadeMid.opacity(0.11) : CicadaPalette.jadeBright.opacity(0.14)),
+                                ? CicadaPalette.emberMid.opacity(isDark ? 0.22 : 0.16)
+                                : (isDark ? CicadaPalette.jadeMid.opacity(0.14) : CicadaPalette.jadeBright.opacity(0.16)),
                             .clear,
                         ],
                         center: .center,
-                        startRadius: 10,
+                        startRadius: 12,
                         endRadius: 185
                     )
 
                     Image(hardware.assetName, bundle: .module)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxHeight: hardware.isDesktop ? 260 : 296)
-                        .shadow(color: .black.opacity(isDark ? 0.65 : 0.11), radius: 26, y: 14)
+                        .frame(maxHeight: hardware.isDesktop ? 264 : 300)
+                        .shadow(color: .black.opacity(isDark ? 0.45 : 0.08), radius: 6, y: 4)
+                        .shadow(color: .black.opacity(isDark ? 0.62 : 0.14), radius: 28, y: 18)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.bottom, DesignMetrics.Spacing.s3)
 
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
                     HStack(alignment: .lastTextBaseline) {
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
                             Text(heroTitle)
-                                .font(.system(size: 26, weight: .bold))
-                                .tracking(-0.6)
+                                .font(CicadaTypography.heroTitle)
+                                .tracking(-0.5)
                                 .foregroundStyle(inkPrimary)
                             Text(heroSubtitle)
-                                .font(.system(size: 13))
+                                .font(CicadaTypography.body)
                                 .foregroundStyle(inkSecondary)
                         }
                         Spacer()
                         Text(currentAwayMode == .systemLock ? "LOCK" : appModel.localInstrument.formattedLeaseDuration)
-                            .font(.system(size: 35, weight: .medium))
+                            .font(CicadaTypography.displayMetric)
                             .monospacedDigit()
                             .tracking(-1.2)
-                            .foregroundStyle(currentAwayMode == .systemLock ? CicadaPalette.crimsonMid : inkPrimary)
+                            .foregroundStyle(currentAwayMode == .systemLock ? CicadaPalette.crimsonAccent(isDark: isDark) : inkPrimary)
                     }
 
                     CicadaLiquidCapsuleSlider(
@@ -372,16 +375,17 @@ struct GalleryControlCenterView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // 右区：瓷白石英三档离开保护切换 + 2×2 流体开关微便当磁贴 + 极简 Bark/已授权底条
-            VStack(spacing: 16) {
+            // 右区：三档离开保护切换 + 2×2 核心开关微便当（充裕留白与基线对齐）
+            VStack(spacing: DesignMetrics.Spacing.s4) {
                 awayModeSegmentedBar
 
-                VStack(spacing: 14) {
-                    HStack(spacing: 14) {
+                VStack(spacing: DesignMetrics.Spacing.s4) {
+                    HStack(spacing: DesignMetrics.Spacing.s4) {
                         MicroBentoTile(
                             title: hardware.sleepTileTitle,
                             value: sleepGuardSubtitle,
                             systemImage: hardware.isDesktop ? "bolt.shield" : "sunrise",
+                            activeSystemImage: hardware.isDesktop ? "bolt.shield.fill" : "sunrise.fill",
                             isOn: isSleepGuardActive,
                             isDark: isDark,
                             isBusy: isPreparingSleepGuard || appModel.localInstrument.isTogglingLidSleepPrevention
@@ -395,6 +399,7 @@ struct GalleryControlCenterView: View {
                             title: "离席守护",
                             value: appModel.config.sentry.hasTriggerEnabled ? "锁屏即守护" : "已关闭",
                             systemImage: "eye",
+                            activeSystemImage: "eye.fill",
                             isOn: appModel.config.sentry.hasTriggerEnabled,
                             isDark: isDark
                         ) { newState in
@@ -406,11 +411,12 @@ struct GalleryControlCenterView: View {
                         }
                     }
 
-                    HStack(spacing: 14) {
+                    HStack(spacing: DesignMetrics.Spacing.s4) {
                         MicroBentoTile(
                             title: "快速测试",
                             value: appModel.localInstrument.swiftpmEnabled ? "允许远程" : "已关闭",
                             systemImage: "terminal",
+                            activeSystemImage: "terminal.fill",
                             isOn: appModel.localInstrument.swiftpmEnabled,
                             isDark: isDark
                         ) { newState in
@@ -421,7 +427,8 @@ struct GalleryControlCenterView: View {
                         MicroBentoTile(
                             title: "完整测试",
                             value: appModel.localInstrument.xcodebuildEnabled ? "允许远程" : "已关闭",
-                            systemImage: "display",
+                            systemImage: "hammer",
+                            activeSystemImage: "hammer.fill",
                             isOn: appModel.localInstrument.xcodebuildEnabled,
                             isDark: isDark
                         ) { newState in
@@ -431,69 +438,34 @@ struct GalleryControlCenterView: View {
                     }
                 }
                 .frame(maxHeight: .infinity)
-
-                // 底部极简通栏（连接地址 / 手机通知 / 已连设备）
-                HStack(spacing: 10) {
-                    Button {
-                        router.selection = .settings
-                    } label: {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(relayConnected ? CicadaPalette.jadeAccent(isDark: isDark) : Color.gray)
-                                .frame(width: 6, height: 6)
-                            Text(shortRelayHost)
-                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(isDark ? Color(white: 0.85) : Color(white: 0.25))
-                                .lineLimit(1)
-                        }
-                    }
-                    .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
-
-                    Divider()
-                        .frame(height: 14)
-
-                    Button {
-                        showBarkSheet = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: isBarkConfigured ? "bell.badge.fill" : "bell")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(isBarkConfigured ? "通知已开" : "手机通知")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(isBarkConfigured ? CicadaPalette.jadeAccent(isDark: isDark) : inkSecondary)
-                    }
-                    .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
-                    .help("设置异常提醒与手机通知")
-
-                    Spacer()
-
-                    Button {
-                        router.selection = .maintenance
-                    } label: {
-                        Text("\(appModel.localInstrument.authorizedClients.count) 台设备 ›")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(inkSecondary)
-                    }
-                    .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 44)
-                .background(softSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(hairline, lineWidth: 0.8))
             }
-            .frame(width: 392)
+            .frame(width: 396)
         }
     }
 
     private var awayModeSegmentedBar: some View {
         CicadaGlassSegmentedControl(
             options: [
-                CicadaSegmentOption(value: AwayProtectionMode.awake, title: "常亮", systemImage: "sun.max"),
-                CicadaSegmentOption(value: AwayProtectionMode.privacyShield, title: "幕帘", systemImage: "sparkles", tintOverride: CicadaPalette.jadeAccent(isDark: isDark)),
-                CicadaSegmentOption(value: AwayProtectionMode.systemLock, title: "锁屏", systemImage: "lock.shield", tintOverride: CicadaPalette.emberMid),
+                CicadaSegmentOption(
+                    value: AwayProtectionMode.awake,
+                    title: "常亮",
+                    systemImage: "sun.max",
+                    activeSystemImage: "sun.max.fill"
+                ),
+                CicadaSegmentOption(
+                    value: AwayProtectionMode.privacyShield,
+                    title: "幕帘",
+                    systemImage: "sparkles",
+                    activeSystemImage: "sparkles",
+                    tintOverride: CicadaPalette.jadeAccent(isDark: isDark)
+                ),
+                CicadaSegmentOption(
+                    value: AwayProtectionMode.systemLock,
+                    title: "锁屏",
+                    systemImage: "lock.shield",
+                    activeSystemImage: "lock.shield.fill",
+                    tintOverride: CicadaPalette.emberMid
+                ),
             ],
             selection: Binding(
                 get: { currentAwayMode },
@@ -515,179 +487,36 @@ struct GalleryControlCenterView: View {
         )
     }
 
-    // MARK: - Tab 2: 连接设置（远程连接 + 同网直连）
-
-    private var relayTab: some View {
-        HStack(spacing: 22) {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("远程连接")
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundStyle(inkPrimary)
-                        Text("不在同一网络时，也能安全控制这台电脑")
-                            .font(.system(size: 13))
-                            .foregroundStyle(inkSecondary)
-                    }
-                    Spacer()
-                    Button {
-                        showAdvancedSettingsSheet = true
-                    } label: {
-                        Text("更多设置").padding(.horizontal, 14)
-                    }
-                    .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 32))
-                }
-
-                HStack(spacing: 10) {
-                    TextField("https://relay.cicada.app", text: $config.draft.relayURL)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13, design: .monospaced))
-                        .padding(.horizontal, 14)
-                        .frame(height: 44)
-                        .background(canvasBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(hairline, lineWidth: 1))
-
-                    Button {
-                        Task { await appModel.config.saveConnection() }
-                    } label: {
-                        Text("保存连接").padding(.horizontal, 20)
-                    }
-                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 44, cornerRadius: 14))
-                }
-
-                // 实时连接延迟曲线卡片
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        HStack(spacing: 7) {
-                            Circle()
-                                .fill(relayConnected ? CicadaPalette.jadeAccent(isDark: isDark) : Color.gray)
-                                .frame(width: 7, height: 7)
-                                .shadow(color: relayConnected ? CicadaPalette.jadeBright.opacity(0.65) : .clear, radius: 4)
-                            Text(relayConnected ? "远程通道正常，随时可连" : "等待连接远程服务")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(inkSecondary)
-                        }
-                        Spacer()
-                        Text(relayLatencyLabel)
-                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(relayConnected ? CicadaPalette.jadeAccent(isDark: isDark) : inkSecondary)
-                    }
-
-                    RelaySparklineView(
-                        samples: localInstrument.rttHistory,
-                        isConnected: relayConnected,
-                        isDark: isDark
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .padding(18)
-                .background(canvasBg)
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(hairline, lineWidth: 1))
-            }
-            .padding(24)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(softSurface)
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(hairline, lineWidth: 1))
-
-            // 右列：同网直连卡片
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("同网直连")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(inkPrimary)
-                    Text("同一无线网络下优先高速直连")
-                        .font(.system(size: 13))
-                        .foregroundStyle(inkSecondary)
-                }
-
-                VStack(alignment: .leading) {
-                    HStack {
-                        Image(systemName: "wifi")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(appModel.localInstrument.bonjourEnabled ? CicadaPalette.jadeAccent(isDark: isDark) : inkSecondary)
-                            .frame(width: 38, height: 38)
-                            .background(
-                                appModel.localInstrument.bonjourEnabled
-                                    ? CicadaPalette.jadeMid.opacity(isDark ? 0.18 : 0.11)
-                                    : softSurface
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        Spacer()
-                        CicadaFluidToggle(
-                            isOn: Binding(
-                                get: { appModel.localInstrument.bonjourEnabled },
-                                set: { newValue in
-                                    appModel.localInstrument.bonjourEnabled = newValue
-                                    appModel.localInstrument.persistLocalPolicy()
-                                }
-                            ),
-                            isDark: isDark,
-                            width: 54,
-                            height: 28
-                        )
-                    }
-
-                    Spacer()
-
-                    BonjourSonarRingView(enabled: localInstrument.bonjourEnabled, isDark: isDark)
-                        .frame(height: 146)
-                        .frame(maxWidth: .infinity)
-
-                    Spacer()
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("自动发现")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(inkPrimary)
-                        Text(appModel.localInstrument.bonjourEnabled ? "同一网络下已配对手机可直接连接" : "开启后同一网络下手机可快速直连")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(inkSecondary)
-                    }
-                }
-                .padding(20)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(appModel.localInstrument.bonjourEnabled ? canvasBg : softSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(hairline, lineWidth: 1))
-            }
-            .padding(24)
-            .frame(width: 300)
-            .frame(maxHeight: .infinity)
-            .background(softSurface)
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(hairline, lineWidth: 1))
-        }
-    }
-
-    // MARK: - Tab 3: 配对与已连设备
+    // MARK: - Tab 2: 配对与已连设备（纯粹聚焦配对码与设备授权，移除嵌套「系统维护」入口）
 
     private var pairingTab: some View {
-        HStack(spacing: 22) {
+        HStack(spacing: DesignMetrics.Spacing.s5) {
             // 左侧阳极氧化黑曜石配对卡
-            VStack(spacing: 14) {
+            VStack(spacing: DesignMetrics.Spacing.s4) {
                 HStack {
                     Text("配对码")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color(white: 0.65))
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(Color.white.opacity(0.68))
                     Spacer()
                     HStack(spacing: 6) {
                         Circle()
                             .fill(
                                 appModel.localInstrument.hasActiveDaemonChallenge
                                     ? CicadaPalette.jadeDarkBright
-                                    : Color(red: 0.96, green: 0.62, blue: 0.04)
+                                    : CicadaPalette.amberDark
                             )
                             .frame(width: 6, height: 6)
+                            .shadow(
+                                color: (appModel.localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark).opacity(0.6),
+                                radius: 4
+                            )
                         Text(
-                            appModel.localInstrument.localControlPort != nil
+                            appModel.localInstrument.isLocalNetworkReady
                                 ? "同网就绪"
-                                : "服务未开"
+                                : (appModel.localInstrument.isLocalDaemonReady ? "同网已关" : "服务未开")
                         )
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(Color(white: 0.62))
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(Color.white.opacity(0.72))
                     }
                 }
 
@@ -704,11 +533,15 @@ struct GalleryControlCenterView: View {
                             .interpolation(.none)
                             .resizable()
                             .scaledToFit()
-                            .frame(width: 128, height: 128)
-                            .padding(12)
+                            .frame(width: 136, height: 136)
+                            .padding(DesignMetrics.Spacing.s3)
                             .background(Color.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                            .shadow(color: .black.opacity(0.42), radius: 18, y: 10)
+                            .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.45), radius: 20, y: 10)
                     }
 
                     Button {
@@ -716,49 +549,60 @@ struct GalleryControlCenterView: View {
                         NSPasteboard.general.setString(appModel.localInstrument.pairingCode, forType: .string)
                         copiedPairCode = true
                     } label: {
-                        VStack(spacing: 4) {
+                        VStack(spacing: DesignMetrics.Spacing.s1) {
                             Text(appModel.localInstrument.pairingCode)
-                                .font(.system(size: 27, weight: .medium))
+                                .font(.system(size: 26, weight: .semibold))
                                 .monospacedDigit()
-                                .tracking(3.5)
+                                .tracking(3.2)
                                 .foregroundStyle(.white)
                             Text(copiedPairCode ? "已复制配对码 ✓" : "点击复制，手机输入后需在此确认")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(Color(white: 0.58))
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(copiedPairCode ? CicadaPalette.jadeDarkBright : Color.white.opacity(0.64))
                         }
                     }
                     .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
+                } else if appModel.localInstrument.isLocalDaemonReady && !appModel.localInstrument.bonjourEnabled {
+                    VStack(spacing: DesignMetrics.Spacing.s3) {
+                        Image(systemName: "wifi.slash")
+                            .font(.system(size: 34, weight: .light))
+                            .foregroundStyle(CicadaPalette.amberDark)
+                        Text("同网直连已关闭")
+                            .font(CicadaTypography.cardTitle)
+                            .foregroundStyle(.white)
+                        Text("开启同网直连后可生成二维码配对新手机")
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(Color.white.opacity(0.68))
+                            .multilineTextAlignment(.center)
+                            .lineSpacing(3)
+                        Button {
+                            appModel.localInstrument.bonjourEnabled = true
+                            appModel.localInstrument.persistLocalPolicy()
+                            appModel.localInstrument.ensurePairingChallenge()
+                        } label: {
+                            Text("开启同网直连")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 38))
+                        .padding(.top, DesignMetrics.Spacing.s1)
+                    }
+                    .padding(.vertical, DesignMetrics.Spacing.s2)
                 } else {
-                    VStack(spacing: 12) {
+                    VStack(spacing: DesignMetrics.Spacing.s3) {
                         Image(systemName: "bolt.horizontal.circle")
                             .font(.system(size: 36, weight: .light))
-                            .foregroundStyle(Color(red: 0.96, green: 0.62, blue: 0.04))
-                        Text("后台服务")
-                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(CicadaPalette.amberDark)
+                        Text("后台服务未开启")
+                            .font(CicadaTypography.cardTitle)
                             .foregroundStyle(.white)
                         Text("开启后可用手机扫码配对并远程控制")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Color(white: 0.66))
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(Color.white.opacity(0.68))
                             .multilineTextAlignment(.center)
-                            .lineSpacing(2)
-                            .padding(.horizontal, 6)
+                            .lineSpacing(3)
+                            .padding(.horizontal, DesignMetrics.Spacing.s2)
 
                         Button {
-                            let outcome = launchDaemonInstaller?() ?? .failed("无法启动服务")
-                            switch outcome {
-                            case .enabled:
-                                appModel.localInstrument.toastMessage = "后台服务已开启，正在生成二维码…"
-                                appModel.config.load()
-                                appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
-                                appModel.localInstrument.ensurePairingChallenge()
-                            case .requiresApproval:
-                                appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-                            case .failed:
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(daemonInstallCommand, forType: .string)
-                                copiedDaemonCmd = true
-                                appModel.localInstrument.toastMessage = "已复制备用启动命令，可在终端执行"
-                            }
+                            startDaemonService()
                         } label: {
                             HStack(spacing: 7) {
                                 Image(systemName: "bolt.fill")
@@ -768,44 +612,9 @@ struct GalleryControlCenterView: View {
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 40))
-                        .padding(.top, 4)
-
-                        if let openSetupGuide {
-                            Button {
-                                openSetupGuide()
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "checkmark.shield")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                    Text("权限引导")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                .foregroundStyle(Color(white: 0.84))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 32)
-                                .background(Color.white.opacity(0.09))
-                                .clipShape(Capsule())
-                            }
-                            .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
-                        } else {
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(daemonInstallCommand, forType: .string)
-                                copiedDaemonCmd = true
-                                appModel.localInstrument.toastMessage = "已复制备用命令"
-                            } label: {
-                                Text(copiedDaemonCmd ? "已复制 ✓" : "复制命令")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(Color(white: 0.72))
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 32)
-                                    .background(Color.white.opacity(0.07))
-                                    .clipShape(Capsule())
-                            }
-                            .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
-                        }
+                        .padding(.top, DesignMetrics.Spacing.s1)
                     }
-                    .padding(.vertical, 8)
+                    .padding(.vertical, DesignMetrics.Spacing.s2)
                 }
 
                 Spacer()
@@ -816,68 +625,85 @@ struct GalleryControlCenterView: View {
                     appModel.localInstrument.rotatePairingCode()
                 } label: {
                     Text(appModel.localInstrument.hasActiveDaemonChallenge ? "换个新码" : "重新检测")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(CicadaTypography.bodyStrong)
                         .frame(maxWidth: .infinity)
                         .frame(height: 40)
-                        .background(Color.white.opacity(0.09))
+                        .background(Color.white.opacity(0.10))
                         .foregroundStyle(.white)
                         .clipShape(Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
                 }
                 .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.015))
             }
             .onAppear {
                 appModel.localInstrument.ensurePairingChallenge()
             }
-            .padding(22)
+            .padding(DesignMetrics.Spacing.s6)
             .frame(width: 328)
             .frame(maxHeight: .infinity)
             .background(
                 LinearGradient(
-                    colors: [Color(red: 0.11, green: 0.11, blue: 0.14), Color(red: 0.05, green: 0.05, blue: 0.07)],
+                    colors: [Color(red: 0.11, green: 0.12, blue: 0.15), Color(red: 0.05, green: 0.055, blue: 0.075)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
             )
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.xl, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: DesignMetrics.Radius.xl, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.18), Color.white.opacity(0.06)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: .black.opacity(isDark ? 0.45 : 0.18), radius: 22, y: 10)
 
             // 右侧已连设备列表
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
+            VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
+                HStack(alignment: .center) {
                     Text("已连设备")
-                        .font(.system(size: 20, weight: .bold))
+                        .font(CicadaTypography.sectionTitle)
+                        .tracking(-0.3)
                         .foregroundStyle(inkPrimary)
                     Spacer()
-                    Button {
-                        showMaintenanceSheet = true
-                    } label: {
-                        Text("系统维护").padding(.horizontal, 12)
-                    }
-                    .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
+                    Text("\(appModel.localInstrument.authorizedClients.count) 台")
+                        .font(CicadaTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(inkSecondary)
+                        .padding(.horizontal, DesignMetrics.Spacing.s3)
+                        .frame(height: 26)
+                        .background(recessedWell)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().strokeBorder(hairline, lineWidth: 1))
                 }
 
                 if !appModel.localInstrument.pendingPairingRequests.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("配对请求")
-                            .font(.system(size: 12, weight: .semibold))
+                    VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
+                        Text("待确认配对请求")
+                            .font(CicadaTypography.caption)
                             .foregroundStyle(CicadaPalette.emberMid)
                         ForEach(appModel.localInstrument.pendingPairingRequests) { pending in
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s3) {
+                                HStack(spacing: DesignMetrics.Spacing.s3) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(pending.clientName)
-                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .font(CicadaTypography.cardTitle)
                                             .foregroundStyle(inkPrimary)
                                         Text("ID: \(pending.clientId)")
-                                            .font(.system(size: 11, design: .monospaced))
+                                            .font(CicadaTypography.code)
                                             .foregroundStyle(inkSecondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
                                     }
                                     Spacer()
                                     Button {
                                         appModel.localInstrument.rejectPendingPairing(requestId: pending.requestId)
                                     } label: {
-                                        Text("拒绝").padding(.horizontal, 12)
+                                        Text("拒绝").padding(.horizontal, DesignMetrics.Spacing.s3)
                                     }
                                     .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
 
@@ -891,100 +717,1021 @@ struct GalleryControlCenterView: View {
                                         if pendingGrantHighRiskScope { scopes.append(.systemHighRisk) }
                                         appModel.localInstrument.approvePendingPairing(requestId: pending.requestId, scopes: scopes)
                                     } label: {
-                                        Text("允许连接").padding(.horizontal, 14)
+                                        Text("允许连接").padding(.horizontal, DesignMetrics.Spacing.s4)
                                     }
                                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 30))
                                 }
 
                                 HStack(spacing: 6) {
                                     Text("允许功能：")
-                                        .font(.system(size: 11))
+                                        .font(CicadaTypography.caption)
                                         .foregroundStyle(inkSecondary)
                                     scopeToggleChip("隐私幕帘", isOn: $pendingGrantShieldScope)
                                     scopeToggleChip("远程测试", isOn: $pendingGrantTestScope)
                                     scopeToggleChip("锁屏守护", isOn: $pendingGrantHighRiskScope)
                                 }
                             }
-                            .padding(12)
-                            .background(canvasBg)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(CicadaPalette.emberMid.opacity(0.45), lineWidth: 1))
+                            .padding(DesignMetrics.Spacing.s4)
+                            .background(recessedWell)
+                            .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                                    .strokeBorder(CicadaPalette.emberMid.opacity(0.42), lineWidth: 1)
+                            )
                         }
                     }
                 }
 
                 if appModel.localInstrument.authorizedClients.isEmpty {
-                    VStack(spacing: 10) {
+                    VStack(spacing: DesignMetrics.Spacing.s2) {
+                        Image(systemName: "iphone.radiowaves.left.and.right")
+                            .font(.system(size: 24, weight: .light))
+                            .foregroundStyle(inkTertiary)
+                            .padding(.bottom, DesignMetrics.Spacing.s1)
                         Text("暂无设备")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(CicadaTypography.cardTitle)
                             .foregroundStyle(inkPrimary)
                         Text("打开手机端扫码或输入左侧配对码")
-                            .font(.system(size: 12.5))
+                            .font(CicadaTypography.body)
                             .foregroundStyle(inkSecondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(RoundedRectangle(cornerRadius: 20).strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 5])).foregroundStyle(inkSecondary.opacity(0.35)))
+                    .background(
+                        RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 5]))
+                            .foregroundStyle(CicadaPalette.hairlineStrong(isDark: isDark))
+                    )
                 } else {
-                    VStack(spacing: 10) {
-                        ForEach(appModel.localInstrument.authorizedClients) { client in
-                            HStack(spacing: 12) {
-                                Image(systemName: client.kind == .ios ? "iphone" : "terminal")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(inkPrimary)
-                                    .frame(width: 36, height: 36)
-                                    .background(softSurface)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(client.name)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(inkPrimary)
-                                    Text(client.scopeSummary)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(inkSecondary)
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: DesignMetrics.Spacing.s3) {
+                            ForEach(appModel.localInstrument.authorizedClients) { client in
+                                HStack(spacing: DesignMetrics.Spacing.s3) {
+                                    Image(systemName: client.kind == .ios ? "iphone" : "terminal.fill")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                                        .frame(width: 38, height: 38)
+                                        .background(CicadaPalette.jadeMid.opacity(isDark ? 0.16 : 0.10))
+                                        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(client.name)
+                                            .font(CicadaTypography.cardTitle)
+                                            .foregroundStyle(inkPrimary)
+                                        Text(client.scopeSummary)
+                                            .font(CicadaTypography.caption)
+                                            .monospacedDigit()
+                                            .foregroundStyle(inkSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        appModel.localInstrument.revokeClient(id: client.id)
+                                    } label: {
+                                        Text("移除").padding(.horizontal, DesignMetrics.Spacing.s4)
+                                    }
+                                    .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 32))
                                 }
-                                Spacer()
-                                Button {
-                                    appModel.localInstrument.revokeClient(id: client.id)
-                                } label: {
-                                    Text("移除").padding(.horizontal, 14)
-                                }
-                                .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 32))
+                                .padding(.horizontal, DesignMetrics.Spacing.s4)
+                                .padding(.vertical, DesignMetrics.Spacing.s3)
+                                .background(recessedWell)
+                                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                                        .strokeBorder(hairline, lineWidth: 1)
+                                )
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .background(canvasBg)
-                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(hairline, lineWidth: 1))
                         }
                     }
+                    .frame(maxHeight: .infinity)
                 }
+
+                HStack(spacing: DesignMetrics.Spacing.s2) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                    Text("同一台手机重新配对会自动替换旧授权，移除后立即失效")
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(inkSecondary)
+                }
+                .padding(.horizontal, DesignMetrics.Spacing.s4)
+                .padding(.vertical, DesignMetrics.Spacing.s3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(recessedWell)
+                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+                        .strokeBorder(hairline, lineWidth: 1)
+                )
+            }
+            .padding(DesignMetrics.Spacing.s6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+        }
+    }
+
+    // MARK: - Tab 3: 统一设置中心（连接 / 守护与通知 / 系统，零重复入口、零嵌套弹窗）
+
+    private var unifiedSettingsTab: some View {
+        VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
+            HStack(spacing: DesignMetrics.Spacing.s4) {
+                CicadaGlassSegmentedControl(
+                    options: UnifiedSettingsSection.allCases.map {
+                        CicadaSegmentOption(value: $0, title: $0.title)
+                    },
+                    selection: Binding(
+                        get: { settingsSection },
+                        set: { next in
+                            withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.30, dampingFraction: 0.82)) {
+                                settingsSection = next
+                            }
+                        }
+                    ),
+                    height: 34,
+                    isDark: isDark
+                )
+                .frame(width: 288)
 
                 Spacer()
 
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.shield")
-                        .font(.system(size: 13))
-                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                    Text("仅响应你允许的设备，移除后立即失效")
-                        .font(.system(size: 11.5))
+                if let error = sentrySaveError {
+                    HStack(spacing: DesignMetrics.Spacing.s2) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(CicadaPalette.crimsonAccent(isDark: isDark))
+                        Text("保存失败：\(error)")
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(CicadaPalette.crimsonAccent(isDark: isDark))
+                            .lineLimit(1)
+                        Button {
+                            Task { await appModel.config.retrySentrySave() }
+                        } label: {
+                            Text("重试").padding(.horizontal, DesignMetrics.Spacing.s3)
+                        }
+                        .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 26))
+                    }
+                } else {
+                    Text(settingsSection.subtitle)
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(inkSecondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Group {
+                switch settingsSection {
+                case .connection:
+                    settingsConnectionSection
+                case .protection:
+                    settingsProtectionSection
+                case .system:
+                    settingsSystemSection
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // MARK: Settings · 连接（唯一远程地址 + 实时延迟曲线 + 同网直连）
+
+    private var settingsConnectionSection: some View {
+        HStack(spacing: DesignMetrics.Spacing.s5) {
+            VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
+                    Text("远程转发")
+                        .font(CicadaTypography.sectionTitle)
+                        .tracking(-0.3)
+                        .foregroundStyle(inkPrimary)
+                    Text("不在同一 Wi-Fi 时，通过自部署 Relay 安全控制这台电脑")
+                        .font(CicadaTypography.body)
                         .foregroundStyle(inkSecondary)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(isDark ? Color.white.opacity(0.035) : Color.black.opacity(0.025))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(hairline, lineWidth: 0.8))
+
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
+                    HStack(spacing: DesignMetrics.Spacing.s3) {
+                        TextField("https://relay.cicada.app", text: $config.draft.relayURL)
+                            .textFieldStyle(.plain)
+                            .font(CicadaTypography.code)
+                            .foregroundStyle(inkPrimary)
+                            .focused($relayURLFocused)
+                            .padding(.horizontal, DesignMetrics.Spacing.s4)
+                            .frame(height: 42)
+                            .background(recessedWell)
+                            .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                                    .strokeBorder(
+                                        relayURLFocused ? CicadaPalette.jadeMid : hairline,
+                                        lineWidth: relayURLFocused ? 1.5 : 1
+                                    )
+                            )
+                            .shadow(
+                                color: relayURLFocused ? CicadaPalette.jadeMid.opacity(isDark ? 0.24 : 0.14) : .clear,
+                                radius: 8
+                            )
+                            .animation(CicadaMotion.focusGlow, value: relayURLFocused)
+
+                        Button {
+                            Task {
+                                await appModel.config.saveConnection()
+                                switch appModel.config.connectionSaveState {
+                                case .ok:
+                                    connectionSaveBanner = (true, "远程地址已保存")
+                                    appModel.localInstrument.toastMessage = "远程连接设置已保存"
+                                case let .err(msg):
+                                    connectionSaveBanner = (false, msg)
+                                default:
+                                    break
+                                }
+                            }
+                        } label: {
+                            Text("保存地址").padding(.horizontal, DesignMetrics.Spacing.s5)
+                        }
+                        .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 42, cornerRadius: DesignMetrics.Radius.md))
+                    }
+
+                    if let banner = connectionSaveBanner {
+                        HStack(spacing: 5) {
+                            Image(systemName: banner.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5))
+                            Text(banner.text)
+                                .font(CicadaTypography.caption)
+                        }
+                        .foregroundStyle(banner.ok ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.crimsonAccent(isDark: isDark))
+                    }
+                }
+
+                // 实时连接延迟曲线内凹槽
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s3) {
+                    HStack {
+                        HStack(spacing: DesignMetrics.Spacing.s2) {
+                            Circle()
+                                .fill(relayConnected ? CicadaPalette.jadeAccent(isDark: isDark) : inkTertiary)
+                                .frame(width: 7, height: 7)
+                                .shadow(color: relayConnected ? CicadaPalette.jadeBright.opacity(0.60) : .clear, radius: 4)
+                            Text(relayConnected ? "远程通道正常，随时可连" : "未连接远程服务（仅使用同网直连）")
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(inkSecondary)
+                        }
+                        Spacer()
+                        Text(relayLatencyLabel)
+                            .font(CicadaTypography.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(relayConnected ? CicadaPalette.jadeAccent(isDark: isDark) : inkSecondary)
+                    }
+
+                    RelaySparklineView(
+                        samples: localInstrument.rttHistory,
+                        isConnected: relayConnected,
+                        isDark: isDark
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .padding(DesignMetrics.Spacing.s5)
+                .background(recessedWell)
+                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                        .strokeBorder(hairline, lineWidth: 1)
+                )
             }
-            .padding(24)
+            .padding(DesignMetrics.Spacing.s6)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(softSurface)
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(hairline, lineWidth: 1))
+            .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+
+            // 右列：同网直连卡片
+            VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
+                    Text("同网直连")
+                        .font(CicadaTypography.sectionTitle)
+                        .tracking(-0.3)
+                        .foregroundStyle(inkPrimary)
+                    Text("同一 Wi-Fi 下优先低延迟直连")
+                        .font(CicadaTypography.body)
+                        .foregroundStyle(inkSecondary)
+                }
+
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Image(systemName: "wifi")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(appModel.localInstrument.bonjourEnabled ? CicadaPalette.jadeAccent(isDark: isDark) : inkSecondary)
+                            .frame(width: 38, height: 38)
+                            .background(
+                                appModel.localInstrument.bonjourEnabled
+                                    ? CicadaPalette.jadeMid.opacity(isDark ? 0.20 : 0.12)
+                                    : elevatedCard
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+                                    .strokeBorder(
+                                        appModel.localInstrument.bonjourEnabled ? CicadaPalette.jadeMid.opacity(0.24) : hairline,
+                                        lineWidth: 0.8
+                                    )
+                            )
+                        Spacer()
+                        CicadaFluidToggle(
+                            isOn: Binding(
+                                get: { appModel.localInstrument.bonjourEnabled },
+                                set: { newValue in
+                                    appModel.localInstrument.bonjourEnabled = newValue
+                                    appModel.localInstrument.persistLocalPolicy()
+                                }
+                            ),
+                            isDark: isDark,
+                            width: 52,
+                            height: 28
+                        )
+                    }
+
+                    Spacer()
+
+                    BonjourSonarRingView(enabled: localInstrument.bonjourEnabled, isDark: isDark)
+                        .frame(height: 132)
+                        .frame(maxWidth: .infinity)
+
+                    Spacer()
+
+                    VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
+                        Text("局域网自动发现")
+                            .font(CicadaTypography.cardTitle)
+                            .foregroundStyle(inkPrimary)
+                        Text(appModel.localInstrument.bonjourEnabled ? "同一网络下已配对手机可直接连接" : "开启后同一网络下手机可快速直连")
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(inkSecondary)
+                            .lineSpacing(2)
+                    }
+                }
+                .padding(DesignMetrics.Spacing.s5)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(recessedWell)
+                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                        .strokeBorder(
+                            appModel.localInstrument.bonjourEnabled ? CicadaPalette.jadeMid.opacity(isDark ? 0.28 : 0.22) : hairline,
+                            lineWidth: 1
+                        )
+                )
+            }
+            .padding(DesignMetrics.Spacing.s6)
+            .frame(width: 292)
+            .frame(maxHeight: .infinity)
+            .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+        }
+    }
+
+    // MARK: Settings · 守护与通知（唯一手机通知配置 + 触发条件 + 异常抓拍）
+
+    private var settingsProtectionSection: some View {
+        HStack(alignment: .top, spacing: DesignMetrics.Spacing.s5) {
+            // 左列：手机通知（渐进展开 Bark 地址） + 离席触发与警报
+            VStack(spacing: DesignMetrics.Spacing.s4) {
+                // Card 1: 手机通知（Bark，开启后才展开地址栏与测试按钮）
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s3) {
+                    HStack(spacing: DesignMetrics.Spacing.s3) {
+                        Image(systemName: config.sentry.sentryAlarmsNotificationType == .bark ? "bell.badge.fill" : "bell")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(
+                                config.sentry.sentryAlarmsNotificationType == .bark
+                                    ? CicadaPalette.jadeAccent(isDark: isDark)
+                                    : inkSecondary
+                            )
+                            .frame(width: 34, height: 34)
+                            .background(
+                                config.sentry.sentryAlarmsNotificationType == .bark
+                                    ? CicadaPalette.jadeMid.opacity(isDark ? 0.20 : 0.12)
+                                    : recessedWell
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("手机通知")
+                                .font(CicadaTypography.cardTitle)
+                                .foregroundStyle(inkPrimary)
+                            Text("锁屏后出现异常，通过 Bark 推送到手机")
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(inkSecondary)
+                        }
+
+                        Spacer()
+
+                        CicadaFluidToggle(isOn: barkEnabledBinding, isDark: isDark, width: 50, height: 27)
+                    }
+
+                    if config.sentry.sentryAlarmsNotificationType == .bark {
+                        HStack(spacing: DesignMetrics.Spacing.s2) {
+                            TextField("https://api.day.app/your_device_key/", text: $config.sentry.sentryNotificationConfigBark.endpoint)
+                                .textFieldStyle(.plain)
+                                .font(CicadaTypography.code)
+                                .foregroundStyle(inkPrimary)
+                                .focused($barkURLFocused)
+                                .padding(.horizontal, DesignMetrics.Spacing.s3)
+                                .frame(height: 38)
+                                .background(recessedWell)
+                                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+                                        .strokeBorder(barkURLFocused ? CicadaPalette.jadeMid : hairline, lineWidth: barkURLFocused ? 1.5 : 1)
+                                )
+                                .animation(CicadaMotion.focusGlow, value: barkURLFocused)
+
+                            Button {
+                                sendTestBarkPush()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if isTestingBarkPush {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: "paperplane.fill")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    Text(isTestingBarkPush ? "发送中" : "测试推送")
+                                }
+                                .padding(.horizontal, DesignMetrics.Spacing.s3)
+                            }
+                            .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 38, cornerRadius: DesignMetrics.Radius.sm))
+                            .disabled(isTestingBarkPush)
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+
+                        if let feedback = barkTestFeedback {
+                            HStack(spacing: 5) {
+                                Image(systemName: feedback.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11.5))
+                                Text(feedback.text)
+                                    .font(CicadaTypography.caption)
+                            }
+                            .foregroundStyle(feedback.ok ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.crimsonAccent(isDark: isDark))
+                        }
+                    }
+                }
+                .padding(DesignMetrics.Spacing.s5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+
+                // Card 2: 离席触发条件与本机警报音
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("离席触发与警报")
+                        .font(CicadaTypography.cardTitle)
+                        .foregroundStyle(inkPrimary)
+                        .padding(.bottom, DesignMetrics.Spacing.s3)
+
+                    if !hardware.isDesktop {
+                        compactToggleRow(
+                            title: "合盖报警",
+                            subtitle: "锁屏后电脑被合上时立即提醒",
+                            isOn: $config.sentry.sentryTriggersLidEnabled
+                        )
+                        Rectangle().fill(hairline).frame(height: 1)
+                    }
+                    compactToggleRow(
+                        title: "断电报警",
+                        subtitle: "锁屏后电源被拔掉时立即提醒",
+                        isOn: $config.sentry.sentryTriggersPowerEnabled
+                    )
+                    Rectangle().fill(hairline).frame(height: 1)
+                    compactToggleRow(
+                        title: "断网报警",
+                        subtitle: "锁屏后网络断开时记录并提醒",
+                        isOn: $config.sentry.sentryTriggersInternetEnabled
+                    )
+                    Rectangle().fill(hairline).frame(height: 1)
+                    compactToggleRow(
+                        title: "警报音效",
+                        subtitle: "检测到异常时自动外放警示音",
+                        isOn: $config.sentry.sentryAlarmsSoundsEnabled
+                    )
+                }
+                .padding(DesignMetrics.Spacing.s5)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // 右列：异常抓拍（相机授权与选择）
+            VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
+                HStack(spacing: DesignMetrics.Spacing.s3) {
+                    Image(systemName: config.sentry.sentryRecordingEnabled ? "camera.fill" : "camera")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(
+                            config.sentry.sentryRecordingEnabled
+                                ? CicadaPalette.jadeAccent(isDark: isDark)
+                                : inkSecondary
+                        )
+                        .frame(width: 34, height: 34)
+                        .background(
+                            config.sentry.sentryRecordingEnabled
+                                ? CicadaPalette.jadeMid.opacity(isDark ? 0.20 : 0.12)
+                                : recessedWell
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("异常抓拍")
+                            .font(CicadaTypography.cardTitle)
+                            .foregroundStyle(inkPrimary)
+                        Text("异常时录制现场画面")
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(inkSecondary)
+                    }
+
+                    Spacer()
+
+                    CicadaFluidToggle(isOn: recordingEnabledBinding, isDark: isDark, width: 50, height: 27)
+                }
+
+                cameraStatusWell
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                    Text("所有修改自动保存，录像仅存于本机")
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(inkSecondary)
+                }
+            }
+            .padding(DesignMetrics.Spacing.s5)
+            .frame(width: 318)
+            .frame(maxHeight: .infinity)
+            .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+        }
+        .onAppear {
+            refreshCameraState()
+        }
+    }
+
+    @ViewBuilder
+    private var cameraStatusWell: some View {
+        VStack(spacing: DesignMetrics.Spacing.s3) {
+            if isRequestingCameraPermission {
+                ProgressView()
+                    .controlSize(.regular)
+                Text("等待系统相机授权")
+                    .font(CicadaTypography.bodyStrong)
+                    .foregroundStyle(inkPrimary)
+                Text("请在系统弹窗中点击「允许」")
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(inkSecondary)
+            } else {
+                switch cameraAuthStatus ?? .notDetermined {
+                case .authorized:
+                    Image(systemName: "video.badge.checkmark")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                    Text("相机已就绪")
+                        .font(CicadaTypography.bodyStrong)
+                        .foregroundStyle(inkPrimary)
+                    Text("锁屏检测到异常时自动录制，可在「设置 → 系统」打开录像目录")
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(inkSecondary)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(3)
+                        .padding(.horizontal, DesignMetrics.Spacing.s3)
+
+                    if availableCameras.count > 1 {
+                        Picker("", selection: $config.sentry.sentryRecordingDevice) {
+                            Text("默认相机").tag(String?.none)
+                            ForEach(availableCameras) { cam in
+                                Text(cam.name).tag(Optional(cam.id))
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 200)
+                        .padding(.top, DesignMetrics.Spacing.s1)
+                    }
+                case .notDetermined:
+                    Image(systemName: "camera.viewfinder")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(inkSecondary)
+                    Text("需要相机权限")
+                        .font(CicadaTypography.bodyStrong)
+                        .foregroundStyle(inkPrimary)
+                    Text("授权后才会在触发报警时自动抓拍")
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(inkSecondary)
+                        .multilineTextAlignment(.center)
+                    if requestCameraPermission != nil {
+                        Button {
+                            requestCameraAccess()
+                        } label: {
+                            Text("开启相机权限").padding(.horizontal, DesignMetrics.Spacing.s4)
+                        }
+                        .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
+                        .padding(.top, DesignMetrics.Spacing.s1)
+                    }
+                case .denied, .restricted:
+                    Image(systemName: "video.slash")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(CicadaPalette.amberAccent(isDark: isDark))
+                    Text("未授予相机权限")
+                        .font(CicadaTypography.bodyStrong)
+                        .foregroundStyle(inkPrimary)
+                    Text("请在系统设置 → 隐私与安全性 → 相机中允许 Cicada")
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(inkSecondary)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(3)
+                        .padding(.horizontal, DesignMetrics.Spacing.s3)
+                }
+            }
+        }
+        .padding(DesignMetrics.Spacing.s4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(recessedWell)
+        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                .strokeBorder(hairline, lineWidth: 1)
+        )
+    }
+
+    // MARK: Settings · 系统（通用、唯一权限引导入口、本地文件、后台服务与自检）
+
+    private var settingsSystemSection: some View {
+        HStack(alignment: .top, spacing: DesignMetrics.Spacing.s5) {
+            // 左列：通用与引导 + 本地文件
+            VStack(spacing: DesignMetrics.Spacing.s4) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("通用")
+                        .font(CicadaTypography.cardTitle)
+                        .foregroundStyle(inkPrimary)
+                        .padding(.bottom, DesignMetrics.Spacing.s2)
+
+                    HStack(spacing: DesignMetrics.Spacing.s3) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("开机启动")
+                                .font(CicadaTypography.bodyStrong)
+                                .foregroundStyle(inkPrimary)
+                            Text("登录电脑时自动运行应用与服务")
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(inkSecondary)
+                        }
+                        Spacer()
+                        launchAtLoginToggle.makeView()
+                    }
+                    .padding(.vertical, 9)
+
+                    Rectangle().fill(hairline).frame(height: 1)
+
+                    HStack(spacing: DesignMetrics.Spacing.s3) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("菜单栏图标")
+                                .font(CicadaTypography.bodyStrong)
+                                .foregroundStyle(inkPrimary)
+                            Text("关闭后隐藏顶部眼睛图标，可从程序坞打开")
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(inkSecondary)
+                        }
+                        Spacer()
+                        if let menuBarIconStore {
+                            UnifiedMenuBarIconToggle(store: menuBarIconStore, isDark: isDark)
+                        } else {
+                            CicadaFluidToggle(isOn: $fallbackShowMenuBarIcon, isDark: isDark, width: 46, height: 25)
+                        }
+                    }
+                    .padding(.vertical, 9)
+
+                    Rectangle().fill(hairline).frame(height: 1)
+
+                    HStack(spacing: DesignMetrics.Spacing.s3) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("界面语言")
+                                .font(CicadaTypography.bodyStrong)
+                                .foregroundStyle(inkPrimary)
+                            Text("切换应用显示语言")
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(inkSecondary)
+                        }
+                        Spacer()
+                        if let languageStore {
+                            UnifiedLanguagePicker(store: languageStore)
+                        } else {
+                            Picker("", selection: $fallbackInterfaceLanguage) {
+                                Text(String(localized: "跟随系统", bundle: .module)).tag("auto")
+                                Text(String(localized: "简体中文", bundle: .module)).tag("zh-Hans")
+                                Text("English").tag("en")
+                            }
+                            .labelsHidden()
+                            .frame(width: 128)
+                        }
+                    }
+                    .padding(.vertical, 9)
+
+                    if let openSetupGuide {
+                        Rectangle().fill(hairline).frame(height: 1)
+
+                        HStack(spacing: DesignMetrics.Spacing.s3) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("权限与初始引导")
+                                    .font(CicadaTypography.bodyStrong)
+                                    .foregroundStyle(inkPrimary)
+                                Text("检查后台服务、定位光影与相机授权")
+                                    .font(CicadaTypography.caption)
+                                    .foregroundStyle(inkSecondary)
+                            }
+                            Spacer()
+                            Button {
+                                openSetupGuide()
+                            } label: {
+                                Text("打开引导").padding(.horizontal, DesignMetrics.Spacing.s3)
+                            }
+                            .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
+                        }
+                        .padding(.top, 9)
+                    }
+                }
+                .padding(DesignMetrics.Spacing.s5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+
+                // 本地文件快捷入口（紧凑 2×2 横排瓷槽，零溢出）
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s3) {
+                    Text("本地文件")
+                        .font(CicadaTypography.cardTitle)
+                        .foregroundStyle(inkPrimary)
+
+                    let columns = [
+                        GridItem(.flexible(), spacing: DesignMetrics.Spacing.s3),
+                        GridItem(.flexible(), spacing: DesignMetrics.Spacing.s3),
+                    ]
+                    LazyVGrid(columns: columns, spacing: DesignMetrics.Spacing.s3) {
+                        ForEach(folderActions) { action in
+                            Button {
+                                CicadaHaptics.tap()
+                                action.action()
+                            } label: {
+                                HStack(spacing: DesignMetrics.Spacing.s2) {
+                                    Image(systemName: action.systemImage)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                                        .frame(width: 28, height: 28)
+                                        .background(elevatedCard)
+                                        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.xs, style: .continuous))
+                                    Text(action.label)
+                                        .font(CicadaTypography.caption)
+                                        .foregroundStyle(inkPrimary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, DesignMetrics.Spacing.s3)
+                                .frame(height: 44)
+                                .background(recessedWell)
+                                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                                        .strokeBorder(hairline, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.97, hoverScale: 1.015, hapticEnabled: false))
+                        }
+                    }
+                }
+                .padding(DesignMetrics.Spacing.s5)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // 右列：后台与唤醒服务 + 状态检查
+            VStack(spacing: DesignMetrics.Spacing.s4) {
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s3) {
+                    Text("后台服务")
+                        .font(CicadaTypography.cardTitle)
+                        .foregroundStyle(inkPrimary)
+
+                    // cicada-agent 行
+                    HStack(spacing: DesignMetrics.Spacing.s3) {
+                        Circle()
+                            .fill(
+                                appModel.localInstrument.isLocalDaemonReady
+                                    ? CicadaPalette.jadeAccent(isDark: isDark)
+                                    : CicadaPalette.amberAccent(isDark: isDark)
+                            )
+                            .frame(width: 7, height: 7)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("控制守护服务")
+                                .font(CicadaTypography.bodyStrong)
+                                .foregroundStyle(inkPrimary)
+                            Text(appModel.localInstrument.isLocalDaemonReady ? "运行正常，可响应本机与手机控制" : "暂未运行")
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(inkSecondary)
+                        }
+                        Spacer()
+                        if !appModel.localInstrument.isLocalDaemonReady {
+                            Button {
+                                startDaemonService()
+                            } label: {
+                                Text("开启").padding(.horizontal, DesignMetrics.Spacing.s3)
+                            }
+                            .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 28))
+                        }
+                    }
+                    .padding(.horizontal, DesignMetrics.Spacing.s3)
+                    .padding(.vertical, DesignMetrics.Spacing.s3)
+                    .background(recessedWell)
+                    .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                            .strokeBorder(hairline, lineWidth: 1)
+                    )
+
+                    // SleepHold 状态指标与一键修复
+                    if !appModel.sleepHold.cells.isEmpty {
+                        SleepHoldCells(model: appModel.sleepHold)
+                    }
+
+                    if let diag = appModel.sleepHold.diagnostic {
+                        DiagnosticStrip(diag: diag)
+                    }
+
+                    if let recoveryAction = appModel.sleepHold.recoveryAction {
+                        HStack(spacing: DesignMetrics.Spacing.s3) {
+                            Text(recoveryAction == .install ? "合盖唤醒服务未开启" : "合盖唤醒服务暂未响应")
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(inkSecondary)
+                            Spacer()
+                            if let launchSleepHoldInstaller {
+                                Button {
+                                    let outcome = launchSleepHoldInstaller()
+                                    switch outcome {
+                                    case .enabled:
+                                        Task { await appModel.sleepHold.refresh() }
+                                        appModel.localInstrument.toastMessage = "已开启唤醒服务"
+                                    case .requiresApproval:
+                                        appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
+                                    case .failed:
+                                        openSetupGuide?()
+                                    }
+                                } label: {
+                                    Text("一键开启").padding(.horizontal, DesignMetrics.Spacing.s3)
+                                }
+                                .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 30))
+                            } else if let copyTextToPasteboard {
+                                Button {
+                                    copyTextToPasteboard(sleepHoldInstallCommand)
+                                    appModel.localInstrument.toastMessage = "已复制安装命令"
+                                } label: {
+                                    Text("复制命令").padding(.horizontal, DesignMetrics.Spacing.s3)
+                                }
+                                .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
+                            }
+                        }
+                    }
+                }
+                .padding(DesignMetrics.Spacing.s5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+
+                // 状态检查卡片
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s3) {
+                    HStack {
+                        Text("状态自检")
+                            .font(CicadaTypography.cardTitle)
+                            .foregroundStyle(inkPrimary)
+                        Spacer()
+                        Button {
+                            if let runStartupChecks {
+                                runStartupChecks()
+                            } else {
+                                Task { await appModel.refreshAll() }
+                            }
+                        } label: {
+                            Text("立即检查").padding(.horizontal, DesignMetrics.Spacing.s3)
+                        }
+                        .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
+                    }
+
+                    if let diag = appModel.startupDiagnostic {
+                        DiagnosticStrip(diag: diag)
+                    } else {
+                        HStack(spacing: DesignMetrics.Spacing.s2) {
+                            Circle()
+                                .fill(CicadaPalette.jadeAccent(isDark: isDark))
+                                .frame(width: 6, height: 6)
+                            Text("本机传感器、电源与网络检查正常")
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(inkSecondary)
+                        }
+                        .padding(.horizontal, DesignMetrics.Spacing.s3)
+                        .padding(.vertical, DesignMetrics.Spacing.s3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(recessedWell)
+                        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                                .strokeBorder(hairline, lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(DesignMetrics.Spacing.s5)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+            }
+            .frame(width: 356)
+            .frame(maxHeight: .infinity)
         }
     }
 
     // MARK: - Helpers
+
+    private func consumePendingSettingsTab() {
+        guard let pending = router.pendingSettingsTab else { return }
+        switch pending {
+        case .connection:
+            settingsSection = .connection
+        case .protection, .alerts, .recording:
+            settingsSection = .protection
+        }
+        router.selection = .settings
+        router.pendingSettingsTab = nil
+    }
+
+    private func compactToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: DesignMetrics.Spacing.s3) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(CicadaTypography.bodyStrong)
+                    .foregroundStyle(inkPrimary)
+                Text(subtitle)
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(inkSecondary)
+            }
+            Spacer()
+            CicadaFluidToggle(isOn: isOn, isDark: isDark, width: 48, height: 26)
+        }
+        .padding(.vertical, 10)
+    }
+
+    private func startDaemonService() {
+        let outcome = launchDaemonInstaller?() ?? .failed("无法启动服务")
+        switch outcome {
+        case .enabled:
+            appModel.localInstrument.toastMessage = "后台服务已开启，正在同步状态…"
+            appModel.config.load()
+            appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
+            appModel.localInstrument.ensurePairingChallenge()
+        case .requiresApproval:
+            appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
+        case .failed:
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(daemonInstallCommand, forType: .string)
+            copiedDaemonCmd = true
+            appModel.localInstrument.toastMessage = "已复制备用启动命令，可在终端执行"
+        }
+    }
+
+    private func sendTestBarkPush() {
+        let raw = config.sentry.sentryNotificationConfigBark.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: raw), let host = url.host, !host.isEmpty else {
+            barkTestFeedback = (false, "请输入有效的推送地址")
+            return
+        }
+        if config.sentry.sentryAlarmsNotificationType != .bark {
+            config.sentry.sentryAlarmsNotificationType = .bark
+        }
+        isTestingBarkPush = true
+        barkTestFeedback = nil
+        Task {
+            do {
+                let client = BarkClient(endpoint: url)
+                try await client.push(
+                    title: "通知测试",
+                    body: "\(hardware.displayName) 异常通知已连接",
+                    level: "active"
+                )
+                await MainActor.run {
+                    isTestingBarkPush = false
+                    barkTestFeedback = (true, "已发送测试通知，请查看手机")
+                    CicadaHaptics.confirm()
+                    appModel.localInstrument.toastMessage = "测试通知已发送"
+                }
+            } catch {
+                await MainActor.run {
+                    isTestingBarkPush = false
+                    barkTestFeedback = (false, "发送未成功，请检查地址")
+                }
+            }
+        }
+    }
+
+    private func refreshCameraState() {
+        cameraAuthStatus = cameraAuthorizationStatus()
+        availableCameras = cameraOptions()
+    }
+
+    private func requestCameraAccess() {
+        guard let requestCameraPermission else { return }
+        isRequestingCameraPermission = true
+        Task { @MainActor in
+            cameraAuthStatus = await requestCameraPermission()
+            availableCameras = cameraOptions()
+            isRequestingCameraPermission = false
+        }
+    }
 
     private var relayConnected: Bool {
         appModel.localInstrument.isRelayConnected
@@ -992,7 +1739,7 @@ struct GalleryControlCenterView: View {
 
     private var headerStatusDotColor: Color {
         if !appModel.localInstrument.isLocalDaemonReady {
-            return Color(red: 0.96, green: 0.62, blue: 0.04)
+            return CicadaPalette.amberAccent(isDark: isDark)
         }
         return CicadaPalette.jadeAccent(isDark: isDark)
     }
@@ -1007,7 +1754,7 @@ struct GalleryControlCenterView: View {
             }
             return "远程已连"
         }
-        return "同网就绪"
+        return appModel.localInstrument.isLocalNetworkReady ? "同网就绪" : "本机就绪"
     }
 
     private var relayLatencyLabel: String {
@@ -1039,7 +1786,7 @@ struct GalleryControlCenterView: View {
 
     /// 完整闭环处理「防合盖 / 防休眠」开关：
     /// 1. 后台 `cicada-agent` 未启动时自动拉起；
-    /// 2. 笔记本开启防合盖时若 `cicada-sleephold` 守护未就绪，自动注册 `SMAppService.daemon` 并等待 socket 响应（需批准则自动跳转系统设置）；
+    /// 2. 笔记本开启防合盖时若 `cicada-sleephold` 守护未就绪，自动注册 `SMAppService.daemon` 并等待 socket 响应；
     /// 3. 真正开启/关闭断言并刷新 `sleepHold` 真实状态，绝不谎报成功。
     @MainActor
     private func handleSleepGuardToggle(targetEnabled: Bool) async {
@@ -1074,7 +1821,7 @@ struct GalleryControlCenterView: View {
                 await appModel.sleepHold.refresh()
                 if !appModel.isSleepHoldReady {
                     guard let launchSleepHoldInstaller else {
-                        appModel.localInstrument.toastMessage = "请先在引导或系统维护页开启唤醒服务"
+                        appModel.localInstrument.toastMessage = "请先在「设置 → 系统」中开启唤醒服务"
                         return
                     }
                     let installOutcome = await Task.detached(priority: .userInitiated) {
@@ -1121,14 +1868,6 @@ struct GalleryControlCenterView: View {
         }
     }
 
-    private var shortRelayHost: String {
-        let raw = appModel.config.draft.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: raw), let host = url.host, !host.isEmpty else {
-            return "未设远程地址"
-        }
-        return host
-    }
-
     private var heroTitle: String {
         switch currentAwayMode {
         case .awake: return "保持常亮"
@@ -1151,12 +1890,18 @@ struct GalleryControlCenterView: View {
             isOn.wrappedValue.toggle()
         } label: {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(CicadaTypography.caption)
                 .padding(.horizontal, 10)
                 .frame(height: 24)
-                .background(isOn.wrappedValue ? CicadaPalette.jadeMid.opacity(0.14) : softSurface)
+                .background(isOn.wrappedValue ? CicadaPalette.jadeMid.opacity(isDark ? 0.22 : 0.13) : elevatedCard)
                 .foregroundStyle(isOn.wrappedValue ? CicadaPalette.jadeAccent(isDark: isDark) : inkSecondary)
                 .clipShape(Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        isOn.wrappedValue ? CicadaPalette.jadeMid.opacity(0.32) : hairline,
+                        lineWidth: 0.8
+                    )
+                )
         }
         .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.94, hoverScale: 1.03))
     }
@@ -1175,10 +1920,34 @@ struct GalleryControlCenterView: View {
 
 // MARK: - Subcomponents
 
+private struct UnifiedLanguagePicker: View {
+    @ObservedObject var store: InterfaceLanguageStore
+
+    var body: some View {
+        Picker("", selection: $store.interfaceLanguage) {
+            Text(String(localized: "跟随系统", bundle: .module)).tag("auto")
+            Text(String(localized: "简体中文", bundle: .module)).tag("zh-Hans")
+            Text("English").tag("en")
+        }
+        .labelsHidden()
+        .frame(width: 128)
+    }
+}
+
+private struct UnifiedMenuBarIconToggle: View {
+    @ObservedObject var store: MenuBarIconStore
+    let isDark: Bool
+
+    var body: some View {
+        CicadaFluidToggle(isOn: $store.isVisible, isDark: isDark, width: 46, height: 25)
+    }
+}
+
 private struct MicroBentoTile: View {
     let title: String
     let value: String
     let systemImage: String
+    var activeSystemImage: String? = nil
     let isOn: Bool
     let isDark: Bool
     var isBusy: Bool = false
@@ -1187,6 +1956,8 @@ private struct MicroBentoTile: View {
     @State private var isHovered = false
 
     var body: some View {
+        let iconName = isOn ? (activeSystemImage ?? systemImage) : systemImage
+
         Button {
             guard !isBusy else { return }
             CicadaHaptics.tick()
@@ -1194,16 +1965,23 @@ private struct MicroBentoTile: View {
         } label: {
             VStack(alignment: .leading) {
                 HStack(alignment: .center) {
-                    Image(systemName: systemImage)
+                    Image(systemName: iconName)
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(isOn ? CicadaPalette.jadeAccent(isDark: isDark) : Color.gray)
+                        .foregroundStyle(isOn ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.inkSecondary(isDark: isDark))
                         .frame(width: 38, height: 38)
                         .background(
                             isOn
-                                ? CicadaPalette.jadeMid.opacity(isDark ? 0.18 : 0.11)
-                                : (isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.035))
+                                ? CicadaPalette.jadeMid.opacity(isDark ? 0.20 : 0.12)
+                                : CicadaPalette.recessedWell(isDark: isDark)
                         )
-                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+                                .strokeBorder(
+                                    isOn ? CicadaPalette.jadeMid.opacity(0.24) : CicadaPalette.hairline(isDark: isDark),
+                                    lineWidth: 0.8
+                                )
+                        )
                     Spacer()
                     CicadaFluidToggle(
                         isOn: .constant(isOn),
@@ -1216,38 +1994,26 @@ private struct MicroBentoTile: View {
 
                 Spacer()
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
                     Text(title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(isOn ? (isDark ? Color.white : Color(white: 0.07)) : Color.gray)
+                        .font(CicadaTypography.cardTitle)
+                        .foregroundStyle(isOn ? CicadaPalette.inkPrimary(isDark: isDark) : CicadaPalette.inkSecondary(isDark: isDark))
                     Text(value)
-                        .font(.system(size: 12))
-                        .foregroundStyle(isOn ? CicadaPalette.jadeAccent(isDark: isDark).opacity(0.90) : Color.gray)
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(isOn ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.inkTertiary(isDark: isDark))
+                        .lineLimit(1)
                 }
             }
-            .padding(18)
+            .padding(DesignMetrics.Spacing.s5)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .background(
-                isOn
-                    ? (isDark ? Color(red: 0.11, green: 0.12, blue: 0.15) : Color.white)
-                    : (isDark ? Color(red: 0.07, green: 0.08, blue: 0.10) : Color(red: 0.955, green: 0.96, blue: 0.97))
+            .cicadaGalleryCard(
+                isDark: isDark,
+                cornerRadius: DesignMetrics.Radius.xl,
+                emphasized: isOn,
+                recessed: !isOn,
+                isHovered: isHovered
             )
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .strokeBorder(
-                        isOn
-                            ? CicadaPalette.jadeMid.opacity(isDark ? 0.34 : 0.24)
-                            : (isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.045)),
-                        lineWidth: 1
-                    )
-            )
-            .shadow(
-                color: isOn ? CicadaPalette.jadeDeep.opacity(isDark ? 0.22 : 0.08) : .clear,
-                radius: isHovered ? 16 : 12,
-                y: isHovered ? 7 : 5
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.xl, style: .continuous))
         }
         .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.975, hoverScale: 1.01, hapticEnabled: false))
         .disabled(isBusy)
@@ -1263,41 +2029,93 @@ private struct RelaySparklineView: View {
 
     var body: some View {
         Canvas { context, size in
+            let padTop: CGFloat = 10
+            let padBottom: CGFloat = 10
+            let usableH = max(1, size.height - padTop - padBottom)
+
+            let gridColor = CicadaPalette.hairline(isDark: isDark)
+            for frac in [CGFloat(0.25), CGFloat(0.5), CGFloat(0.75)] {
+                let y = padTop + usableH * frac
+                var gridPath = Path()
+                gridPath.move(to: CGPoint(x: 0, y: y))
+                gridPath.addLine(to: CGPoint(x: size.width, y: y))
+                context.stroke(
+                    gridPath,
+                    with: .color(gridColor),
+                    style: StrokeStyle(lineWidth: 1, dash: [3, 4])
+                )
+            }
+
             let normalized: [CGFloat]
             if samples.count >= 2 {
                 let minVal = Double(samples.min() ?? 1)
                 let maxVal = max(minVal + 8.0, Double(samples.max() ?? 20))
                 normalized = samples.map { rtt in
                     let ratio = (Double(rtt) - minVal) / (maxVal - minVal)
-                    return CGFloat(0.78 - ratio * 0.54)
+                    return CGFloat(0.82 - ratio * 0.62)
                 }
             } else if isConnected {
                 normalized = [0.52, 0.50, 0.51, 0.49, 0.50, 0.50]
             } else {
-                normalized = [0.72, 0.72, 0.72, 0.72, 0.72, 0.72]
+                normalized = [0.74, 0.74, 0.74, 0.74, 0.74, 0.74]
             }
-            let strokeColor = isConnected ? CicadaPalette.jadeAccent(isDark: isDark) : Color.gray
-            var path = Path()
-            for (idx, v) in normalized.enumerated() {
+
+            let points: [CGPoint] = normalized.enumerated().map { idx, v in
                 let x = size.width * CGFloat(idx) / CGFloat(max(1, normalized.count - 1))
-                let y = size.height * v
-                if idx == 0 { path.move(to: CGPoint(x: x, y: y)) }
-                else { path.addLine(to: CGPoint(x: x, y: y)) }
+                let y = padTop + usableH * v
+                return CGPoint(x: x, y: y)
             }
+            guard let first = points.first, let last = points.last else { return }
+
+            var path = Path()
+            path.move(to: first)
+            if points.count == 2 {
+                path.addLine(to: last)
+            } else {
+                for i in 1 ..< points.count {
+                    let prev = points[i - 1]
+                    let curr = points[i]
+                    let mid = CGPoint(x: (prev.x + curr.x) * 0.5, y: (prev.y + curr.y) * 0.5)
+                    if i == 1 {
+                        path.addLine(to: mid)
+                    } else {
+                        path.addQuadCurve(to: mid, control: prev)
+                    }
+                    if i == points.count - 1 {
+                        path.addQuadCurve(to: curr, control: curr)
+                    }
+                }
+            }
+
+            let strokeColor = isConnected
+                ? CicadaPalette.jadeAccent(isDark: isDark)
+                : CicadaPalette.inkTertiary(isDark: isDark)
+
             var fillPath = path
-            fillPath.addLine(to: CGPoint(x: size.width, y: size.height))
-            fillPath.addLine(to: CGPoint(x: 0, y: size.height))
+            fillPath.addLine(to: CGPoint(x: last.x, y: size.height))
+            fillPath.addLine(to: CGPoint(x: first.x, y: size.height))
             fillPath.closeSubpath()
 
             context.fill(
                 fillPath,
                 with: .linearGradient(
-                    Gradient(colors: [strokeColor.opacity(0.22), strokeColor.opacity(0)]),
-                    startPoint: .zero,
+                    Gradient(colors: [strokeColor.opacity(isDark ? 0.24 : 0.18), strokeColor.opacity(0)]),
+                    startPoint: CGPoint(x: 0, y: padTop),
                     endPoint: CGPoint(x: 0, y: size.height)
                 )
             )
-            context.stroke(path, with: .color(strokeColor), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+            context.stroke(
+                path,
+                with: .color(strokeColor),
+                style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+            )
+
+            if isConnected {
+                let haloRect = CGRect(x: last.x - 7, y: last.y - 7, width: 14, height: 14)
+                context.fill(Path(ellipseIn: haloRect), with: .color(strokeColor.opacity(0.22)))
+                let dotRect = CGRect(x: last.x - 3.5, y: last.y - 3.5, width: 7, height: 7)
+                context.fill(Path(ellipseIn: dotRect), with: .color(strokeColor))
+            }
         }
     }
 }
@@ -1306,29 +2124,56 @@ private struct BonjourSonarRingView: View {
     let enabled: Bool
     let isDark: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulseExpanded = false
+
     var body: some View {
+        let accent = CicadaPalette.jadeAccent(isDark: isDark)
+        let ringColor = enabled
+            ? accent.opacity(isDark ? 0.22 : 0.18)
+            : CicadaPalette.hairline(isDark: isDark)
+
         ZStack {
-            ForEach([36.0, 74.0, 112.0], id: \.self) { diameter in
+            Group {
+                Rectangle().frame(width: 112, height: 1)
+                Rectangle().frame(width: 1, height: 112)
+            }
+            .foregroundStyle(CicadaPalette.hairline(isDark: isDark).opacity(enabled ? 0.7 : 0.4))
+
+            ForEach([36.0, 72.0, 108.0], id: \.self) { diameter in
                 Circle()
                     .strokeBorder(
-                        isDark ? Color.white.opacity(enabled ? 0.12 : 0.05) : Color.black.opacity(enabled ? 0.09 : 0.04),
-                        style: StrokeStyle(lineWidth: 1, dash: diameter == 74 ? [3, 3] : [])
+                        ringColor,
+                        style: StrokeStyle(lineWidth: 1, dash: diameter == 72 ? [3, 4] : [])
                     )
                     .frame(width: diameter, height: diameter)
             }
+
+            if enabled && !reduceMotion {
+                Circle()
+                    .strokeBorder(accent.opacity(pulseExpanded ? 0.0 : 0.42), lineWidth: 1.2)
+                    .frame(width: pulseExpanded ? 108 : 24, height: pulseExpanded ? 108 : 24)
+            }
+
             Circle()
-                .fill(enabled ? CicadaPalette.jadeAccent(isDark: isDark) : Color.gray.opacity(0.4))
+                .fill(enabled ? accent.opacity(0.18) : Color.clear)
+                .frame(width: 24, height: 24)
+            Circle()
+                .fill(enabled ? accent : CicadaPalette.inkTertiary(isDark: isDark).opacity(0.5))
                 .frame(width: 9, height: 9)
                 .shadow(color: enabled ? CicadaPalette.jadeBright.opacity(0.55) : .clear, radius: 6)
-            if enabled {
-                Circle()
-                    .fill(CicadaPalette.jadeMid.opacity(0.20))
-                    .frame(width: 18, height: 18)
-                    .offset(x: 32, y: -20)
-                Circle()
-                    .fill(CicadaPalette.jadeAccent(isDark: isDark))
-                    .frame(width: 7, height: 7)
-                    .offset(x: 32, y: -20)
+        }
+        .onAppear {
+            guard enabled, !reduceMotion else { return }
+            withAnimation(.easeOut(duration: 2.4).repeatForever(autoreverses: false)) {
+                pulseExpanded = true
+            }
+        }
+        .onChange(of: enabled) { isOn in
+            pulseExpanded = false
+            guard isOn, !reduceMotion else { return }
+            withAnimation(.easeOut(duration: 2.4).repeatForever(autoreverses: false)) {
+                pulseExpanded = true
             }
         }
     }
@@ -1341,17 +2186,19 @@ private struct SystemLockSlideConfirmModal: View {
 
     var body: some View {
         ZStack {
-            (isDark ? Color.black.opacity(0.72) : Color(white: 0.94).opacity(0.76))
+            (isDark ? Color.black.opacity(0.68) : Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.26))
                 .ignoresSafeArea()
                 .onTapGesture(perform: onCancel)
 
-            VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s5) {
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
                     Text("立即锁屏")
-                        .font(.system(size: 18, weight: .bold))
+                        .font(CicadaTypography.sectionTitle)
+                        .tracking(-0.3)
+                        .foregroundStyle(CicadaPalette.inkPrimary(isDark: isDark))
                     Text("锁定屏幕并开启离席守护，暂停桌面操作。")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
+                        .font(CicadaTypography.body)
+                        .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
                 }
 
                 CicadaSlideToLock(
@@ -1369,237 +2216,9 @@ private struct SystemLockSlideConfirmModal: View {
                 }
                 .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 42))
             }
-            .padding(24)
+            .padding(DesignMetrics.Spacing.s6)
             .frame(width: 420)
-            .background(isDark ? Color(red: 0.10, green: 0.11, blue: 0.14) : Color.white)
-            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .strokeBorder(isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(isDark ? 0.56 : 0.18), radius: 34, y: 16)
-        }
-    }
-}
-
-// MARK: - 独立可直达的「告警通知与 Bark 推送」配置弹窗
-
-private struct BarkNotificationConfigSheet: View {
-    @ObservedObject var config: ConfigModel
-    let hardware: MacHardwareProfile
-    let isDark: Bool
-    let onToast: (String) -> Void
-    let onClose: () -> Void
-
-    @State private var isTestingPush = false
-    @State private var testStatusMessage: String?
-    @State private var testStatusSuccess = false
-
-    private var canvasBg: Color { isDark ? Color(red: 0.08, green: 0.08, blue: 0.10) : Color.white }
-    private var softSurface: Color { isDark ? Color(red: 0.12, green: 0.13, blue: 0.16) : Color(red: 0.96, green: 0.965, blue: 0.975) }
-    private var inkPrimary: Color { isDark ? Color(white: 0.97) : Color(white: 0.07) }
-    private var inkSecondary: Color { isDark ? Color(red: 0.58, green: 0.60, blue: 0.65) : Color(red: 0.46, green: 0.48, blue: 0.53) }
-    private var hairline: Color { isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.07) }
-
-    private var barkEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { config.sentry.sentryAlarmsNotificationType == .bark },
-            set: { enabled in
-                config.sentry.sentryAlarmsNotificationType = enabled ? .bark : .none
-            }
-        )
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack {
-                HStack(spacing: 12) {
-                    Image(systemName: "bell.badge.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                        .frame(width: 40, height: 40)
-                        .background(CicadaPalette.jadeMid.opacity(isDark ? 0.20 : 0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("手机通知")
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(inkPrimary)
-                        Text("电脑锁屏后出现异常，立即发通知到手机")
-                            .font(.system(size: 12))
-                            .foregroundStyle(inkSecondary)
-                    }
-                }
-                Spacer()
-                Button {
-                    onClose()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(inkSecondary)
-                }
-                .buttonStyle(CicadaIconCircleButtonStyle(size: 30, isDark: isDark))
-            }
-
-            // 推送开关 + 地址 + 测试
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("推送通知")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(inkPrimary)
-                        Text("填写 Bark 推送地址以接收手机提醒")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(inkSecondary)
-                    }
-                    Spacer()
-                    CicadaFluidToggle(isOn: barkEnabledBinding, isDark: isDark, width: 52, height: 28)
-                }
-
-                HStack(spacing: 10) {
-                    TextField("https://api.day.app/your_device_key/", text: $config.sentry.sentryNotificationConfigBark.endpoint)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .padding(.horizontal, 12)
-                        .frame(height: 40)
-                        .background(canvasBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(hairline, lineWidth: 1))
-
-                    Button {
-                        sendTestBarkPush()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isTestingPush {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .tint(.white)
-                            } else {
-                                Image(systemName: "paperplane.fill")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                            Text(isTestingPush ? "发送中" : "发送测试")
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 40, cornerRadius: 12))
-                    .disabled(isTestingPush)
-                }
-
-                if let status = testStatusMessage {
-                    HStack(spacing: 6) {
-                        Image(systemName: testStatusSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                            .font(.system(size: 12))
-                        Text(status)
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .foregroundStyle(testStatusSuccess ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.crimsonMid)
-                }
-            }
-            .padding(16)
-            .background(softSurface)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(hairline, lineWidth: 0.8))
-
-            // 触发条件与本机警报音
-            VStack(spacing: 12) {
-                if !hardware.isDesktop {
-                    barkToggleRow(
-                        title: "合盖报警",
-                        subtitle: "锁屏后电脑被合上时立即提醒",
-                        isOn: $config.sentry.sentryTriggersLidEnabled
-                    )
-                    Divider().opacity(0.5)
-                }
-                barkToggleRow(
-                    title: "断电报警",
-                    subtitle: "锁屏后电源被拔掉时立即提醒",
-                    isOn: $config.sentry.sentryTriggersPowerEnabled
-                )
-                Divider().opacity(0.5)
-                barkToggleRow(
-                    title: "断网报警",
-                    subtitle: "锁屏后网络断开时记录并提醒",
-                    isOn: $config.sentry.sentryTriggersInternetEnabled
-                )
-                Divider().opacity(0.5)
-                barkToggleRow(
-                    title: "警报音效",
-                    subtitle: "检测到异常时自动放大音量外放警报",
-                    isOn: $config.sentry.sentryAlarmsSoundsEnabled
-                )
-            }
-            .padding(16)
-            .background(softSurface)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(hairline, lineWidth: 0.8))
-
-            HStack {
-                Text("修改自动保存")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(inkSecondary)
-                Spacer()
-                Button {
-                    onClose()
-                } label: {
-                    Text("完成").padding(.horizontal, 22)
-                }
-                .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 36))
-            }
-        }
-        .padding(24)
-        .frame(width: 520)
-        .background(canvasBg)
-    }
-
-    private func barkToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(inkPrimary)
-                Text(subtitle)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(inkSecondary)
-            }
-            Spacer()
-            CicadaFluidToggle(isOn: isOn, isDark: isDark, width: 48, height: 26)
-        }
-    }
-
-    private func sendTestBarkPush() {
-        let raw = config.sentry.sentryNotificationConfigBark.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: raw), let host = url.host, !host.isEmpty else {
-            testStatusSuccess = false
-            testStatusMessage = "请输入有效的推送地址"
-            return
-        }
-        if config.sentry.sentryAlarmsNotificationType != .bark {
-            config.sentry.sentryAlarmsNotificationType = .bark
-        }
-        isTestingPush = true
-        testStatusMessage = nil
-        Task {
-            do {
-                let client = BarkClient(endpoint: url)
-                try await client.push(
-                    title: "通知测试",
-                    body: "\(hardware.displayName) 异常通知已连接",
-                    level: "active"
-                )
-                await MainActor.run {
-                    isTestingPush = false
-                    testStatusSuccess = true
-                    testStatusMessage = "已发送测试通知，请查看手机"
-                    CicadaHaptics.confirm()
-                    onToast("测试通知已发送")
-                }
-            } catch {
-                await MainActor.run {
-                    isTestingPush = false
-                    testStatusSuccess = false
-                    testStatusMessage = "发送未成功，请检查地址"
-                }
-            }
+            .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.x2l)
         }
     }
 }

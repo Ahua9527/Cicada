@@ -18,11 +18,62 @@ import AppKit
 import AVFoundation
 import CicadaCore
 import CicadaUI
+import CoreLocation
 import Darwin
 import LaunchAtLogin
 import ServiceManagement
 import SwiftUI
 import SystemSettingsKit
+
+/// 首启引导自动弹出与持久化策略（可单测纯逻辑）：
+/// - 用户完成引导或所有核心授权均已就绪后持久化标记，后续开机/重启永不再自动弹出；
+/// - 仍可通过「设置 → 系统 → 权限与初始引导」手动重新打开。
+enum OnboardingCompletionPolicy {
+    static let completedDefaultsKey = "cicada.onboarding.completed.v1"
+
+    static func isCompleted(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: completedDefaultsKey)
+    }
+
+    static func markCompleted(defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: completedDefaultsKey)
+    }
+
+    static func hasAllRequiredAuthorizations(
+        isDaemonReady: Bool,
+        isDesktop: Bool,
+        isSleepHoldReady: Bool,
+        isLocationAuthorized: Bool,
+        isCameraAuthorized: Bool
+    ) -> Bool {
+        guard isDaemonReady else { return false }
+        let sleepReady = isDesktop || isSleepHoldReady
+        return sleepReady && isLocationAuthorized && isCameraAuthorized
+    }
+
+    static func shouldAutoPresent(
+        hasCompletedOnboarding: Bool,
+        isDaemonReady: Bool,
+        isDesktop: Bool,
+        isSleepHoldReady: Bool,
+        isLocationAuthorized: Bool,
+        isCameraAuthorized: Bool
+    ) -> Bool {
+        if hasCompletedOnboarding {
+            return false
+        }
+        if hasAllRequiredAuthorizations(
+            isDaemonReady: isDaemonReady,
+            isDesktop: isDesktop,
+            isSleepHoldReady: isSleepHoldReady,
+            isLocationAuthorized: isLocationAuthorized,
+            isCameraAuthorized: isCameraAuthorized
+        ) {
+            return false
+        }
+        return !isDaemonReady
+    }
+}
 
 enum MaintenanceHostInjections {
     /// 构建维护页 FolderGrid 的 4 个按钮行为：
@@ -291,6 +342,7 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
             .environment(\.launchAtLoginToggle, MaintenanceHostInjections.makeLaunchAtLoginToggle())
             .environment(\.cameraAuthorizationStatus, MaintenanceHostInjections.cameraAuthorizationStatus)
             .environment(\.interfaceLanguageStore, .shared)
+            .environment(\.menuBarIconStore, .shared)
             .environment(\.requestCameraPermission) {
                 await MaintenanceHostInjections.requestCameraPermission()
             }
@@ -326,7 +378,10 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
             to: content
                 .sheet(isPresented: $showSetupGuide) {
                     applyingHostEnvironment(
-                        to: OnboardingPermissionsSheet(appModel: AppModel.shared) {
+                        to: OnboardingPermissionsSheet(appModel: AppModel.shared) { didComplete in
+                            if didComplete {
+                                OnboardingCompletionPolicy.markCompleted()
+                            }
                             showSetupGuide = false
                         }
                     )
@@ -334,8 +389,50 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
                 .task {
                     guard !isRunningTests, !didEvaluateAutoOnboarding else { return }
                     didEvaluateAutoOnboarding = true
-                    try? await Task.sleep(nanoseconds: 700_000_000)
-                    if !AppModel.shared.localInstrument.isLocalDaemonReady {
+                    guard !OnboardingCompletionPolicy.isCompleted() else { return }
+
+                    // 主动探测后台服务与守护状态（兼容开机自启或覆盖升级时旧 daemon 重启的 1~2 秒窗口），
+                    // 避免固定 700ms 盲等把已安装/已授权的用户误判为未配置而每次弹窗。
+                    var isDaemonReady = false
+                    for attempt in 0 ..< 8 {
+                        AppModel.shared.config.load()
+                        AppModel.shared.localInstrument.refreshFromHost(deviceId: AppModel.shared.config.draft.deviceId)
+                        let smAgentEnabled = SMAppService.agent(plistName: "com.cicada.agent.plist").status == .enabled
+                        if AppModel.shared.localInstrument.isLocalDaemonReady || smAgentEnabled {
+                            isDaemonReady = true
+                            break
+                        }
+                        if attempt < 7 {
+                            try? await Task.sleep(nanoseconds: 350_000_000)
+                        }
+                    }
+
+                    await AppModel.shared.refreshSleepHold()
+                    let isDesktop = MacHardwareProfile.current.isDesktop
+                    let isSleepHoldReady = AppModel.shared.isSleepHoldReady
+                        || SMAppService.daemon(plistName: "com.cicada.sleephold.plist").status == .enabled
+                    let isLocationAuthorized = CLLocationManager().authorizationStatus == .authorizedAlways
+                    let isCameraAuthorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+
+                    if OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
+                        isDaemonReady: isDaemonReady,
+                        isDesktop: isDesktop,
+                        isSleepHoldReady: isSleepHoldReady,
+                        isLocationAuthorized: isLocationAuthorized,
+                        isCameraAuthorized: isCameraAuthorized
+                    ) || (isDaemonReady && (isDesktop || isSleepHoldReady)) {
+                        OnboardingCompletionPolicy.markCompleted()
+                        return
+                    }
+
+                    if OnboardingCompletionPolicy.shouldAutoPresent(
+                        hasCompletedOnboarding: OnboardingCompletionPolicy.isCompleted(),
+                        isDaemonReady: isDaemonReady,
+                        isDesktop: isDesktop,
+                        isSleepHoldReady: isSleepHoldReady,
+                        isLocationAuthorized: isLocationAuthorized,
+                        isCameraAuthorized: isCameraAuthorized
+                    ) {
                         showSetupGuide = true
                     }
                 }
@@ -367,4 +464,22 @@ extension InterfaceLanguageStore {
         AppLanguageStore.shared.save(language)
         language.apply()
     }
+}
+
+// MARK: - MenuBarIconStore 宿主桥
+
+@MainActor
+extension MenuBarIconStore {
+    static let defaultsKey = "cicada.ui.showMenuBarIcon"
+
+    static let shared: MenuBarIconStore = {
+        let initial = UserDefaults.standard.object(forKey: defaultsKey) as? Bool ?? true
+        return MenuBarIconStore(isVisible: initial) { visible in
+            UserDefaults.standard.set(visible, forKey: defaultsKey)
+            MenuBarStatusItemController.shared.setVisible(visible)
+            if !visible {
+                NSApp.setActivationPolicy(.regular)
+            }
+        }
+    }()
 }

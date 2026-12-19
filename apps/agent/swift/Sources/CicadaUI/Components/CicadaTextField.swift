@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// 带焦点高亮的文本输入。
+/// 带翡翠青焦点高光的内凹文本输入框。
 struct CicadaTextField: View {
     let title: String
     @Binding var text: String
     let hint: String?
     @FocusState private var isFocused: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     init(title: String, text: Binding<String>, hint: String? = nil) {
         self.title = title
@@ -14,31 +15,44 @@ struct CicadaTextField: View {
     }
 
     var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous)
+
         VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
             Text(title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.cicadaTextSecondary)
+                .font(CicadaTypography.caption)
+                .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
                 .accessibilityHidden(true)
+
             TextField("", text: $text)
                 .textFieldStyle(.plain)
+                .font(CicadaTypography.code)
+                .foregroundStyle(CicadaPalette.inkPrimary(isDark: isDark))
                 .focused($isFocused)
                 .accessibilityLabel(Text(title))
                 .accessibilityHint(Text(hint ?? ""))
-                .padding(.horizontal, DesignMetrics.Spacing.s4)
-                .padding(.vertical, DesignMetrics.Spacing.s3)
-                .background(Color.cicadaBgBase)
-                .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md))
+                .padding(.horizontal, DesignMetrics.Spacing.s3)
+                .frame(height: 40)
+                .background(CicadaPalette.recessedWell(isDark: isDark))
+                .clipShape(shape)
                 .overlay(
-                    RoundedRectangle(cornerRadius: DesignMetrics.Radius.md)
-                        .stroke(isFocused ? AnyShapeStyle(.cicadaAccent) : AnyShapeStyle(.cicadaBorder), lineWidth: 1)
+                    shape.strokeBorder(
+                        isFocused
+                            ? CicadaPalette.jadeMid
+                            : CicadaPalette.hairline(isDark: isDark),
+                        lineWidth: isFocused ? 1.5 : 1
+                    )
                 )
-                .shadow(color: isFocused ? .cicadaAccent.opacity(0.12) : .clear, radius: 6)
-                // 焦点边框/光晕以 0.15s ease-out 过渡,避免生硬瞬切。
+                .shadow(
+                    color: isFocused ? CicadaPalette.jadeMid.opacity(isDark ? 0.25 : 0.14) : .clear,
+                    radius: 8
+                )
                 .animation(CicadaMotion.focusGlow, value: isFocused)
+
             if let hint {
                 Text(hint)
-                    .font(.caption2)
-                    .foregroundStyle(.cicadaTextTertiary)
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(CicadaPalette.inkTertiary(isDark: isDark))
                     .accessibilityHidden(true)
             }
         }
@@ -48,6 +62,6 @@ struct CicadaTextField: View {
 #Preview {
     CicadaTextField(title: "Bark Endpoint", text: .constant("https://api.day.app/xxx"), hint: "输入 Bark 服务端地址")
         .padding()
-        .background(.cicadaBgSurface)
+        .background(.cicadaBgSurface2)
         .frame(width: 400)
 }

@@ -96,7 +96,7 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
 
         for label in [promptEmberLabel, promptWhiteLabel] {
             label.text = "滑动锁屏"
-            label.font = .systemFont(ofSize: 13.5, weight: .semibold)
+            label.font = GalleryTypography.bodyStrong
             label.textAlignment = .center
             label.isUserInteractionEnabled = false
             addSubview(label)
@@ -210,8 +210,10 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
         case .began:
             tickHaptic.prepare()
             confirmHaptic.prepare()
-            UIView.animate(withDuration: 0.16) {
-                self.transform = CGAffineTransform(scaleX: 1.005, y: 0.975)
+            if !UIAccessibility.isReduceMotionEnabled {
+                UIView.animate(withDuration: 0.16) {
+                    self.transform = CGAffineTransform(scaleX: 1.005, y: 0.975)
+                }
             }
         case .changed:
             let tx = gesture.translation(in: self).x
@@ -248,6 +250,13 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
 
     private func resetAnimated() {
         lastTickBucket = 0
+        if UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.16) {
+                self.progress = 0
+                self.layoutCapsule()
+            }
+            return
+        }
         UIView.animate(withDuration: 0.36, delay: 0, usingSpringWithDamping: 0.72, initialSpringVelocity: 0.45) {
             self.progress = 0
             self.layoutCapsule()

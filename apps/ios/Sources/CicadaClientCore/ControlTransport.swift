@@ -255,9 +255,15 @@ public final class CicadaControlClient: @unchecked Sendable {
         _ command: ControlCommandRequest,
         isHighRisk: Bool = false
     ) async -> Result<ControlExecutionOutput, ControlTransportError> {
-        guard let device = directory.device(for: command.deviceId),
-              let grant = authorizationStore.activeGrant(for: command.deviceId)
-        else {
+        guard let device = directory.device(for: command.deviceId) else {
+            return .failure(.unauthorizedDevice)
+        }
+        guard let grant = authorizationStore.activeGrant(for: command.deviceId) else {
+            directory.update(deviceId: device.deviceId) { record in
+                record.isOnline = false
+                record.authorizationExpired = true
+                record.latencyMs = nil
+            }
             return .failure(.unauthorizedDevice)
         }
 
@@ -285,6 +291,7 @@ public final class CicadaControlClient: @unchecked Sendable {
         case let .success(response):
             directory.update(deviceId: device.deviceId) { record in
                 record.isOnline = true
+                record.authorizationExpired = false
                 record.activeRoute = route.channel
                 record.latencyMs = response.latencyMs ?? route.latencyMs
                 record.lastSeenAt = Date()
@@ -329,9 +336,16 @@ public final class CicadaControlClient: @unchecked Sendable {
             }
             return .success(ControlExecutionOutput(response: response, route: route))
         case let .failure(error):
-            if error == .agentUnavailable {
+            if error == .unauthorizedDevice {
                 directory.update(deviceId: device.deviceId) { record in
                     record.isOnline = false
+                    record.authorizationExpired = true
+                    record.latencyMs = nil
+                }
+            } else if error == .agentUnavailable || error == .noAvailableRoute {
+                directory.update(deviceId: device.deviceId) { record in
+                    record.isOnline = false
+                    record.latencyMs = nil
                 }
             }
             return .failure(error)

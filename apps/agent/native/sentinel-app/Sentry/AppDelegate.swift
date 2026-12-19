@@ -40,8 +40,16 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         false
     }
 
+    func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            _ = SentinelController.shared.openMainWindow()
+        }
+        return true
+    }
+
     func applicationDidFinishLaunching(_: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        let showMenuBarIcon = UserDefaults.standard.object(forKey: "cicada.ui.showMenuBarIcon") as? Bool ?? true
+        NSApp.setActivationPolicy(showMenuBarIcon ? .accessory : .regular)
         let registrationAction = StartupRegistrationPolicy.action(
             isRunningTests: isRunningTests,
             environment: ProcessInfo.processInfo.environment,
@@ -52,20 +60,23 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         }
         startupDiagnostics = PendingStartupDiagnostics.consume()
         PermissionFlowCameraStatus.register()
-        // ⭐ P4 新增：启动 AppModel 3s 轮询（sentinels / sleepHold）
-        AppModel.shared.startPolling()
         PrivacyShieldWindowController.shared.bind(to: AppModel.shared.privacyShield)
         // ⭐ P4.2 迁移：1s 状态机驱动接线，从旧 ContentView.onAppear 迁到 AppDelegate，
         // 一次性接线、全程生效（与 3s 轮询是两条独立链路：1s 驱动 lock 状态机，3s 拉 IPC 快照）。
         ViewModel.shared.setTimerCallback { SentinelController.shared.handleTimerTick() }
-        guard !isRunningTests else { return }
-        Task.detached(priority: .utility) {
-            MaintenanceHostInjections.refreshStaleDaemonIfNeeded()
+        if !isRunningTests {
+            MenuBarStatusItemController.shared.setVisible(showMenuBarIcon)
+            // 先拉起本机 IPC 服务再启动轮询，避免首次轮询撞上 socket 尚未监听的启动竞态。
+            NotchNotificationCoordinator.shared.start()
+            SentinelIPCServer.shared.start()
+            SentinelNotifierServer.shared.start()
+            Task.detached(priority: .utility) {
+                MaintenanceHostInjections.refreshStaleDaemonIfNeeded()
+            }
+            runStartupChecks()
         }
-        NotchNotificationCoordinator.shared.start()
-        SentinelIPCServer.shared.start()
-        SentinelNotifierServer.shared.start()
-        runStartupChecks()
+        // ⭐ P4 新增：启动 AppModel 3s 轮询（sentinels / sleepHold / localInstrument）
+        AppModel.shared.startPolling()
     }
 
     func applicationWillTerminate(_: Notification) {
