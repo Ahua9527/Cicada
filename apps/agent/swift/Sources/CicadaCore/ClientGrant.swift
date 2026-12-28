@@ -85,6 +85,7 @@ public final class ClientGrantStore {
     public static let defaultTtlMs: Int64 = 30 * 24 * 60 * 60 * 1000
     public static let maxTtlMs: Int64 = 180 * 24 * 60 * 60 * 1000
 
+    private let lock = NSLock()
     private let path: String
     private let fm: FileManager
 
@@ -131,34 +132,42 @@ public final class ClientGrantStore {
             createdAt: nowMs,
             updatedAt: nowMs
         )
-        var grants = try list()
-        var supersededGrants: [ClientGrant] = []
-        if replaceExistingMatchingClient {
-            for idx in grants.indices {
-                let existing = grants[idx]
-                guard existing.deviceId == deviceId,
-                      existing.revokedAt == nil,
-                      existing.expiresAt > nowMs
-                else { continue }
+        return try lock.withLock {
+            var grants = try listUnlocked()
+            var supersededGrants: [ClientGrant] = []
+            if replaceExistingMatchingClient {
+                for idx in grants.indices {
+                    let existing = grants[idx]
+                    guard existing.deviceId == deviceId,
+                          existing.revokedAt == nil,
+                          existing.expiresAt > nowMs
+                    else { continue }
 
-                let matchesByClientId = normalizedClientId != nil && existing.clientId == normalizedClientId
-                let isLegacyClient = existing.clientId == nil || existing.clientId == "ios-client"
-                let matchesLegacyName = isLegacyClient
-                    && existing.name.caseInsensitiveCompare(resolvedName) == .orderedSame
+                    let matchesByClientId = normalizedClientId != nil && existing.clientId == normalizedClientId
+                    let isLegacyClient = existing.clientId == nil || existing.clientId == "ios-client"
+                    let matchesLegacyName = isLegacyClient
+                        && existing.name.caseInsensitiveCompare(resolvedName) == .orderedSame
 
-                if matchesByClientId || matchesLegacyName {
-                    let revoked = existing.revoked(now: nowMs)
-                    grants[idx] = revoked
-                    supersededGrants.append(revoked)
+                    if matchesByClientId || matchesLegacyName {
+                        let revoked = existing.revoked(now: nowMs)
+                        grants[idx] = revoked
+                        supersededGrants.append(revoked)
+                    }
                 }
             }
+            grants.append(grant)
+            try save(grants)
+            return ClientGrantCreateResult(grant: grant, token: token, supersededGrants: supersededGrants)
         }
-        grants.append(grant)
-        try save(grants)
-        return ClientGrantCreateResult(grant: grant, token: token, supersededGrants: supersededGrants)
     }
 
     public func list() throws -> [ClientGrant] {
+        try lock.withLock {
+            try listUnlocked()
+        }
+    }
+
+    private func listUnlocked() throws -> [ClientGrant] {
         guard fm.fileExists(atPath: path) else {
             return []
         }
@@ -173,14 +182,16 @@ public final class ClientGrantStore {
 
     public func revoke(grantId: String, now: Date = Date()) throws -> ClientGrant {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-        var grants = try list()
-        guard let index = grants.firstIndex(where: { $0.grantId == grantId }) else {
-            throw ClientGrantStoreError.notFound
+        return try lock.withLock {
+            var grants = try listUnlocked()
+            guard let index = grants.firstIndex(where: { $0.grantId == grantId }) else {
+                throw ClientGrantStoreError.notFound
+            }
+            let revoked = grants[index].revoked(now: nowMs)
+            grants[index] = revoked
+            try save(grants)
+            return revoked
         }
-        let revoked = grants[index].revoked(now: nowMs)
-        grants[index] = revoked
-        try save(grants)
-        return revoked
     }
 
     public func authorize(grantId: String, command: String, now: Date = Date()) -> ClientGrantAuthorization {

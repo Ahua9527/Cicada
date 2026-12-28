@@ -48,6 +48,8 @@ private struct DaemonRuntimeSnapshot: Codable {
     let connectionState: String
     let updatedAt: Int64
     let lastRttMs: Int?
+    let lastHttpStatus: Int?
+    let lastError: String?
     let publicKeyFingerprint: String?
     let effectiveConfig: DaemonRuntimeEffectiveConfig
     let nativeCapabilities: NativeCapabilitySnapshot?
@@ -67,9 +69,12 @@ public final class RelayDaemonService: NSObject {
     private var task: URLSessionWebSocketTask?
     private var pathMonitor: NWPathMonitor?
     private var lastPathSatisfied: Bool?
+    private var lastInterfaceSignature: String?
     private var identity: RelayIdentity?
     private var liveSessionId: String?
     private var pendingEnrollmentCode: String?
+    private var lastHttpStatus: Int?
+    private var lastError: String?
     private var pingTimer: DispatchSourceTimer?
     private var healthTimer: DispatchSourceTimer?
     private var reconnectWorkItem: DispatchWorkItem?
@@ -145,10 +150,16 @@ public final class RelayDaemonService: NSObject {
             task = nil
             session = nil
 
+            let relayURLChanged = config.relayURL != newConfig.relayURL
             config = newConfig
             reconnectAttempts = 0
+            lastHttpStatus = nil
+            lastError = nil
             if let trimmed = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
                 pendingEnrollmentCode = trimmed
+            } else if relayURLChanged || enrollmentCode != nil {
+                // 切换 Relay 地址或显式清空时清掉旧注册码，防止把旧服务器注册码泄露给新地址。
+                pendingEnrollmentCode = nil
             }
             isStopping = false
             return (prevTask, prevSession)
@@ -199,26 +210,45 @@ public final class RelayDaemonService: NSObject {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let satisfied = path.status == .satisfied
-            let shouldReconnectNow: Bool = self.stateLock.withLock {
+            let interfaceSig = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+            enum PathAction {
+                case reconnectNow
+                case probeConnected
+                case none
+            }
+            let action: PathAction = self.stateLock.withLock {
                 let previouslySatisfied = self.lastPathSatisfied
+                let previousSig = self.lastInterfaceSignature
                 self.lastPathSatisfied = satisfied
+                self.lastInterfaceSignature = interfaceSig
                 guard satisfied,
-                      previouslySatisfied == false,
                       !self.isStopping,
                       self.config.autoConnect,
-                      !self.config.isPlaceholderRelayURL,
-                      self.connectionState == .reconnectWait
+                      !self.config.isPlaceholderRelayURL
                 else {
-                    return false
+                    return .none
                 }
-                self.reconnectWorkItem?.cancel()
-                self.reconnectWorkItem = nil
-                self.reconnectAttempts = 0
-                return true
+                if previouslySatisfied == false && self.connectionState == .reconnectWait {
+                    self.reconnectWorkItem?.cancel()
+                    self.reconnectWorkItem = nil
+                    self.reconnectAttempts = 0
+                    return .reconnectNow
+                }
+                // Wi-Fi 切换 / 休眠唤醒时接口变动可能维持 .satisfied 而不经过 .unsatisfied，立即发心跳探测半开死连接。
+                if previousSig != nil && previousSig != interfaceSig && self.connectionState == .connected {
+                    return .probeConnected
+                }
+                return .none
             }
-            if shouldReconnectNow {
+            switch action {
+            case .reconnectNow:
                 Logger.info("RelayDaemon", "network path restored, reconnecting immediately")
                 self.connect()
+            case .probeConnected:
+                Logger.info("RelayDaemon", "network interface changed while connected, probing socket")
+                self.sendPing()
+            case .none:
+                break
             }
         }
         stateLock.withLock { pathMonitor = monitor }
@@ -362,11 +392,13 @@ public final class RelayDaemonService: NSObject {
     private func processRawMessage(_ raw: String) {
         if RelayMessageCodec.isPong(raw) {
             let now = Date()
-            if let sentAt = awaitingPongSince {
-                lastRttMs = max(1, Int((now.timeIntervalSince(sentAt) * 1000.0).rounded()))
+            stateLock.withLock {
+                if let sentAt = awaitingPongSince {
+                    lastRttMs = max(1, Int((now.timeIntervalSince(sentAt) * 1000.0).rounded()))
+                }
+                lastPongAt = now
+                awaitingPongSince = nil
             }
-            lastPongAt = now
-            awaitingPongSince = nil
             persistRuntimeSnapshot()
             return
         }
@@ -491,10 +523,14 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func handleConnected() {
-        reconnectAttempts = 0
-        pendingEnrollmentCode = nil
-        lastPongAt = Date()
-        awaitingPongSince = nil
+        stateLock.withLock {
+            reconnectAttempts = 0
+            pendingEnrollmentCode = nil
+            lastHttpStatus = nil
+            lastError = nil
+            lastPongAt = Date()
+            awaitingPongSince = nil
+        }
         startPingLoop()
         startHealthLoop()
         transition(to: .connected, reason: "connected")
@@ -647,63 +683,71 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func checkConnectionHealth(now: Date = Date()) {
-        guard connectionState == .connected else { return }
+        let (isConnected, sentAt, timeoutMs): (Bool, Date?, Int) = stateLock.withLock {
+            (connectionState == .connected, awaitingPongSince, config.connectionTimeout)
+        }
+        guard isConnected else { return }
 
         if !RelayConnectionLifecycle.isPongTimedOut(
-            awaitingPongSince: awaitingPongSince,
+            awaitingPongSince: sentAt,
             now: now,
-            timeoutMs: config.connectionTimeout
+            timeoutMs: timeoutMs
         ) {
             return
         }
 
-        let elapsedMs = awaitingPongSince.map { now.timeIntervalSince($0) * 1000 } ?? 0
+        let elapsedMs = sentAt.map { now.timeIntervalSince($0) * 1000 } ?? 0
 
         Logger.warn(
             "RelayDaemon",
             "pong timeout",
             data: [
                 "elapsedMs": String(Int(elapsedMs)),
-                "connectionTimeout": String(config.connectionTimeout),
+                "connectionTimeout": String(timeoutMs),
             ]
         )
         handleDisconnected(reason: "pong_timeout")
     }
 
     private func transition(to newState: RelayConnectionState, reason: String) {
-        if connectionState != newState {
+        let changed: Bool = stateLock.withLock {
+            guard connectionState != newState else { return false }
             connectionState = newState
+            return true
+        }
+        if changed {
             Logger.info("RelayDaemon", "state changed", data: ["state": newState.rawValue, "reason": reason])
         }
         persistRuntimeSnapshot()
     }
 
     private func persistRuntimeSnapshot() {
-        let snapshot = DaemonRuntimeSnapshot(
-            mode: mode,
-            connectionState: connectionState.rawValue,
-            updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
-            lastRttMs: lastRttMs,
-            publicKeyFingerprint: identity?.publicKeyFingerprint,
-            effectiveConfig: DaemonRuntimeEffectiveConfig(
-                autoConnect: config.autoConnect,
-                showNotifications: config.showNotifications,
-                enableAutoReconnect: config.enableAutoReconnect,
-                reconnectInterval: config.reconnectInterval,
-                heartbeatInterval: config.heartbeatInterval,
-                connectionTimeout: config.connectionTimeout
-            ),
-            nativeCapabilities: (commandGateway as? MacOSCommandGateway)?.nativeCapabilitySnapshot()
-        )
+        let snapshot: DaemonRuntimeSnapshot = stateLock.withLock {
+            DaemonRuntimeSnapshot(
+                mode: (config.autoConnect && !config.isPlaceholderRelayURL) ? "connected" : "idle",
+                connectionState: connectionState.rawValue,
+                updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
+                lastRttMs: lastRttMs,
+                lastHttpStatus: lastHttpStatus,
+                lastError: lastError,
+                publicKeyFingerprint: identity?.publicKeyFingerprint,
+                effectiveConfig: DaemonRuntimeEffectiveConfig(
+                    autoConnect: config.autoConnect,
+                    showNotifications: config.showNotifications,
+                    enableAutoReconnect: config.enableAutoReconnect,
+                    reconnectInterval: config.reconnectInterval,
+                    heartbeatInterval: config.heartbeatInterval,
+                    connectionTimeout: config.connectionTimeout
+                ),
+                nativeCapabilities: (commandGateway as? MacOSCommandGateway)?.nativeCapabilitySnapshot()
+            )
+        }
 
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(snapshot)
-            let directory = (RuntimePaths.daemonStatePath as NSString).deletingLastPathComponent
-            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
-            try data.write(to: URL(fileURLWithPath: RuntimePaths.daemonStatePath), options: .atomic)
-            _ = chmod(RuntimePaths.daemonStatePath, 0o600)
+            try AtomicFileWriter.writePrivate(data, to: RuntimePaths.daemonStatePath)
         } catch {
             Logger.warn("RelayDaemon", "failed to persist runtime snapshot", data: ["error": error.localizedDescription])
         }
@@ -757,5 +801,48 @@ extension RelayDaemonService: URLSessionWebSocketDelegate {
             ? "agent_retryable_absence"
             : "websocket_closed"
         handleDisconnected(reason: "\(reasonPrefix)_\(rawCode)", forTask: webSocketTask)
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        guard let wsTask = task as? URLSessionWebSocketTask else { return }
+        let isCurrent = stateLock.withLock { self.task === wsTask }
+        guard isCurrent else { return }
+
+        if let httpResponse = task.response as? HTTPURLResponse, httpResponse.statusCode >= 400 {
+            let status = httpResponse.statusCode
+            let message: String
+            switch status {
+            case 401:
+                message = "Relay 需要有效的一次性注册码（HTTP 401），请在「设置 → 连接」填入新注册码后重连"
+            case 403:
+                message = "Relay 拒绝注册码或设备身份不匹配（HTTP 403），请核对注册码或先在 Relay 重置设备绑定"
+            case 409:
+                message = "一次性注册码已被使用（HTTP 409），请签发新注册码后重试"
+            default:
+                message = "Relay 握手被拒绝（HTTP \(status)）"
+            }
+            stateLock.withLock {
+                self.lastHttpStatus = status
+                self.lastError = message
+                if status == 401 || status == 403 || status == 409 {
+                    // 清除已失效/被拒的注册码，避免退避重连时反复重放触发安全告警。
+                    self.pendingEnrollmentCode = nil
+                }
+            }
+            Logger.warn("RelayDaemon", "websocket handshake rejected", data: ["httpStatus": String(status)])
+            handleDisconnected(reason: "http_\(status)", forTask: wsTask)
+            return
+        }
+
+        if let error {
+            stateLock.withLock {
+                self.lastError = error.localizedDescription
+            }
+            handleDisconnected(reason: "task_failed", forTask: wsTask)
+        }
     }
 }

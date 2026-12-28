@@ -74,6 +74,7 @@ struct GalleryControlCenterView: View {
 
     // 远程连接保存反馈
     @State private var connectionSaveBanner: (ok: Bool, text: String)?
+    @State private var relayURLDraft: String = ""
     @State private var enrollmentCodeInput: String = ""
     @FocusState private var relayURLFocused: Bool
     @FocusState private var enrollmentCodeFocused: Bool
@@ -137,11 +138,9 @@ struct GalleryControlCenterView: View {
         return error
     }
 
-    private var relayURLInputBinding: Binding<String> {
-        Binding(
-            get: { config.draft.isPlaceholderRelayURL ? "" : config.draft.relayURL },
-            set: { config.draft.relayURL = $0 }
-        )
+    private func syncRelayURLDraftFromConfig() {
+        let raw = config.draft.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        relayURLDraft = (raw.lowercased() == "https://example.com") ? "" : raw
     }
 
     private var isSavingConnection: Bool {
@@ -221,6 +220,7 @@ struct GalleryControlCenterView: View {
         }
         .onAppear {
             consumePendingSettingsTab()
+            syncRelayURLDraftFromConfig()
             refreshCameraState()
         }
         .onChange(of: router.pendingSettingsTab) { _ in
@@ -232,6 +232,14 @@ struct GalleryControlCenterView: View {
             }
         }
         .onChange(of: config.draft.relayURL) { _ in
+            if !relayURLFocused {
+                syncRelayURLDraftFromConfig()
+            }
+            if connectionSaveBanner != nil {
+                connectionSaveBanner = nil
+            }
+        }
+        .onChange(of: relayURLDraft) { _ in
             if connectionSaveBanner != nil {
                 connectionSaveBanner = nil
             }
@@ -959,7 +967,7 @@ struct GalleryControlCenterView: View {
 
                 VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
                     HStack(spacing: DesignMetrics.Spacing.s3) {
-                        TextField("https://relay.cicada.app", text: relayURLInputBinding)
+                        TextField("https://relay.cicada.app", text: $relayURLDraft)
                             .textFieldStyle(.plain)
                             .font(CicadaTypography.code)
                             .foregroundStyle(inkPrimary)
@@ -984,10 +992,12 @@ struct GalleryControlCenterView: View {
                         Button {
                             guard !isSavingConnection else { return }
                             Task {
+                                config.draft.relayURL = relayURLDraft
                                 let code = enrollmentCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
                                 await appModel.config.saveConnection(enrollmentCode: code.isEmpty ? nil : code)
                                 switch appModel.config.connectionSaveState {
                                 case .ok:
+                                    syncRelayURLDraftFromConfig()
                                     enrollmentCodeInput = ""
                                     let message = appModel.config.draft.isPlaceholderRelayURL
                                         ? "已关闭远程转发，仅使用同网直连"
@@ -1049,12 +1059,25 @@ struct GalleryControlCenterView: View {
                     HStack {
                         HStack(spacing: DesignMetrics.Spacing.s2) {
                             Circle()
-                                .fill(relayConnected ? CicadaPalette.jadeAccent(isDark: isDark) : inkTertiary)
+                                .fill(
+                                    relayConnected
+                                        ? CicadaPalette.jadeAccent(isDark: isDark)
+                                        : (localInstrument.relayLastError != nil ? CicadaPalette.crimsonAccent(isDark: isDark) : inkTertiary)
+                                )
                                 .frame(width: 7, height: 7)
                                 .shadow(color: relayConnected ? CicadaPalette.jadeBright.opacity(0.60) : .clear, radius: 4)
-                            Text(relayConnected ? "远程通道正常，随时可连" : "未连接远程服务（仅使用同网直连）")
-                                .font(CicadaTypography.caption)
-                                .foregroundStyle(inkSecondary)
+                            Text(
+                                relayConnected
+                                    ? "远程通道正常，随时可连"
+                                    : (localInstrument.relayLastError ?? "未连接远程服务（仅使用同网直连）")
+                            )
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(
+                                !relayConnected && localInstrument.relayLastError != nil
+                                    ? CicadaPalette.crimsonAccent(isDark: isDark)
+                                    : inkSecondary
+                            )
+                            .lineLimit(2)
                         }
                         Spacer()
                         Text(relayLatencyLabel)
@@ -1640,49 +1663,51 @@ struct GalleryControlCenterView: View {
                             .strokeBorder(hairline, lineWidth: 1)
                     )
 
-                    // SleepHold 状态指标与一键修复
-                    if !appModel.sleepHold.cells.isEmpty {
-                        SleepHoldCells(model: appModel.sleepHold)
-                    }
+                    // SleepHold 状态指标与一键修复（仅笔记本需要合盖防休眠守护，台式机隐藏）
+                    if !hardware.isDesktop {
+                        if !appModel.sleepHold.cells.isEmpty {
+                            SleepHoldCells(model: appModel.sleepHold)
+                        }
 
-                    if let diag = appModel.sleepHold.diagnostic {
-                        DiagnosticStrip(diag: diag)
-                    }
+                        if let diag = appModel.sleepHold.diagnostic {
+                            DiagnosticStrip(diag: diag)
+                        }
 
-                    if let recoveryAction = appModel.sleepHold.recoveryAction {
-                        HStack(spacing: DesignMetrics.Spacing.s3) {
-                            Text(recoveryAction == .install ? "合盖唤醒服务未开启" : "合盖唤醒服务暂未响应")
-                                .font(CicadaTypography.caption)
-                                .foregroundStyle(inkSecondary)
-                            Spacer()
-                            if let launchSleepHoldInstaller {
-                                Button {
-                                    Task {
-                                        let outcome = await Task.detached(priority: .userInitiated) {
-                                            launchSleepHoldInstaller()
-                                        }.value
-                                        switch outcome {
-                                        case .enabled:
-                                            await appModel.sleepHold.refresh()
-                                            appModel.localInstrument.toastMessage = "已开启唤醒服务"
-                                        case .requiresApproval:
-                                            appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-                                        case .failed:
-                                            openSetupGuide?()
+                        if let recoveryAction = appModel.sleepHold.recoveryAction {
+                            HStack(spacing: DesignMetrics.Spacing.s3) {
+                                Text(recoveryAction == .install ? "合盖唤醒服务未开启" : "合盖唤醒服务暂未响应")
+                                    .font(CicadaTypography.caption)
+                                    .foregroundStyle(inkSecondary)
+                                Spacer()
+                                if let launchSleepHoldInstaller {
+                                    Button {
+                                        Task {
+                                            let outcome = await Task.detached(priority: .userInitiated) {
+                                                launchSleepHoldInstaller()
+                                            }.value
+                                            switch outcome {
+                                            case .enabled:
+                                                await appModel.sleepHold.refresh()
+                                                appModel.localInstrument.toastMessage = "已开启唤醒服务"
+                                            case .requiresApproval:
+                                                appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
+                                            case .failed:
+                                                openSetupGuide?()
+                                            }
                                         }
+                                    } label: {
+                                        Text("一键开启").padding(.horizontal, DesignMetrics.Spacing.s3)
                                     }
-                                } label: {
-                                    Text("一键开启").padding(.horizontal, DesignMetrics.Spacing.s3)
+                                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 30))
+                                } else if let copyTextToPasteboard {
+                                    Button {
+                                        copyTextToPasteboard(sleepHoldInstallCommand)
+                                        appModel.localInstrument.toastMessage = "已复制安装命令"
+                                    } label: {
+                                        Text("复制命令").padding(.horizontal, DesignMetrics.Spacing.s3)
+                                    }
+                                    .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
                                 }
-                                .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 30))
-                            } else if let copyTextToPasteboard {
-                                Button {
-                                    copyTextToPasteboard(sleepHoldInstallCommand)
-                                    appModel.localInstrument.toastMessage = "已复制安装命令"
-                                } label: {
-                                    Text("复制命令").padding(.horizontal, DesignMetrics.Spacing.s3)
-                                }
-                                .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
                             }
                         }
                     }

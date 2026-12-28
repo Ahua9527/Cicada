@@ -86,7 +86,10 @@ public enum AwayProtectionMode: String, CaseIterable, Identifiable, Sendable {
 
 private struct DaemonRuntimeFileSnapshot: Decodable {
     let connectionState: String?
+    let updatedAt: Int64?
     let lastRttMs: Int?
+    let lastHttpStatus: Int?
+    let lastError: String?
     let publicKeyFingerprint: String?
 }
 
@@ -121,6 +124,8 @@ public final class LocalInstrumentModel: ObservableObject {
     /// 来自 daemon-runtime 的真实 Relay 连接状态与实测 RTT。
     @Published public private(set) var daemonConnectionState: String = "idle"
     @Published public private(set) var relayRttMs: Int?
+    /// 最近一次 Relay 握手或连接错误（如 HTTP 401/403/409 注册码失效提示）。
+    @Published public private(set) var relayLastError: String?
     /// 最近 12 次真实测得的 Relay RTT 历史（毫秒），供转发页曲线展示。
     @Published public private(set) var rttHistory: [Int] = []
     /// LAN 直连监听端口（若 Bonjour 服务正在运行）。
@@ -147,6 +152,8 @@ public final class LocalInstrumentModel: ObservableObject {
     private let cachedHostName: String = Host.current().localizedName ?? "Mac"
     private var isRefreshingHost = false
     private var lastSyncedPolicyLeaseMinutes: Int?
+    private var policyMutationGeneration: UInt64 = 0
+    private var lastObservedDaemonStateUpdatedAt: Int64?
 
     public init(
         pairingCode: String? = nil,
@@ -194,7 +201,9 @@ public final class LocalInstrumentModel: ObservableObject {
         let fullFingerprint: String?
         let shortFingerprint: String?
         let connectionState: String?
+        let daemonStateUpdatedAt: Int64?
         let lastRttMs: Int?
+        let lastError: String?
         let policy: LocalPolicy?
         let localControlPort: UInt16?
         let grants: [AuthorizedClientRecord]?
@@ -224,6 +233,8 @@ public final class LocalInstrumentModel: ObservableObject {
         let policyStore = self.policyStore
         let grantStore = self.grantStore
 
+        let startPolicyGeneration = policyMutationGeneration
+
         let snapshot = await Task.detached(priority: .utility) { () -> HostRefreshSnapshot in
             var fullFp: String?
             var shortFp: String?
@@ -235,13 +246,17 @@ public final class LocalInstrumentModel: ObservableObject {
             }
 
             var connState: String?
+            var stateUpdatedAt: Int64?
             var rttMs: Int?
+            var lastErr: String?
             if let daemonStatePath,
                let data = try? Data(contentsOf: URL(fileURLWithPath: daemonStatePath)),
                let runtime = try? JSONDecoder().decode(DaemonRuntimeFileSnapshot.self, from: data)
             {
                 connState = runtime.connectionState ?? "idle"
+                stateUpdatedAt = runtime.updatedAt
                 rttMs = runtime.lastRttMs
+                lastErr = runtime.lastError
                 if fullFp == nil, let fp = runtime.publicKeyFingerprint, fp.count >= 8 {
                     fullFp = fp
                     shortFp = "\(fp.prefix(4))…\(fp.suffix(4))"
@@ -311,7 +326,9 @@ public final class LocalInstrumentModel: ObservableObject {
                 fullFingerprint: fullFp,
                 shortFingerprint: shortFp,
                 connectionState: connState,
+                daemonStateUpdatedAt: stateUpdatedAt,
                 lastRttMs: rttMs,
+                lastError: lastErr,
                 policy: policy,
                 localControlPort: responded ? port : nil,
                 grants: grants,
@@ -328,17 +345,28 @@ public final class LocalInstrumentModel: ObservableObject {
             fullPublicKeyFingerprint = fullFp
             publicKeyFingerprint = shortFp
         }
-        if let connState = snapshot.connectionState {
+        if daemonClient != nil && !snapshot.daemonReachable {
+            // 守护进程离线时绝不凭磁盘旧 daemon.state.json 伪报「远程已连接」。
+            daemonConnectionState = "disconnected"
+            relayRttMs = nil
+            relayLastError = nil
+        } else if let connState = snapshot.connectionState {
             daemonConnectionState = connState
             relayRttMs = snapshot.lastRttMs
-            if connState == "connected", let rtt = snapshot.lastRttMs, rtt > 0 {
+            relayLastError = (connState == "connected") ? nil : snapshot.lastError
+            if connState == "connected",
+               let rtt = snapshot.lastRttMs,
+               rtt > 0,
+               snapshot.daemonStateUpdatedAt == nil || snapshot.daemonStateUpdatedAt != lastObservedDaemonStateUpdatedAt
+            {
+                lastObservedDaemonStateUpdatedAt = snapshot.daemonStateUpdatedAt
                 rttHistory.append(rtt)
                 if rttHistory.count > 12 {
                     rttHistory.removeFirst(rttHistory.count - 12)
                 }
             }
         }
-        if let policy = snapshot.policy {
+        if let policy = snapshot.policy, policyMutationGeneration == startPolicyGeneration {
             applyPolicy(policy)
         }
         if let grants = snapshot.grants {
@@ -379,6 +407,7 @@ public final class LocalInstrumentModel: ObservableObject {
 
     /// 将当前界面开关与租约时长持久化到 `LocalPolicyStore` 并异步同步通知 daemon（启停 Bonjour 与租约策略）。
     public func persistLocalPolicy() {
+        policyMutationGeneration &+= 1
         let policy = LocalPolicy(
             bonjourEnabled: bonjourEnabled,
             defaultLeaseMinutes: leaseMinutes,
@@ -725,9 +754,22 @@ public final class LocalInstrumentModel: ObservableObject {
             )
             guard result == 0 else { continue }
             let ip = String(cString: hostBuffer)
-            guard !ip.hasPrefix("127."), !ip.hasPrefix("169.254.") else { continue }
+            guard !ip.hasPrefix("127."),
+                  !ip.hasPrefix("169.254."),
+                  !ip.hasPrefix("198.18."),
+                  !ip.hasPrefix("198.19.")
+            else { continue }
 
             let name = String(cString: current.pointee.ifa_name)
+            if name.hasPrefix("bridge")
+                || name.hasPrefix("vmenet")
+                || name.hasPrefix("anpi")
+                || name.hasPrefix("awdl")
+                || name.hasPrefix("llw")
+                || name.hasPrefix("ap")
+            {
+                continue
+            }
             let priority: Int
             if name == "en0" { priority = 0 }
             else if name == "en1" { priority = 1 }

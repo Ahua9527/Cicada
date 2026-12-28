@@ -106,12 +106,15 @@ final class NotchNotificationWindowController: NSWindowController {
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak vm] status in
-                guard let self, let vm, let window = self.window, let screen = self.screen else { return }
+                guard let self, let vm, let window = self.window else { return }
+                let resolvedScreen = self.screen ?? window.screen ?? NSScreen.main
                 self.shrinkWorkItem?.cancel()
                 self.shrinkWorkItem = nil
 
                 switch status {
                 case .opened:
+                    guard let screen = resolvedScreen else { return }
+                    self.screen = screen
                     let frame = Self.openedFrame(screenFrame: screen.frame, openedSize: vm.openedSize)
                     if window.frame != frame {
                         window.setFrame(frame, display: false)
@@ -119,12 +122,14 @@ final class NotchNotificationWindowController: NSWindowController {
                     window.ignoresMouseEvents = false
                     window.orderFrontRegardless()
                 case .closed:
+                    // 关闭瞬间立即透传鼠标事件，避免 0.7s 收起动画期间在屏幕顶部中央拦截菜单栏或浏览器标签点击。
+                    window.ignoresMouseEvents = true
                     let item = DispatchWorkItem { [weak self, weak vm] in
                         guard let self,
                               let vm,
                               vm.status == .closed,
                               let window = self.window,
-                              let screen = self.screen
+                              let screen = self.screen ?? window.screen ?? NSScreen.main
                         else {
                             return
                         }

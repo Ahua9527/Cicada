@@ -123,7 +123,10 @@ public enum ControlTransportError: Error, Equatable {
             return "电脑当前离线，请唤醒后再试"
         case .commandTimeout:
             return "电脑响应超时，请确认电脑在线后重试"
-        case .networkFailure:
+        case .networkFailure(let detail):
+            if detail.contains("时钟") {
+                return detail
+            }
             return "网络连接异常，请稍后重试"
         case .invalidResponse:
             return "电脑返回数据异常，请重试"
@@ -240,10 +243,15 @@ public struct HTTPControlTransport: ControlTransporting {
             if httpResponse.statusCode == 503 {
                 return .failure(.agentUnavailable)
             }
-            if httpResponse.statusCode == 504 {
+            if httpResponse.statusCode == 504 || httpResponse.statusCode == 408 {
                 return .failure(.commandTimeout)
             }
             if httpResponse.statusCode == 401 {
+                if let decodedErr = try? JSONDecoder().decode(ControlCommandResponse.self, from: data),
+                   decodedErr.code == "signature_expired"
+                {
+                    return .failure(.networkFailure("手机与电脑时钟偏差过大，请校准系统时间后重试"))
+                }
                 return .failure(.unauthorizedDevice)
             }
             if httpResponse.statusCode == 403 {
@@ -265,6 +273,10 @@ public struct HTTPControlTransport: ControlTransporting {
             return .success(decoded)
         } catch let error as ControlTransportError {
             return .failure(error)
+        } catch let urlError as URLError where urlError.code == .timedOut {
+            return .failure(.commandTimeout)
+        } catch is DecodingError {
+            return .failure(.invalidResponse)
         } catch {
             return .failure(.networkFailure(error.localizedDescription))
         }
@@ -386,34 +398,39 @@ public final class CicadaControlClient: @unchecked Sendable {
                 route = fallbackRoute
                 transport = fallbackTransport
                 result = await transport.send(command, endpoint: route.endpoint, grant: grant)
+                if case .failure = result {
+                    failoverExhausted = true
+                }
             } else {
                 failoverExhausted = true
             }
         }
         switch result {
         case let .success(response):
-            directory.update(deviceId: device.deviceId) { record in
-                record.isOnline = true
-                record.authorizationExpired = false
-                record.activeRoute = route.channel
-                record.latencyMs = response.latencyMs ?? route.latencyMs
-                record.lastSeenAt = Date()
-                if command.command == "status", let data = response.data {
-                    if let awayRaw = data["away_mode"], let mode = ProtectionVisualMode(rawValue: awayRaw) {
-                        record.protectionMode = mode
-                    }
-                    if let themeRaw = data["shield_theme"], let theme = ShieldMaterialTheme(rawValue: themeRaw) {
-                        record.shieldTheme = theme
-                    }
-                    if let lidRaw = data["lid_guard_active"] {
-                        record.lidCloseGuardEnabled = (lidRaw == "true")
-                    }
-                    if let sentryRaw = data["sentry_state"] {
-                        record.sentryArmed = (sentryRaw == "running" || sentryRaw == "warning")
-                        record.sentryAlarming = (sentryRaw == "warning")
-                    }
-                    if let remSecRaw = data["lease_remaining_sec"], let remSec = Int(remSecRaw) {
-                        record.leaseMinutes = remSec > 0 ? max(1, Int(ceil(Double(remSec) / 60.0))) : 0
+            if response.ok {
+                directory.update(deviceId: device.deviceId) { record in
+                    record.isOnline = true
+                    record.authorizationExpired = false
+                    record.activeRoute = route.channel
+                    record.latencyMs = response.latencyMs ?? route.latencyMs
+                    record.lastSeenAt = Date()
+                    if command.command == "status", let data = response.data {
+                        if let awayRaw = data["away_mode"], let mode = ProtectionVisualMode(rawValue: awayRaw) {
+                            record.protectionMode = mode
+                        }
+                        if let themeRaw = data["shield_theme"], let theme = ShieldMaterialTheme(rawValue: themeRaw) {
+                            record.shieldTheme = theme
+                        }
+                        if let lidRaw = data["lid_guard_active"] {
+                            record.lidCloseGuardEnabled = (lidRaw == "true")
+                        }
+                        if let sentryRaw = data["sentry_state"] {
+                            record.sentryArmed = (sentryRaw == "running" || sentryRaw == "warning")
+                            record.sentryAlarming = (sentryRaw == "warning")
+                        }
+                        if let remSecRaw = data["lease_remaining_sec"], let remSec = Int(remSecRaw) {
+                            record.leaseMinutes = remSec > 0 ? max(1, Int(ceil(Double(remSec) / 60.0))) : 0
+                        }
                     }
                 }
             }

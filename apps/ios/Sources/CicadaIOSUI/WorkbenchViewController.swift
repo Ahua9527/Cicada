@@ -21,6 +21,11 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private let heroDeviceNameLabel = UILabel()
     private let heroSubtitlePill = UILabel()
 
+    // Active Sentry Alarm Banner (Home Screen Disarm CTA)
+    private let alarmBannerControl = UIControl()
+    private let alarmBannerTitleLabel = UILabel()
+    private let alarmBannerSubtitleLabel = UILabel()
+
     // Lease & Protection Controls
     private let leaseValueLabel = UILabel()
     private let leaseMinutesBadge = UILabel()
@@ -52,6 +57,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private var backgroundObserver: NSObjectProtocol?
     private var showingLockConfirmation = false
     private var statusSyncTask: Task<Void, Never>?
+    private var alarmPollTimer: Timer?
     private var mutationEpoch: UInt64 = 0
 
     public init(client: CicadaControlClient, pairingManager: PairingManager) {
@@ -61,6 +67,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     deinit {
+        alarmPollTimer?.invalidate()
         bonjourBrowser?.stop()
         if let foregroundObserver {
             NotificationCenter.default.removeObserver(foregroundObserver)
@@ -96,6 +103,8 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.alarmPollTimer?.invalidate()
+            self?.alarmPollTimer = nil
             self?.bonjourBrowser?.stop()
             self?.bonjourBrowser = nil
         }
@@ -142,6 +151,26 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         navigationController?.setNavigationBarHidden(true, animated: animated)
         reloadFromDirectory()
         syncActiveDeviceStatusSilently()
+    }
+
+    public override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        alarmPollTimer?.invalidate()
+        alarmPollTimer = nil
+    }
+
+    private func updateAlarmPollTimer() {
+        let shouldPoll = client.directory.activeDevice.map { $0.sentryArmed || $0.sentryAlarming } ?? false
+        if shouldPoll {
+            if alarmPollTimer == nil {
+                alarmPollTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+                    self?.syncActiveDeviceStatusSilently()
+                }
+            }
+        } else {
+            alarmPollTimer?.invalidate()
+            alarmPollTimer = nil
+        }
     }
 
     private func buildHierarchy() {
@@ -211,6 +240,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
         let headerRow = makeHeaderRow()
         let heroStage = makeHeroStage()
+        let alarmBanner = makeAlarmBanner()
         let leaseCard = makeLeaseControlCard()
         let protectionSection = makeProtectionSection()
         let fleetSection = makeFleetSection()
@@ -218,7 +248,9 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         contentStack.addArrangedSubview(headerRow)
         contentStack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: headerRow)
         contentStack.addArrangedSubview(heroStage)
-        contentStack.setCustomSpacing(GalleryMetrics.Spacing.s5, after: heroStage)
+        contentStack.setCustomSpacing(GalleryMetrics.Spacing.s4, after: heroStage)
+        contentStack.addArrangedSubview(alarmBanner)
+        contentStack.setCustomSpacing(GalleryMetrics.Spacing.s4, after: alarmBanner)
         contentStack.addArrangedSubview(leaseCard)
         contentStack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: leaseCard)
         contentStack.addArrangedSubview(protectionSection)
@@ -353,6 +385,98 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         return heroContainer
     }
 
+    private func makeAlarmBanner() -> UIView {
+        alarmBannerControl.isHidden = true
+        alarmBannerControl.backgroundColor = UIColor(red: 0.72, green: 0.11, blue: 0.14, alpha: 1)
+        alarmBannerControl.layer.cornerRadius = GalleryMetrics.Radius.lg
+        alarmBannerControl.layer.cornerCurve = .continuous
+        alarmBannerControl.isAccessibilityElement = true
+        alarmBannerControl.accessibilityTraits = .button
+        alarmBannerControl.accessibilityLabel = "离席异常告警中，点击解除告警"
+
+        let icon = UIImageView(
+            image: UIImage(
+                systemName: "bell.and.waves.left.and.right.fill",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+            )
+        )
+        icon.tintColor = .white
+        icon.contentMode = .scaleAspectFit
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+
+        alarmBannerTitleLabel.text = "检测到离席异常告警"
+        alarmBannerTitleLabel.font = GalleryTypography.cardTitle
+        alarmBannerTitleLabel.adjustsFontForContentSizeCategory = true
+        alarmBannerTitleLabel.textColor = .white
+
+        alarmBannerSubtitleLabel.text = "点击此处远程静音并解除当前告警"
+        alarmBannerSubtitleLabel.font = GalleryTypography.caption
+        alarmBannerSubtitleLabel.adjustsFontForContentSizeCategory = true
+        alarmBannerSubtitleLabel.textColor = UIColor.white.withAlphaComponent(0.88)
+        alarmBannerSubtitleLabel.numberOfLines = 0
+
+        let textCol = UIStackView(arrangedSubviews: [alarmBannerTitleLabel, alarmBannerSubtitleLabel])
+        textCol.axis = .vertical
+        textCol.spacing = 2
+
+        let ctaPill = UILabel()
+        ctaPill.text = "解除"
+        ctaPill.font = GalleryTypography.tabularCaption
+        ctaPill.textColor = UIColor(red: 0.72, green: 0.11, blue: 0.14, alpha: 1)
+        ctaPill.backgroundColor = .white
+        ctaPill.textAlignment = .center
+        ctaPill.layer.cornerRadius = 14
+        ctaPill.clipsToBounds = true
+        ctaPill.translatesAutoresizingMaskIntoConstraints = false
+        ctaPill.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        ctaPill.heightAnchor.constraint(equalToConstant: 28).isActive = true
+
+        let row = UIStackView(arrangedSubviews: [icon, textCol, ctaPill])
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = GalleryMetrics.Spacing.s3
+        row.isUserInteractionEnabled = false
+        row.translatesAutoresizingMaskIntoConstraints = false
+        alarmBannerControl.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: alarmBannerControl.topAnchor, constant: 14),
+            row.leadingAnchor.constraint(equalTo: alarmBannerControl.leadingAnchor, constant: 16),
+            row.trailingAnchor.constraint(equalTo: alarmBannerControl.trailingAnchor, constant: -16),
+            row.bottomAnchor.constraint(equalTo: alarmBannerControl.bottomAnchor, constant: -14),
+        ])
+
+        GalleryStyle.attachTactileFeedback(to: alarmBannerControl, pressedScale: 0.97, hapticStyle: .heavy)
+        alarmBannerControl.addTarget(self, action: #selector(confirmDisarmActiveAlarm), for: .touchUpInside)
+        return alarmBannerControl
+    }
+
+    @objc private func confirmDisarmActiveAlarm() {
+        guard let device = client.directory.activeDevice else { return }
+        let alert = UIAlertController(
+            title: "解除离席告警",
+            message: "确认已排查「\(device.displayName)」现场情况，远程静音并解除当前告警吗？",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "解除告警", style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            let previousAlarming = device.sentryAlarming
+            self.client.directory.update(deviceId: device.deviceId) { $0.sentryAlarming = false }
+            self.reloadFromDirectory()
+            self.dispatchCommand(
+                "sentry_unlock",
+                isHighRisk: true,
+                onSuccess: { [weak self] in
+                    self?.client.directory.update(deviceId: device.deviceId) { $0.sentryAlarming = false }
+                },
+                rollback: { [weak self] in
+                    self?.client.directory.update(deviceId: device.deviceId) { $0.sentryAlarming = previousAlarming }
+                }
+            )
+        })
+        present(alert, animated: true)
+    }
+
     private func makeLeaseControlCard() -> UIView {
         let card = UIView()
         GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.xl)
@@ -476,7 +600,30 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     @objc private func heroTapped() {
         if let active = client.directory.activeDevice {
             if active.authorizationExpired {
-                presentPairingSheet()
+                let sheet = UIAlertController(
+                    title: active.displayName,
+                    message: "这台电脑的连接授权已失效，你可以重新扫码配对或从列表移除。",
+                    preferredStyle: .actionSheet
+                )
+                sheet.addAction(UIAlertAction(title: "重新扫码配对", style: .default) { [weak self] _ in
+                    self?.presentPairingSheet()
+                })
+                sheet.addAction(UIAlertAction(title: "移除这台电脑", style: .destructive) { [weak self] _ in
+                    guard let self else { return }
+                    do {
+                        self.client.routeSelector.invalidateStickyRoute(deviceId: active.deviceId)
+                        try self.pairingManager.revokeDevice(deviceId: active.deviceId)
+                        self.reloadFromDirectory()
+                    } catch {
+                        self.showToast("移除设备失败，请重试", isError: true)
+                    }
+                })
+                sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+                if let popover = sheet.popoverPresentationController {
+                    popover.sourceView = heroContainer
+                    popover.sourceRect = heroContainer.bounds
+                }
+                present(sheet, animated: true)
             } else {
                 openActiveDeviceDetail()
             }
@@ -517,19 +664,29 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         if let active {
             heroImageView.image = HardwareCutoutLoader.image(for: active.formFactor)
             heroDeviceNameLabel.text = active.displayName
+            alarmBannerControl.isHidden = !active.sentryAlarming
             let statusText: String
             if active.authorizationExpired {
                 statusText = "授权已失效 · 点击重新配对"
+                heroSubtitlePill.textColor = GalleryPalette.crimson
+            } else if active.sentryAlarming {
+                statusText = "异常告警中 · 请立即处理"
+                heroSubtitlePill.textColor = GalleryPalette.crimson
             } else if active.isOnline {
-                statusText = "在线 · \(active.protectionMode.label)"
+                statusText = active.sentryArmed ? "在线 · 离席守护中" : "在线 · \(active.protectionMode.label)"
+                heroSubtitlePill.textColor = GalleryPalette.inkSecondary
             } else {
                 statusText = "电脑离线"
+                heroSubtitlePill.textColor = GalleryPalette.inkSecondary
             }
             heroSubtitlePill.text = "\(active.formFactor.displayLabel) · \(statusText)"
 
             var config = routeBadgeButton.configuration
             if active.authorizationExpired {
                 config?.title = "● 需重新配对"
+                config?.baseForegroundColor = GalleryPalette.crimson
+            } else if active.sentryAlarming {
+                config?.title = "● 告警中"
                 config?.baseForegroundColor = GalleryPalette.crimson
             } else if active.isOnline {
                 let msSuffix = active.latencyMs.map { " \($0)ms" } ?? ""
@@ -553,6 +710,8 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             protectionSegment.setSelectedIndex(modeIdx, animated: false)
             slideToLockView.isHidden = !showingLockConfirmation
         } else {
+            alarmBannerControl.isHidden = true
+            heroSubtitlePill.textColor = GalleryPalette.inkSecondary
             showingLockConfirmation = false
             let symbolConfig = UIImage.SymbolConfiguration(pointSize: 78, weight: .ultraLight)
             heroImageView.image = UIImage(systemName: "macbook", withConfiguration: symbolConfig)
@@ -570,6 +729,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         }
 
         rebuildFleetGrid()
+        updateAlarmPollTimer()
     }
 
     private func rebuildFleetGrid() {
@@ -650,7 +810,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         ])
 
         let dot = UIView()
-        let dotColor: UIColor = device.authorizationExpired
+        let dotColor: UIColor = (device.authorizationExpired || device.sentryAlarming)
             ? GalleryPalette.crimson
             : (device.isOnline ? GalleryPalette.jadeBright : GalleryPalette.amber)
         dot.backgroundColor = dotColor
@@ -677,8 +837,13 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         if device.authorizationExpired {
             meta.text = "需重新扫码配对"
             meta.textColor = GalleryPalette.crimson
+        } else if device.sentryAlarming {
+            meta.text = "离席告警中"
+            meta.textColor = GalleryPalette.crimson
         } else if device.isOnline {
-            meta.text = "\(device.activeRoute.label) · \(device.protectionMode.label)"
+            meta.text = device.sentryArmed
+                ? "\(device.activeRoute.label) · 守护中"
+                : "\(device.activeRoute.label) · \(device.protectionMode.label)"
             meta.textColor = GalleryPalette.inkSecondary
         } else {
             meta.text = "电脑离线"
@@ -778,10 +943,16 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 self.slideToLockView.isHidden = true
                 self.contentStack.layoutIfNeeded()
             }
-            client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .privacyShield }
-            dispatchCommand("privacy_shield_enable", params: ["theme": device.shieldTheme.rawValue]) { [weak self] in
-                self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = actualMode }
+            if actualMode == .systemLock {
+                let lockIdx = ProtectionVisualMode.allCases.firstIndex(of: .systemLock) ?? 2
+                protectionSegment.setSelectedIndex(lockIdx, animated: true)
+                showToast("电脑处于系统锁屏状态，需先在电脑端解锁后再开启幕帘", isError: false)
+                return
             }
+            client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .privacyShield }
+            dispatchCommand("privacy_shield_enable", params: ["theme": device.shieldTheme.rawValue], rollback: { [weak self] in
+                self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = actualMode }
+            })
         case .systemLock:
             // 仅展开滑动锁屏确认条，绝不提前改写设备真实保护状态（避免未滑动就显示「已锁屏」或切回常亮漏发解除幕帘）。
             showingLockConfirmation = true
@@ -801,6 +972,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     ) {
         guard let device = client.directory.activeDevice else { return }
         mutationEpoch &+= 1
+        let commandEpoch = mutationEpoch
         statusSyncTask?.cancel()
         let targetDeviceId = device.deviceId
         let request = ControlCommandRequest(deviceId: targetDeviceId, command: command, params: params)
@@ -809,21 +981,28 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             let result = await self.client.execute(request, isHighRisk: isHighRisk)
             await MainActor.run {
                 let isStillActive = (self.client.directory.activeDevice?.deviceId == targetDeviceId)
+                let isLatestMutation = (self.mutationEpoch == commandEpoch)
                 switch result {
                 case let .success(output):
                     if output.response.ok {
-                        onSuccess?()
+                        if isLatestMutation {
+                            onSuccess?()
+                        }
                         if isStillActive, let msg = output.response.message, !msg.isEmpty {
                             self.showToast(msg, isError: false)
                         }
                     } else {
-                        rollback?()
+                        if isLatestMutation {
+                            rollback?()
+                        }
                         if isStillActive {
                             self.showToast(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
                         }
                     }
                 case let .failure(error):
-                    rollback?()
+                    if isLatestMutation {
+                        rollback?()
+                    }
                     if isStillActive {
                         self.showToast(Self.describe(error), isError: true)
                     }
@@ -894,11 +1073,15 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     public func presentPairingSheet(prefilledURI: String? = nil) {
+        // 暂停主界面的后台 Bonjour 浏览器，避免与配对雷达页双 NWBrowser 竞争清理共享 discovered 列表。
+        bonjourBrowser?.stop()
+        bonjourBrowser = nil
         let sheet = PairingRadarSheetViewController(
             pairingManager: pairingManager,
             prefilledURI: prefilledURI
         ) { [weak self] in
             self?.client.routeSelector.invalidateAllRoutes()
+            self?.startBonjourEndpointRefresher()
             self?.reloadFromDirectory()
             self?.syncActiveDeviceStatusSilently()
         }
@@ -939,6 +1122,9 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     public func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        if bonjourBrowser == nil {
+            startBonjourEndpointRefresher()
+        }
         reloadFromDirectory()
     }
 }

@@ -67,7 +67,9 @@ export class CicadaRelayApp {
     // CORS middleware placed before size/rate limits so 413/429 responses carry CORS headers.
     if (enableCORS) {
       const allowedOrigins = this.env?.ALLOWED_ORIGINS
-        ? this.env.ALLOWED_ORIGINS.split(',').map(origin => origin.trim())
+        ? this.env.ALLOWED_ORIGINS.split(',')
+            .map(origin => origin.trim())
+            .filter(Boolean)
         : ['http://localhost:3000', 'http://localhost:5173'];
 
       pipeline.use(

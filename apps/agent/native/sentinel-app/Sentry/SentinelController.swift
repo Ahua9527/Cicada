@@ -152,12 +152,13 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
     }
 
     func openMainWindow() -> SentinelCommandResult {
-        // 去重:已有可见控制中心窗口则只置前,不再调 opener 新建
-        // (历史上 openWindow 有 label bridge / MenuBarExtra content 两个环境来源,
-        // 各自首调各建一窗,用户会看到两个控制中心重叠)。
-        if let existing = NSApp.windows.first(where: { Self.isControlCenterWindow($0) && $0.isVisible }) {
+        // 去重:已有可见或最小化的控制中心窗口则直接还原并置前,不再调 opener 新建重复窗口。
+        if let existing = NSApp.windows.first(where: { Self.isControlCenterWindow($0) && ($0.isVisible || $0.isMiniaturized) }) {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
+            }
             existing.makeKeyAndOrderFront(nil)
             return result(ok: true, code: nil, message: "Sentry window focused")
         }

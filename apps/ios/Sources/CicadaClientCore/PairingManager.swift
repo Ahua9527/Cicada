@@ -27,6 +27,40 @@ public struct BonjourDiscoveredDevice: Equatable, Identifiable, Sendable {
     }
 }
 
+/// 统一的 Relay URL 规范化器：
+/// - 接受 `https://host[:port]`、`wss://host[:port]` 或裸主机名 `host[:port]`；
+/// - 统一改写为纯 origin（`https://host[:port]`），剥离 `/health`、`/v1/control/command` 等多余路径与查询串；
+/// - 拒绝非 HTTPS（受 iOS ATS 拦截）与 `example.com` / `*.example.com` 占位域名。
+public enum RelayEndpointNormalizer {
+    public static func normalize(_ raw: String?) -> URL? {
+        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            return nil
+        }
+        let lower = text.lowercased()
+        if lower.hasPrefix("wss://") {
+            text = "https://" + text.dropFirst("wss://".count)
+        } else if !lower.contains("://") {
+            text = "https://" + text
+        }
+        guard let parsed = URLComponents(string: text),
+              parsed.scheme?.lowercased() == "https",
+              let host = parsed.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty
+        else {
+            return nil
+        }
+        let lowerHost = host.lowercased()
+        if lowerHost == "example.com" || lowerHost.hasSuffix(".example.com") {
+            return nil
+        }
+        var origin = URLComponents()
+        origin.scheme = "https"
+        origin.host = host
+        origin.port = parsed.port
+        return origin.url
+    }
+}
+
 /// 扫描 Mac 本机展示的二维码 / 粘贴短码得到的配对凭证载荷。
 public struct PairingPassPayload: Equatable, Sendable {
     public let deviceId: String
@@ -83,13 +117,7 @@ public struct PairingPassPayload: Equatable, Sendable {
 
         let name = items["name"] ?? "Mac"
         let formFactor = items["model"].flatMap(MacFormFactor.init(rawValue:)) ?? .macBookPro
-        let rawRelayURL = items["relay"].flatMap(URL.init(string:))
-        let relayURL: URL?
-        if let candidate = rawRelayURL, let host = candidate.host?.lowercased(), host != "example.com" {
-            relayURL = candidate
-        } else {
-            relayURL = nil
-        }
+        let relayURL = RelayEndpointNormalizer.normalize(items["relay"])
         let lanURL = items["lan"].flatMap(URL.init(string:))
         let vpnURL = items["vpn"].flatMap(URL.init(string:))
 
@@ -408,7 +436,7 @@ public struct LocalHTTPPairingClient: Sendable {
                         scopes: ClientScope.allCases,
                         expiresAt: Date(timeIntervalSince1970: expiresMs / 1000.0)
                     )
-                    let serverRelay = (obj["relay_url"] as? String).flatMap(URL.init(string:))
+                    let serverRelay = RelayEndpointNormalizer.normalize(obj["relay_url"] as? String)
                     let serverModel = (obj["model"] as? String).flatMap(MacFormFactor.init(rawValue:))
                     return .success(PairingConfirmationOutcome(
                         grant: grant,
@@ -418,6 +446,9 @@ public struct LocalHTTPPairingClient: Sendable {
                 }
                 return .failure(.confirmationRejected)
             } catch {
+                if Task.isCancelled {
+                    return .failure(.confirmationRejected)
+                }
                 consecutiveNetworkErrors += 1
                 if consecutiveNetworkErrors >= 3 {
                     return .failure(.networkUnreachable)

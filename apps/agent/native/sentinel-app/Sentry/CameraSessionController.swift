@@ -23,6 +23,9 @@ final class CameraSessionController: NSObject {
     private var recordingCompletion: RecordingCompletion?
     private var pendingRecordingStart: PendingRecordingStart?
     private var isStoppingRecording = false
+    /// 解决 AVFoundation 异步启动窗口竞态：若在 `startRecording` 调用后、`isRecording` 变为 true 前收到 `stop()`，
+    /// 延迟到 `didStartRecordingTo` 回调时立刻停止，避免摄像头指示灯和录屏永不关闭。
+    private var pendingStopAfterStart = false
 
     func startPreview(device: AVCaptureDevice?) {
         guard let device else {
@@ -128,6 +131,7 @@ final class CameraSessionController: NSObject {
         }
 
         recordingCompletion = start.completion
+        pendingStopAfterStart = false
         movieFileOutput.startRecording(to: start.outputURL, recordingDelegate: self)
     }
 
@@ -143,12 +147,20 @@ final class CameraSessionController: NSObject {
         }
 
         guard movieFileOutput.isRecording else {
-            stopSessionIfIdle()
+            if recordingCompletion != nil {
+                pendingStopAfterStart = true
+                isStoppingRecording = true
+                // 同时尝试停止并兜底防止某些异常设备未触发 didStartRecordingTo。
+                movieFileOutput.stopRecording()
+            } else {
+                stopSessionIfIdle()
+            }
             return
         }
 
         guard !isStoppingRecording else { return }
         isStoppingRecording = true
+        pendingStopAfterStart = false
         movieFileOutput.stopRecording()
     }
 
@@ -173,6 +185,7 @@ final class CameraSessionController: NSObject {
     private func clearRecordingState() {
         recordingCompletion = nil
         isStoppingRecording = false
+        pendingStopAfterStart = false
     }
 
     private func stopSessionIfIdle() {
@@ -245,6 +258,19 @@ final class CameraSessionController: NSObject {
 }
 
 extension CameraSessionController: AVCaptureFileOutputRecordingDelegate {
+    func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didStartRecordingTo _: URL,
+        from _: [AVCaptureConnection]
+    ) {
+        enqueueOnCaptureQueue {
+            guard self.pendingStopAfterStart else { return }
+            self.pendingStopAfterStart = false
+            self.isStoppingRecording = true
+            output.stopRecording()
+        }
+    }
+
     func fileOutput(
         _: AVCaptureFileOutput,
         didFinishRecordingTo outputFileURL: URL,

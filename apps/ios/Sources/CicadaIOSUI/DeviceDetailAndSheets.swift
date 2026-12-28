@@ -28,6 +28,8 @@ public final class DeviceDetailViewController: UIViewController {
     private var foregroundObserver: NSObjectProtocol?
     private var isSentryTransitionInFlight = false
     private var isShowingAlarmBanner = false
+    private var statusSyncTask: Task<Void, Never>?
+    private var mutationEpoch: UInt64 = 0
 
     public init(deviceId: String, client: CicadaControlClient, pairingManager: PairingManager? = nil) {
         self.deviceId = deviceId
@@ -70,33 +72,46 @@ public final class DeviceDetailViewController: UIViewController {
     }
 
     private func syncLiveStatusSilently() {
+        statusSyncTask?.cancel()
+        let startEpoch = mutationEpoch
         let req = ControlCommandRequest(deviceId: deviceId, command: "status")
-        Task { [weak self] in
+        statusSyncTask = Task { [weak self] in
             guard let self else { return }
             let result = await self.client.execute(req)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard case let .success(output) = result, output.response.ok, let data = output.response.data else {
-                    return
+                guard self.mutationEpoch == startEpoch else { return }
+                switch result {
+                case let .success(output) where output.response.ok:
+                    if let data = output.response.data {
+                        self.client.directory.update(deviceId: self.deviceId) { record in
+                            record.isOnline = true
+                            record.activeRoute = output.route.channel
+                            record.latencyMs = output.response.latencyMs ?? output.route.latencyMs
+                            if let lid = data["lid_guard_active"] {
+                                record.lidCloseGuardEnabled = (lid == "true")
+                            }
+                            if let sentry = data["sentry_state"] {
+                                record.sentryArmed = (sentry == "running" || sentry == "warning")
+                                record.sentryAlarming = (sentry == "warning")
+                            }
+                            if let rawTheme = data["shield_theme"], let theme = ShieldMaterialTheme(rawValue: rawTheme) {
+                                record.shieldTheme = theme
+                            }
+                            if let mode = data["away_mode"], let parsed = ProtectionVisualMode(rawValue: mode) {
+                                record.protectionMode = parsed
+                            }
+                        }
+                    }
+                    self.syncState()
+                case let .failure(err):
+                    self.syncState()
+                    if err == .unauthorizedDevice {
+                        self.showBanner(err.localizedChineseDescription, isError: true)
+                    }
+                default:
+                    self.syncState()
                 }
-                self.client.directory.update(deviceId: self.deviceId) { record in
-                    record.isOnline = true
-                    record.activeRoute = output.route.channel
-                    record.latencyMs = output.route.latencyMs
-                    if let lid = data["lid_guard_active"] {
-                        record.lidCloseGuardEnabled = (lid == "true")
-                    }
-                    if let sentry = data["sentry_state"] {
-                        record.sentryArmed = (sentry == "running" || sentry == "warning")
-                        record.sentryAlarming = (sentry == "warning")
-                    }
-                    if let rawTheme = data["shield_theme"], let theme = ShieldMaterialTheme(rawValue: rawTheme) {
-                        record.shieldTheme = theme
-                    }
-                    if let mode = data["away_mode"], let parsed = ProtectionVisualMode(rawValue: mode) {
-                        record.protectionMode = parsed
-                    }
-                }
-                self.syncState()
             }
         }
     }
@@ -263,11 +278,21 @@ public final class DeviceDetailViewController: UIViewController {
             self?.themeChanged(index)
         }
         slideToLockView.onConfirmed = { [weak self] in
-            self?.triggerCommand(
+            guard let self else { return }
+            let previousMode = self.client.directory.device(for: self.deviceId)?.protectionMode ?? .awake
+            self.triggerCommand(
                 "lock",
                 isHighRisk: true,
+                onSuccess: { [weak self] in
+                    guard let self else { return }
+                    self.client.directory.update(deviceId: self.deviceId) { $0.protectionMode = .systemLock }
+                },
                 onComplete: { [weak self] in
                     self?.slideToLockView.setPending(false)
+                },
+                rollback: { [weak self] in
+                    guard let self else { return }
+                    self.client.directory.update(deviceId: self.deviceId) { $0.protectionMode = previousMode }
                 }
             )
         }
@@ -369,17 +394,20 @@ public final class DeviceDetailViewController: UIViewController {
             self.client.directory.update(deviceId: self.deviceId) { $0.sentryAlarming = false }
             self.unlockAlarmButton.isHidden = true
             self.isShowingAlarmBanner = false
-            self.triggerCommand("sentry_unlock", isHighRisk: true) { [weak self] in
+            self.triggerCommand("sentry_unlock", isHighRisk: true, rollback: { [weak self] in
                 guard let self else { return }
                 self.client.directory.update(deviceId: self.deviceId) { $0.sentryAlarming = previousAlarming }
                 self.unlockAlarmButton.isHidden = !previousAlarming
                 self.syncState()
-            }
+            })
         })
         present(alert, animated: true)
     }
 
     private func lidGuardChanged(on: Bool) {
+        mutationEpoch &+= 1
+        let commandEpoch = mutationEpoch
+        statusSyncTask?.cancel()
         let device = client.directory.device(for: deviceId)
         let leaseMinutes = max(15, device?.leaseMinutes ?? 120)
         client.directory.update(deviceId: deviceId) { $0.lidCloseGuardEnabled = on }
@@ -392,6 +420,7 @@ public final class DeviceDetailViewController: UIViewController {
             guard let self else { return }
             let result = await self.client.execute(req)
             await MainActor.run {
+                let isLatest = (self.mutationEpoch == commandEpoch)
                 switch result {
                 case let .success(output):
                     if output.response.ok {
@@ -403,13 +432,17 @@ public final class DeviceDetailViewController: UIViewController {
                             self.showBanner(output.response.message ?? "已完成", isError: false)
                         }
                     } else {
-                        self.client.directory.update(deviceId: self.deviceId) { $0.lidCloseGuardEnabled = !on }
-                        self.lidGuardSwitch.setOn(!on, animated: true)
+                        if isLatest {
+                            self.client.directory.update(deviceId: self.deviceId) { $0.lidCloseGuardEnabled = !on }
+                            self.lidGuardSwitch.setOn(!on, animated: true)
+                        }
                         self.showBanner(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
                     }
                 case let .failure(error):
-                    self.client.directory.update(deviceId: self.deviceId) { $0.lidCloseGuardEnabled = !on }
-                    self.lidGuardSwitch.setOn(!on, animated: true)
+                    if isLatest {
+                        self.client.directory.update(deviceId: self.deviceId) { $0.lidCloseGuardEnabled = !on }
+                        self.lidGuardSwitch.setOn(!on, animated: true)
+                    }
                     self.showBanner(error.localizedChineseDescription, isError: true)
                 }
             }
@@ -433,6 +466,8 @@ public final class DeviceDetailViewController: UIViewController {
             })
             alert.addAction(UIAlertAction(title: "关闭守护", style: .destructive) { [weak self] _ in
                 guard let self else { return }
+                self.isSentryTransitionInFlight = true
+                self.sentrySwitch.isUserInteractionEnabled = false
                 let previousAlarming = self.client.directory.device(for: self.deviceId)?.sentryAlarming ?? false
                 self.client.directory.update(deviceId: self.deviceId) {
                     $0.sentryArmed = false
@@ -440,19 +475,29 @@ public final class DeviceDetailViewController: UIViewController {
                 }
                 self.unlockAlarmButton.isHidden = true
                 self.isShowingAlarmBanner = false
-                self.triggerCommand("sentry_stop", isHighRisk: true) { [weak self] in
-                    guard let self else { return }
-                    self.client.directory.update(deviceId: self.deviceId) {
-                        $0.sentryArmed = true
-                        $0.sentryAlarming = previousAlarming
+                self.triggerCommand(
+                    "sentry_stop",
+                    isHighRisk: true,
+                    onComplete: { [weak self] in
+                        self?.isSentryTransitionInFlight = false
+                        self?.sentrySwitch.isUserInteractionEnabled = true
+                    },
+                    rollback: { [weak self] in
+                        guard let self else { return }
+                        self.client.directory.update(deviceId: self.deviceId) {
+                            $0.sentryArmed = true
+                            $0.sentryAlarming = previousAlarming
+                        }
+                        self.sentrySwitch.setOn(true, animated: true)
+                        self.unlockAlarmButton.isHidden = !previousAlarming
                     }
-                    self.sentrySwitch.setOn(true, animated: true)
-                    self.unlockAlarmButton.isHidden = !previousAlarming
-                }
+                )
             })
             present(alert, animated: true)
             return
         }
+        mutationEpoch &+= 1
+        statusSyncTask?.cancel()
         isSentryTransitionInFlight = true
         sentrySwitch.isUserInteractionEnabled = false
         client.directory.update(deviceId: deviceId) { $0.sentryArmed = true }
@@ -468,6 +513,7 @@ public final class DeviceDetailViewController: UIViewController {
                     self?.sentrySwitch.isUserInteractionEnabled = true
                 }
             }
+            var didLockThisStep = false
             if needsLockFirst {
                 let lockRes = await self.client.execute(
                     ControlCommandRequest(deviceId: self.deviceId, command: "lock"),
@@ -489,6 +535,10 @@ public final class DeviceDetailViewController: UIViewController {
                     }
                     return
                 }
+                didLockThisStep = true
+                await MainActor.run {
+                    self.client.directory.update(deviceId: self.deviceId) { $0.protectionMode = .systemLock }
+                }
             }
 
             let armRes = await self.client.execute(
@@ -507,12 +557,14 @@ public final class DeviceDetailViewController: UIViewController {
                     } else {
                         self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = false }
                         self.sentrySwitch.setOn(false, animated: true)
-                        self.showBanner(output.response.error ?? output.response.message ?? "开启离席守护失败", isError: true)
+                        let baseErr = output.response.error ?? output.response.message ?? "开启离席守护失败"
+                        self.showBanner(didLockThisStep ? "屏幕已锁定，但\(baseErr)" : baseErr, isError: true)
                     }
                 case let .failure(err):
                     self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = false }
                     self.sentrySwitch.setOn(false, animated: true)
-                    self.showBanner(err.localizedChineseDescription, isError: true)
+                    let baseErr = err.localizedChineseDescription
+                    self.showBanner(didLockThisStep ? "屏幕已锁定，但开启离席守护失败（\(baseErr)）" : baseErr, isError: true)
                 }
             }
         }
@@ -522,14 +574,21 @@ public final class DeviceDetailViewController: UIViewController {
         let themes = ShieldMaterialTheme.allCases
         guard index >= 0, index < themes.count else { return }
         let previous = client.directory.device(for: deviceId)?.shieldTheme ?? .sheerSilk
+        let previousMode = client.directory.device(for: deviceId)?.protectionMode ?? .awake
         let theme = themes[index]
-        client.directory.update(deviceId: deviceId) { $0.shieldTheme = theme }
-        triggerCommand("privacy_shield_enable", params: ["theme": theme.rawValue]) { [weak self] in
+        client.directory.update(deviceId: deviceId) {
+            $0.shieldTheme = theme
+            $0.protectionMode = .privacyShield
+        }
+        triggerCommand("privacy_shield_enable", params: ["theme": theme.rawValue], rollback: { [weak self] in
             guard let self else { return }
-            self.client.directory.update(deviceId: self.deviceId) { $0.shieldTheme = previous }
+            self.client.directory.update(deviceId: self.deviceId) {
+                $0.shieldTheme = previous
+                $0.protectionMode = previousMode
+            }
             let prevIdx = themes.firstIndex(of: previous) ?? 0
             self.shieldThemeSegment.setSelectedIndex(prevIdx, animated: true)
-        }
+        })
     }
 
     private func confirmRevokeDevice() {
@@ -541,9 +600,13 @@ public final class DeviceDetailViewController: UIViewController {
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "移除", style: .destructive) { [weak self] _ in
             guard let self else { return }
-            self.client.routeSelector.invalidateStickyRoute(deviceId: self.deviceId)
-            try? self.pairingManager?.revokeDevice(deviceId: self.deviceId)
-            self.navigationController?.popViewController(animated: true)
+            do {
+                self.client.routeSelector.invalidateStickyRoute(deviceId: self.deviceId)
+                try self.pairingManager?.revokeDevice(deviceId: self.deviceId)
+                self.navigationController?.popViewController(animated: true)
+            } catch {
+                self.showBanner("移除设备失败，请重试", isError: true)
+            }
         })
         present(alert, animated: true)
     }
@@ -552,25 +615,37 @@ public final class DeviceDetailViewController: UIViewController {
         _ command: String,
         params: [String: String] = [:],
         isHighRisk: Bool = false,
+        onSuccess: (() -> Void)? = nil,
         onComplete: (() -> Void)? = nil,
         rollback: (() -> Void)? = nil
     ) {
+        mutationEpoch &+= 1
+        let commandEpoch = mutationEpoch
+        statusSyncTask?.cancel()
         let req = ControlCommandRequest(deviceId: deviceId, command: command, params: params)
         Task { [weak self] in
             guard let self else { return }
             let result = await self.client.execute(req, isHighRisk: isHighRisk)
             await MainActor.run {
+                let isLatest = (self.mutationEpoch == commandEpoch)
                 onComplete?()
                 switch result {
                 case let .success(output):
                     if output.response.ok {
+                        if isLatest {
+                            onSuccess?()
+                        }
                         self.showBanner(output.response.message ?? "已完成", isError: false)
                     } else {
-                        rollback?()
+                        if isLatest {
+                            rollback?()
+                        }
                         self.showBanner(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
                     }
                 case let .failure(error):
-                    rollback?()
+                    if isLatest {
+                        rollback?()
+                    }
                     self.showBanner(error.localizedChineseDescription, isError: true)
                 }
             }
@@ -603,13 +678,21 @@ public final class PairingRadarSheetViewController: UIViewController {
     private let uriField = UITextField()
     private let statusLabel = UILabel()
     private let pairingSpinner = UIActivityIndicatorView(style: .medium)
+    private let cancelPairingButton = UIButton(type: .system)
     private let discoveredStack = UIStackView()
     private var browser: BonjourDeviceBrowser?
     private var browseState: BonjourDeviceBrowser.BrowseState = .scanning
+    private var foregroundObserver: NSObjectProtocol?
     private var pairingTask: Task<Void, Never>?
     private var isPairingInFlight = false
     private var otpSubmitButton: UIButton?
     private var uriSubmitButton: UIButton?
+
+    deinit {
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
+    }
 
     public init(
         pairingManager: PairingManager,
@@ -677,11 +760,30 @@ public final class PairingRadarSheetViewController: UIViewController {
         statusLabel.numberOfLines = 0
         pairingSpinner.hidesWhenStopped = true
         pairingSpinner.color = GalleryPalette.jadeMid
-        let statusRow = UIStackView(arrangedSubviews: [pairingSpinner, statusLabel])
+        var cancelConfig = UIButton.Configuration.plain()
+        var cancelTitle = AttributedString("取消等待")
+        cancelTitle.font = GalleryTypography.caption
+        cancelConfig.attributedTitle = cancelTitle
+        cancelConfig.baseForegroundColor = GalleryPalette.crimson
+        cancelPairingButton.configuration = cancelConfig
+        cancelPairingButton.isHidden = true
+        cancelPairingButton.setContentHuggingPriority(.required, for: .horizontal)
+        cancelPairingButton.addAction(UIAction { [weak self] _ in
+            self?.cancelInFlightPairing(message: "已取消等待，可重新扫码或选择电脑")
+        }, for: .touchUpInside)
+        let statusRow = UIStackView(arrangedSubviews: [pairingSpinner, statusLabel, cancelPairingButton])
         statusRow.axis = .horizontal
         statusRow.alignment = .center
         statusRow.spacing = 8
         stack.addArrangedSubview(statusRow)
+
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.restartBonjourBrowser()
+        }
 
         discoveredStack.axis = .vertical
         discoveredStack.spacing = 10
@@ -754,26 +856,49 @@ public final class PairingRadarSheetViewController: UIViewController {
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // 扫码页取消返回后重启局域网发现，避免全屏 modal 触发 viewWillDisappear 后雷达永久停摆。
+        // 扫码页取消返回或从系统设置返回后重启局域网发现，避免雷达永久停摆。
         if browser == nil {
-            let liveBrowser = BonjourDeviceBrowser(
-                pairingManager: pairingManager,
-                onStateChanged: { [weak self] state in
-                    DispatchQueue.main.async {
-                        self?.browseState = state
-                        self?.reloadDiscoveredList()
-                    }
-                },
-                onDevicesChanged: { [weak self] _ in
-                    DispatchQueue.main.async {
-                        self?.reloadDiscoveredList()
-                    }
-                }
-            )
-            browser = liveBrowser
-            liveBrowser.start()
+            restartBonjourBrowser()
         }
         reloadDiscoveredList()
+    }
+
+    private func restartBonjourBrowser() {
+        browser?.stop()
+        browseState = .scanning
+        let liveBrowser = BonjourDeviceBrowser(
+            pairingManager: pairingManager,
+            onStateChanged: { [weak self] state in
+                DispatchQueue.main.async {
+                    self?.browseState = state
+                    self?.reloadDiscoveredList()
+                }
+            },
+            onDevicesChanged: { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.reloadDiscoveredList()
+                }
+            }
+        )
+        browser = liveBrowser
+        liveBrowser.start()
+        reloadDiscoveredList()
+    }
+
+    private func cancelInFlightPairing(message: String? = nil) {
+        pairingTask?.cancel()
+        pairingTask = nil
+        isPairingInFlight = false
+        otpSubmitButton?.isEnabled = true
+        uriSubmitButton?.isEnabled = true
+        cancelPairingButton.isHidden = true
+        pairingSpinner.stopAnimating()
+        if let message {
+            statusLabel.text = message
+            statusLabel.textColor = GalleryPalette.inkSecondary
+        } else {
+            statusLabel.text = ""
+        }
     }
 
     @objc private func dismissSelf() {
@@ -822,8 +947,7 @@ public final class PairingRadarSheetViewController: UIViewController {
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         if isBeingDismissed || navigationController?.isBeingDismissed == true {
-            pairingTask?.cancel()
-            pairingTask = nil
+            cancelInFlightPairing()
         }
         browser?.stop()
         browser = nil
@@ -980,6 +1104,9 @@ public final class PairingRadarSheetViewController: UIViewController {
     }
 
     private func presentQRScanner() {
+        if isPairingInFlight {
+            cancelInFlightPairing()
+        }
         let scanner = QRScannerViewController { [weak self] scannedURI in
             guard let self else { return }
             self.uriField.text = scannedURI
@@ -1003,10 +1130,13 @@ public final class PairingRadarSheetViewController: UIViewController {
     }
 
     private func executePairing(pass: PairingPassPayload, fallbackEndpoint: URL?) {
-        guard !isPairingInFlight else { return }
+        if isPairingInFlight {
+            cancelInFlightPairing()
+        }
         isPairingInFlight = true
         otpSubmitButton?.isEnabled = false
         uriSubmitButton?.isEnabled = false
+        cancelPairingButton.isHidden = false
         pairingSpinner.startAnimating()
         statusLabel.text = "请在电脑上点击「允许连接」…"
         statusLabel.textColor = GalleryPalette.inkPrimary
@@ -1014,14 +1144,27 @@ public final class PairingRadarSheetViewController: UIViewController {
         pairingTask?.cancel()
         pairingTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = await self.pairingManager.completePairingWithMetadata(pass: pass) { payload in
-                await self.pairingClient.confirmWithMetadata(pass: payload, fallbackEndpoint: fallbackEndpoint)
+            var resolvedFallback = fallbackEndpoint
+            // 冷启动深链可能不含 lan= 且首帧 Bonjour 尚未回调：短等最多 1.8s 发现同网 Mac。
+            if pass.lanEndpoint == nil && pass.vpnEndpoint == nil && resolvedFallback == nil {
+                for _ in 0 ..< 6 {
+                    if let matched = self.pairingManager.discoveredDevices.first(where: { $0.deviceId == pass.deviceId })?.lanEndpoint {
+                        resolvedFallback = matched
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    guard !Task.isCancelled else { return }
+                }
             }
+            let result = await self.pairingManager.completePairingWithMetadata(pass: pass) { payload in
+                await self.pairingClient.confirmWithMetadata(pass: payload, fallbackEndpoint: resolvedFallback)
+            }
+            guard !Task.isCancelled else { return }
             self.isPairingInFlight = false
             self.otpSubmitButton?.isEnabled = true
             self.uriSubmitButton?.isEnabled = true
+            self.cancelPairingButton.isHidden = true
             self.pairingSpinner.stopAnimating()
-            guard !Task.isCancelled else { return }
             switch result {
             case let .success(record):
                 self.statusLabel.text = "已连接 \(record.displayName)"
@@ -1051,6 +1194,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
     private let relayField = UITextField()
     private let probeStatusLabel = UILabel()
     private var relayCardView: UIView?
+    private var isProbing = false
     private var keyboardWillChangeObserver: NSObjectProtocol?
     private var keyboardWillHideObserver: NSObjectProtocol?
 
@@ -1344,7 +1488,8 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
     }
 
     private func reprobeActiveDevice() {
-        guard let device = client.directory.activeDevice else { return }
+        guard !isProbing, let device = client.directory.activeDevice else { return }
+        isProbing = true
         client.routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
         probeStatusLabel.text = "正在检测连接…"
         probeStatusLabel.textColor = GalleryPalette.inkSecondary
@@ -1352,10 +1497,17 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             guard let self else { return }
             let res = await self.client.execute(ControlCommandRequest(deviceId: device.deviceId, command: "status"))
             await MainActor.run {
+                self.isProbing = false
                 switch res {
                 case let .success(output):
-                    self.probeStatusLabel.text = "连接正常 · \(output.route.channel.label) \(output.route.latencyMs)ms"
-                    self.probeStatusLabel.textColor = GalleryPalette.jadeText
+                    if output.response.ok {
+                        let ms = output.response.latencyMs ?? output.route.latencyMs
+                        self.probeStatusLabel.text = "连接正常 · \(output.route.channel.label) \(ms)ms"
+                        self.probeStatusLabel.textColor = GalleryPalette.jadeText
+                    } else {
+                        self.probeStatusLabel.text = output.response.error ?? output.response.message ?? "连接检测未通过"
+                        self.probeStatusLabel.textColor = GalleryPalette.crimson
+                    }
                 case let .failure(err):
                     self.probeStatusLabel.text = err.localizedChineseDescription
                     self.probeStatusLabel.textColor = GalleryPalette.crimson
@@ -1374,14 +1526,9 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             client.routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
             probeStatusLabel.text = "已清除远程地址"
             probeStatusLabel.textColor = GalleryPalette.inkSecondary
-        } else if let url = URL(string: raw),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "https",
-                  let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !host.isEmpty,
-                  host.lowercased() != "example.com"
-        {
-            client.directory.update(deviceId: device.deviceId) { $0.relayEndpoint = url }
+        } else if let normalizedURL = RelayEndpointNormalizer.normalize(raw) {
+            relayField.text = normalizedURL.absoluteString
+            client.directory.update(deviceId: device.deviceId) { $0.relayEndpoint = normalizedURL }
             client.routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
             probeStatusLabel.text = "远程地址已保存"
             probeStatusLabel.textColor = GalleryPalette.jadeText

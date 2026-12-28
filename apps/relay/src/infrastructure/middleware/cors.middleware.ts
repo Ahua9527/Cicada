@@ -94,8 +94,12 @@ function getCorsHeaders(
   }
 
   // 检查是否允许该源
-  if (allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
-    headers['Access-Control-Allow-Origin'] = allowedOrigins.includes('*') ? '*' : origin;
+  const allowsWildcard = allowedOrigins.includes('*');
+  if (allowsWildcard || (origin !== '' && allowedOrigins.includes(origin))) {
+    headers['Access-Control-Allow-Origin'] = allowsWildcard ? '*' : origin;
+    if (!allowsWildcard) {
+      headers['Vary'] = 'Origin';
+    }
     headers['Access-Control-Allow-Methods'] = allowedMethods.join(', ');
     headers['Access-Control-Allow-Headers'] = allowedHeaders.join(', ');
     if (exposedHeaders.length > 0) {

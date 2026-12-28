@@ -156,13 +156,8 @@ enum AlarmEngine {
 
     static func setSystemVolume(_ volume: Float) {
         if volume > 0 {
-            var muteVal = 0
-            var address = AudioObjectPropertyAddress()
-            address.mSelector = AudioObjectPropertySelector(kAudioDevicePropertyMute)
-            let size = UInt32(MemoryLayout.size(ofValue: muteVal))
-            address.mScope = AudioObjectPropertyScope(kAudioDevicePropertyScopeOutput)
-            address.mElement = AudioObjectPropertyElement(kAudioObjectPropertyElementMain)
-            AudioObjectSetPropertyData(defaultSpeakerDevice(), &address, 0, nil, size, &muteVal)
+            // 必须使用 UInt32 (4 字节) 解除静音，避免 Int (8 字节) 触发 kAudioHardwareBadPropertySizeError 导致静音机告警无声。
+            setSystemMuted(false)
         }
         var volume = volume
 

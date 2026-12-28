@@ -727,4 +727,25 @@ final class CicadaClientCoreTests: XCTestCase {
         _ = try await client.execute(ControlCommandRequest(deviceId: deviceA, command: "status")).get()
         XCTAssertEqual(emptyDirectory.device(for: deviceA)?.leaseMinutes, 5)
     }
+
+    func testRelayEndpointNormalizerAndBonjourHostSanitization() {
+        XCTAssertEqual(
+            RelayEndpointNormalizer.normalize("wss://my-relay.workers.dev/relay/live")?.absoluteString,
+            "https://my-relay.workers.dev"
+        )
+        XCTAssertEqual(
+            RelayEndpointNormalizer.normalize("my-relay.workers.dev/health?foo=1")?.absoluteString,
+            "https://my-relay.workers.dev"
+        )
+        XCTAssertNil(RelayEndpointNormalizer.normalize("http://my-relay.workers.dev"))
+        XCTAssertNil(RelayEndpointNormalizer.normalize("https://example.com"))
+        XCTAssertNil(RelayEndpointNormalizer.normalize("https://relay.example.com"))
+
+        XCTAssertEqual(BonjourDeviceBrowser.sanitizeMDNSLabel("Huxley’s MacBook Pro (2)"), "Huxleys-MacBook-Pro-2")
+        XCTAssertEqual(BonjourDeviceBrowser.sanitizeMDNSLabel("张三的电脑"), "cicada-mac")
+        XCTAssertEqual(
+            BonjourDeviceBrowser.makeEndpointURL(host: "2409:8a00::1", port: 18787)?.absoluteString,
+            "http://[2409:8a00::1]:18787"
+        )
+    }
 }

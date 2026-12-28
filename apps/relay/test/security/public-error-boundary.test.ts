@@ -151,6 +151,7 @@ describe('public server error boundary', () => {
     };
     const relayRequest = new Request('https://relay.example.com/relay/live-session', {
       headers: {
+        Upgrade: 'websocket',
         'X-Device-ID': 'MAC_1234567890ABCDEF1234567890ABCDEF',
         'X-Agent-Identity-Public-Key': 'public-key',
       },
@@ -188,6 +189,7 @@ describe('public server error boundary', () => {
     const fetch = jest.fn().mockResolvedValue(Response.json({ ok: true }));
     const request = new Request('https://relay.example.com/relay/live-session', {
       headers: {
+        Upgrade: 'websocket',
         'X-Device-ID': 'MAC_1234567890ABCDEF1234567890ABCDEF',
         'X-Agent-Identity-Public-Key': 'public-key',
       },

@@ -484,7 +484,13 @@ struct OnboardingPermissionsSheet: View {
                             height: 28
                         ) { enabled in
                             Task {
-                                _ = await localInstrument.setLidSleepPreventionAsync(enabled: enabled)
+                                let ok = await localInstrument.setLidSleepPreventionAsync(enabled: enabled)
+                                if !ok {
+                                    sleepToggleEnabled = !enabled
+                                    actionFeedback = localInstrument.toastMessage ?? "请先返回上一步开启后台服务后再试"
+                                } else {
+                                    actionFeedback = localInstrument.toastMessage
+                                }
                             }
                         }
                     } else {

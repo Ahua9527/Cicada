@@ -1,9 +1,31 @@
+function randomBytesCompat(length: number): Uint8Array {
+  const bytes = new Uint8Array(length);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+    return bytes;
+  }
+  for (let i = 0; i < length; i++) {
+    bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return bytes;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// 规范化设备 ID（去除空白并统一大写，消除大小写校验与 Map 查询不一致）
+export function normalizeDeviceId(value: string): string {
+  return value.trim().toUpperCase();
+}
+
 // 生成随机字符串
 export function generateRandomString(length: number): string {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const bytes = randomBytesCompat(length);
   let result = '';
   for (let i = 0; i < length; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
+    result += chars.charAt((bytes[i] ?? 0) % chars.length);
   }
   return result;
 }
@@ -25,35 +47,14 @@ export function constantTimeStringEqual(a: string, b: string): boolean {
   return result === 0;
 }
 
-// 生成设备ID（使用加密安全的随机数）
+// 生成设备ID（使用加密安全的随机数，兼容 Node ESM 与 Cloudflare Workers Web Crypto）
 export function generateDeviceId(): string {
-  try {
-    const crypto = require('crypto');
-    // 生成 16 字节（128 位）完全随机的数据
-    const randomBytes = crypto.randomBytes(16);
-    const randomHex = randomBytes.toString('hex');
-    return `MAC_${randomHex}`.toUpperCase();
-  } catch (error) {
-    // 降级方案：使用多次 Math.random() 增加熵值
-    const parts = [];
-    for (let i = 0; i < 4; i++) {
-      parts.push(Math.random().toString(36).substring(2, 10));
-    }
-    return `MAC_${parts.join('')}`.toUpperCase();
-  }
+  return `MAC_${bytesToHex(randomBytesCompat(16))}`.toUpperCase();
 }
 
 // 生成密钥
 export function generateSecretKey(): string {
-  // 使用 Node.js crypto 模块
-  try {
-    const crypto = require('crypto');
-    const buffer = crypto.randomBytes(32);
-    return buffer.toString('hex');
-  } catch {
-    // 降级方案：使用随机字符串
-    return generateRandomString(64);
-  }
+  return bytesToHex(randomBytesCompat(32));
 }
 
 // 保持向后兼容的别名

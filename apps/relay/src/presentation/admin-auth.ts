@@ -7,11 +7,13 @@ import type { MiddlewareContext } from '../types';
 import { constantTimeStringEqual } from '@cicada/shared';
 
 function readBearerToken(request: Request): string | null {
-  const header = request.headers.get('Authorization');
-  if (!header?.startsWith('Bearer ')) {
-    return null;
-  }
-  return header.slice('Bearer '.length).trim() || null;
+  const header = (
+    request.headers.get('Authorization') ??
+    request.headers.get('authorization') ??
+    ''
+  ).trim();
+  const match = /^bearer\s+(\S+)$/i.exec(header);
+  return match?.[1] ?? null;
 }
 
 /** 鉴权通过返回 null，否则返回应直接回给客户端的 404/401 响应。 */
