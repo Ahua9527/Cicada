@@ -106,7 +106,12 @@ final class MenuBarStatusItemController: NSObject {
             popover.performClose(sender)
             return
         }
-        let dropdown = MenuBarDropdown(onQuit: { NSApp.terminate(nil) })
+        let dropdown = MenuBarDropdown(
+            onDismissPopover: { [weak self] in
+                self?.popover.performClose(nil)
+            },
+            onQuit: { NSApp.terminate(nil) }
+        )
             .environmentObject(AppModel.shared)
             .environmentObject(ControlCenterRouter.shared)
             .environment(\.openControlCenter) { [weak self] section in

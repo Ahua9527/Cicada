@@ -14,6 +14,7 @@ const SAFE_RESPONSE_HEADERS = [
   'Permissions-Policy',
   'Referrer-Policy',
   'Strict-Transport-Security',
+  'Vary',
   'X-Content-Type-Options',
   'X-Frame-Options',
 ] as const;

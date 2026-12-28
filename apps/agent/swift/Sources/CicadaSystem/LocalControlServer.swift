@@ -5,10 +5,12 @@ import Network
 
 public enum LocalPairingError: Error, Equatable, Sendable {
     case message(String)
+    case rateLimited(String)
 
     public var message: String {
         switch self {
-        case let .message(value): return value
+        case let .message(value), let .rateLimited(value):
+            return value
         }
     }
 }
@@ -26,6 +28,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
         let normalizedCode: String
         let displayCode: String
         let expiresAtMs: Int64
+        var failedAttempts: Int = 0
     }
 
     private struct RequestRecord {
@@ -35,10 +38,14 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
 
         enum State {
             case pending
+            case approving
             case approved(grantId: String, oneTimeToken: String?, expiresAtMs: Int64)
             case rejected
         }
     }
+
+    private static let maxFailedAttemptsPerChallenge = 5
+    private static let maxPendingRequests = 5
 
     private let lock = NSLock()
     private var challenge: ActiveChallenge?
@@ -86,13 +93,53 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             return .failure(.message("配对码格式无效"))
         }
 
-        let created: PendingPairingRequest? = lock.withLock {
-            guard let active = challenge,
-                  active.expiresAtMs > nowMs,
-                  Self.constantTimeEqual(active.normalizedCode, normalizedInput)
-            else {
-                return nil
+        let outcome: Result<PendingPairingRequest, LocalPairingError> = lock.withLock {
+            // 清理过期请求，防止内存无界增长。
+            requests = requests.filter { _, record in
+                switch record.state {
+                case .pending, .approving:
+                    return record.request.expiresAtMs > nowMs
+                case .approved(_, let token, _):
+                    return token != nil && record.request.expiresAtMs + 60_000 > nowMs
+                case .rejected:
+                    return record.request.expiresAtMs > nowMs
+                }
             }
+
+            guard var active = challenge, active.expiresAtMs > nowMs else {
+                return .failure(.message("配对码无效或已过期"))
+            }
+            guard Self.constantTimeEqual(active.normalizedCode, normalizedInput) else {
+                active.failedAttempts += 1
+                if active.failedAttempts >= Self.maxFailedAttemptsPerChallenge {
+                    challenge = nil
+                    return .failure(.rateLimited("尝试次数过多，当前配对码已失效，请在电脑端重新生成"))
+                }
+                challenge = active
+                return .failure(.message("配对码无效或已过期"))
+            }
+
+            // 同一 clientId 重复提交时复用现有待审批请求，避免通知轰炸。
+            if let existing = requests.values.first(where: { record in
+                if case .pending = record.state,
+                   record.request.clientId == clientId,
+                   record.request.expiresAtMs > nowMs
+                {
+                    return true
+                }
+                return false
+            }) {
+                return .success(existing.request)
+            }
+
+            let pendingCount = requests.values.filter { record in
+                if case .pending = record.state, record.request.expiresAtMs > nowMs { return true }
+                return false
+            }.count
+            if pendingCount >= Self.maxPendingRequests {
+                return .failure(.rateLimited("当前待确认连接请求过多，请先在电脑端处理后再试"))
+            }
+
             let approvalDeadline = max(active.expiresAtMs, nowMs + 90_000)
             let req = PendingPairingRequest(
                 requestId: "pair_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10).lowercased())",
@@ -104,15 +151,16 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 expiresAtMs: approvalDeadline
             )
             requests[req.requestId] = RequestRecord(request: req, normalizedCode: normalizedInput, state: .pending)
-            return req
+            return .success(req)
         }
 
-        guard let pending = created else {
-            return .failure(.message("配对码无效或已过期"))
+        switch outcome {
+        case let .success(pending):
+            onPendingRequest?(pending)
+            return .success(pending)
+        case let .failure(error):
+            return .failure(error)
         }
-
-        onPendingRequest?(pending)
-        return .success(pending)
     }
 
     public func pendingRequests(now: Date = Date()) -> [PendingPairingRequest] {
@@ -129,13 +177,26 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
     /// Mac 本机用户显式点击「确认授权」后签发持久化授权，并作废当前一次性短码。
     public func approve(
         requestId: String,
+        now: Date = Date(),
         issueGrant: (PendingPairingRequest) throws -> ClientGrantCreateResult
     ) -> Result<ClientGrant, LocalPairingError> {
-        let target: PendingPairingRequest? = lock.withLock {
-            guard let record = requests[requestId], case .pending = record.state else { return nil }
-            return record.request
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let target: Result<PendingPairingRequest, LocalPairingError> = lock.withLock {
+            guard var record = requests[requestId], case .pending = record.state else {
+                return .failure(.message("未找到待确认的配对请求"))
+            }
+            guard record.request.expiresAtMs > nowMs else {
+                record.state = .rejected
+                requests[requestId] = record
+                return .failure(.message("配对请求已过期，请在手机端重新发起连接"))
+            }
+            // 原子切换为 .approving，防止双击或并发 UDS 请求重复签发并吊销已有有效授权。
+            record.state = .approving
+            requests[requestId] = record
+            return .success(record.request)
         }
-        guard let pending = target else {
+        guard case let .success(pending) = target else {
+            if case let .failure(err) = target { return .failure(err) }
             return .failure(.message("未找到待确认的配对请求"))
         }
 
@@ -143,6 +204,12 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
         do {
             created = try issueGrant(pending)
         } catch {
+            lock.withLock {
+                if var record = requests[requestId], case .approving = record.state {
+                    record.state = .pending
+                    requests[requestId] = record
+                }
+            }
             return .failure(.message("签发配对授权失败: \(error.localizedDescription)"))
         }
 
@@ -180,7 +247,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 return .notFound
             }
             switch record.state {
-            case .pending:
+            case .pending, .approving:
                 return record.request.expiresAtMs > nowMs ? .pending : .rejected
             case .rejected:
                 return .rejected
@@ -303,6 +370,7 @@ public final class LocalControlServer: @unchecked Sendable {
 
         let params = NWParameters.tcp
         params.includePeerToPeer = false
+        params.allowLocalEndpointReuse = true
         let newListener: NWListener
         if let port, let nwPort = NWEndpoint.Port(rawValue: port) {
             newListener = try NWListener(using: params, on: nwPort)
@@ -406,12 +474,14 @@ public final class LocalControlServer: @unchecked Sendable {
                 case none
             }
             let action: Action = self.lock.withLock {
-                if let currentListener = self.listener, let currentPort = self.activePort {
+                if let currentListener = self.listener {
+                    // 监听器仍在启动或等待本地网络权限弹窗时 activePort 暂为 nil，切勿误判为已死亡而循环重启。
+                    guard let currentPort = self.activePort else { return .none }
                     guard resolvedHost != self.lastAdvertisedHost else { return .none }
                     self.lastAdvertisedHost = resolvedHost
                     return .refresh(currentListener, currentPort)
                 }
-                // 若先前网络断开或本地网络授权耗时超过重试上限导致 listener 停止，网络恢复时自动复活。
+                // 仅当 listener 彻底停止（nil）时，在网络恢复后自动复活。
                 self.failureRetryCount = 0
                 return .revive(self.advertiseBonjourEnabled)
             }
@@ -529,11 +599,17 @@ public final class LocalControlServer: @unchecked Sendable {
                 "public_key_fingerprint": metadata.publicKeyFingerprint,
                 "expires_at": pending.expiresAtMs,
             ])
-        case let .failure(error):
+        case let .failure(.rateLimited(msg)):
+            return LocalControlHTTPResponse.json(429, object: [
+                "ok": false,
+                "code": "pairing_rate_limited",
+                "error": msg,
+            ])
+        case let .failure(.message(msg)):
             return LocalControlHTTPResponse.json(403, object: [
                 "ok": false,
                 "code": "pairing_code_invalid",
-                "error": error.message,
+                "error": msg,
             ])
         }
     }
@@ -976,8 +1052,21 @@ public final class LocalControlServer: @unchecked Sendable {
             )
             guard result == 0 else { continue }
             let ip = String(cString: hostBuffer)
-            if ip.hasPrefix("169.254.") || ip.hasPrefix("127.") { continue }
+            // 排除回环、链路本地及 Surge/Clash 增强模式 Fake-IP 虚拟段 (198.18.0.0/15)。
+            if ip.hasPrefix("169.254.") || ip.hasPrefix("127.") || ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") {
+                continue
+            }
             let name = String(cString: iface.ifa_name)
+            // 排除仅本机虚拟网桥与点对点接口，避免向局域网广播不可路由 IP。
+            if name.hasPrefix("bridge")
+                || name.hasPrefix("vmenet")
+                || name.hasPrefix("anpi")
+                || name.hasPrefix("awdl")
+                || name.hasPrefix("llw")
+                || name.hasPrefix("ap")
+            {
+                continue
+            }
             let priority: Int
             if name == "en0" { priority = 0 }
             else if name == "en1" { priority = 1 }

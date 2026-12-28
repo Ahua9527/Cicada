@@ -11,6 +11,7 @@ import {
   MCP_TOOL_NAMES,
   PRIVACY_SHIELD_THEMES,
   isValidDeviceId,
+  normalizeDeviceId,
   type McpToolName,
   type PrivacyShieldTheme,
 } from '@cicada/shared';
@@ -227,11 +228,13 @@ function jsonRpcError(
   code: number,
   message: string,
   status = 400,
-  data?: Record<string, unknown>
+  data?: Record<string, unknown>,
+  extraHeaders?: Record<string, string>
 ): Response {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
+    ...(extraHeaders ?? {}),
   };
   if (status === 503 || status === 504) {
     // 保留 JSON-RPC 2.0 错误封包，避免被外层 REST 5xx 净化中间件改写成非 MCP 响应。
@@ -374,7 +377,8 @@ async function handleToolsCall(
       -32001,
       'Unauthorized: valid Bearer cicada_tk_* capability token is required.',
       401,
-      { code: 'invalid_token' }
+      { code: 'invalid_token' },
+      { 'WWW-Authenticate': 'Bearer realm="cicada-mcp"' }
     );
   }
 
@@ -398,6 +402,20 @@ async function handleToolsCall(
   if (toolName === 'device.list') {
     const listed = await bridge.listAuthorizedDevices(authHeader);
     if (!listed.ok) {
+      if (listed.status === 401 || listed.status === 403) {
+        return jsonRpcResult(
+          id,
+          mcpToolResult(
+            {
+              ok: false,
+              tool: 'device.list',
+              code: listed.code,
+              error: listed.error,
+            },
+            true
+          )
+        );
+      }
       return jsonRpcError(id, -32002, listed.error, listed.status, { code: listed.code });
     }
     return jsonRpcResult(
@@ -414,7 +432,7 @@ async function handleToolsCall(
     );
   }
 
-  const deviceId = typeof args.device_id === 'string' ? args.device_id.trim() : '';
+  const deviceId = typeof args.device_id === 'string' ? normalizeDeviceId(args.device_id) : '';
   if (!deviceId || !isValidDeviceId(deviceId)) {
     return jsonRpcError(
       id,

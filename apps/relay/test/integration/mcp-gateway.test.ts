@@ -403,4 +403,65 @@ describe('MCP Gateway Integration Tests', () => {
       },
     });
   });
+
+  it('handles OPTIONS /mcp, normalizes lowercase device_id, and returns 426 on non-WebSocket /relay requests', async () => {
+    const dispatchedIds: string[] = [];
+    const env = makeEnv(async req => {
+      const url = new URL(req.url);
+      if (url.pathname === '/registry/mcp/authorized-devices') {
+        return Response.json(
+          { ok: false, code: 'grant_revoked', error: 'Client grant has been revoked.' },
+          { status: 403 }
+        );
+      }
+      if (url.pathname === '/v1/control/command') {
+        const body = (await req.json()) as { device_id: string; command: string };
+        dispatchedIds.push(body.device_id);
+        return Response.json({ ok: true, success: true, command: body.command, message: 'ok' });
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    });
+
+    const optRes = await app.handle(new Request('http://localhost/mcp', { method: 'OPTIONS' }), env, mockCtx);
+    expect(optRes.status).toBe(204);
+    expect(optRes.headers.get('Allow')).toContain('POST');
+
+    // Revoked token on device.list returns HTTP 200 MCP tool error (consistent with device tools).
+    const revokedList = await postMcp(
+      env,
+      { jsonrpc: '2.0', id: 40, method: 'tools/call', params: { name: 'device.list', arguments: {} } },
+      validToken
+    );
+    expect(revokedList.status).toBe(200);
+    const revokedBody = (await revokedList.json()) as any;
+    expect(revokedBody.result.isError).toBe(true);
+    expect(revokedBody.result.structuredContent.code).toBe('grant_revoked');
+
+    // Lowercase device_id is normalized to uppercase before DO routing.
+    const lowerCall = await postMcp(
+      env,
+      {
+        jsonrpc: '2.0',
+        id: 41,
+        method: 'tools/call',
+        params: { name: 'device.status', arguments: { device_id: validDeviceA.toLowerCase() } },
+      },
+      validToken
+    );
+    expect(lowerCall.status).toBe(200);
+    expect(dispatchedIds).toEqual([validDeviceA]);
+
+    // Non-WebSocket GET /relay/live returns 426 Upgrade Required.
+    const plainRelay = await app.handle(new Request('http://localhost/relay/live-1'), env, mockCtx);
+    expect(plainRelay.status).toBe(426);
+    expect(((await plainRelay.json()) as any).code).toBe('upgrade_required');
+
+    // Malformed percent-encoding returns 400 (never 500).
+    const badEncoding = await app.handle(
+      new Request('http://localhost/relay/%E0%A4%A', { headers: { Upgrade: 'websocket' } }),
+      env,
+      mockCtx
+    );
+    expect(badEncoding.status).toBe(400);
+  });
 });

@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     private var windowCloseObserver: NSObjectProtocol?
 
     @Published private(set) var startupDiagnostics: [StartupDiagnostic] = []
+    private var launchDiagnostics: [StartupDiagnostic] = []
 
     override init() {
         startupCheckProvider = DeviceStartupCheckProvider()
@@ -85,7 +86,9 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         if registrationAction == .disableLoginItem {
             LaunchAtLogin.isEnabled = false
         }
-        startupDiagnostics = PendingStartupDiagnostics.consume()
+        launchDiagnostics = PendingStartupDiagnostics.consume()
+        startupDiagnostics = launchDiagnostics
+        syncStartupDiagnosticsToAppModel()
         PermissionFlowCameraStatus.register()
         PrivacyShieldWindowController.shared.bind(to: AppModel.shared.privacyShield)
         // ⭐ P4.2 迁移：1s 状态机驱动接线，从旧 ContentView.onAppear 迁到 AppDelegate，
@@ -153,12 +156,29 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     func runStartupChecks() {
         let snapshot = startupCheckProvider.snapshot()
         logStartupSnapshot(snapshot)
-        StartupDiagnosticsEvaluator.evaluate(snapshot).forEach(recordStartupDiagnostic)
+        // 用最新检查结果替换上次检查项（同时保留启动期持久告警），确保修复问题后点击「立即检查」可清除已解决的告警。
+        let freshCheckDiagnostics = StartupDiagnosticsEvaluator.evaluate(snapshot)
+        var merged = launchDiagnostics
+        for diag in freshCheckDiagnostics where !merged.contains(where: { $0.id == diag.id }) {
+            merged.append(diag)
+        }
+        startupDiagnostics = merged
+        syncStartupDiagnosticsToAppModel()
+    }
+
+    private func syncStartupDiagnosticsToAppModel() {
+        let messages = startupDiagnostics.map(\.message).joined(separator: "\n")
+        AppModel.shared.setStartupDiagnostic(message: messages.isEmpty ? nil : messages)
     }
 
     private func recordStartupDiagnostic(_ diagnostic: StartupDiagnostic) {
-        guard !startupDiagnostics.contains(where: { $0.id == diagnostic.id }) else { return }
-        startupDiagnostics.append(diagnostic)
+        if !launchDiagnostics.contains(where: { $0.id == diagnostic.id }) {
+            launchDiagnostics.append(diagnostic)
+        }
+        if !startupDiagnostics.contains(where: { $0.id == diagnostic.id }) {
+            startupDiagnostics.append(diagnostic)
+            syncStartupDiagnosticsToAppModel()
+        }
     }
 
     private func recordAssertionFailure(

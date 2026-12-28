@@ -67,7 +67,7 @@ enum DeviceCheck {
     }
 
     static func isConnectedToPower() -> Bool {
-        if IOPSCopyExternalPowerAdapterDetails() != nil {
+        if IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() != nil {
             return true
         }
 

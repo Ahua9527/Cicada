@@ -11,7 +11,7 @@ import {
   ClientGrantRecord,
   Env,
 } from '../../../types';
-import { ErrorCode, constantTimeStringEqual, isValidDeviceId } from '@cicada/shared';
+import { ErrorCode, constantTimeStringEqual, isValidDeviceId, normalizeDeviceId } from '@cicada/shared';
 import { SESSION_CONSTANTS } from '../../../config/constants';
 import {
   createPublicServerErrorResponse,
@@ -424,12 +424,14 @@ export class SessionManagerDO {
       registrationNonce?: string;
       registrationSignature?: string;
       hibernated?: boolean;
+      requestId?: string;
     } = {}
   ): Promise<{ success: boolean; error?: string; code?: string; status?: number }> {
     const now = Date.now();
-    if (metadata.deviceId && metadata.agentIdentityPublicKey) {
+    const normalizedDeviceId = metadata.deviceId ? normalizeDeviceId(metadata.deviceId) : undefined;
+    if (normalizedDeviceId && metadata.agentIdentityPublicKey) {
       const registration = await this.syncRelayRegistryAgentOnline({
-        deviceId: metadata.deviceId,
+        deviceId: normalizedDeviceId,
         displayName: metadata.displayName,
         sessionId,
         agentIdentityPublicKey: metadata.agentIdentityPublicKey,
@@ -438,6 +440,7 @@ export class SessionManagerDO {
         registrationNonce: metadata.registrationNonce,
         registrationSignature: metadata.registrationSignature,
         lastSeen: now,
+        requestId: metadata.requestId,
       });
       if (!registration.ok) {
         return {
@@ -464,7 +467,7 @@ export class SessionManagerDO {
     this.relayRoomInfo = {
       ...(this.relayRoomInfo ?? { sessionId }),
       sessionId,
-      ...(metadata.deviceId ? { deviceId: metadata.deviceId } : {}),
+      ...(normalizedDeviceId ? { deviceId: normalizedDeviceId } : {}),
       ...(metadata.agentIdentityPublicKey
         ? { agentIdentityPublicKey: metadata.agentIdentityPublicKey }
         : {}),
@@ -734,6 +737,7 @@ export class SessionManagerDO {
     registrationNonce?: string;
     registrationSignature?: string;
     lastSeen: number;
+    requestId?: string;
   }): Promise<{ ok: boolean; error?: string; code?: string; status?: number }> {
     if (this.getDeviceId() === SESSION_CONSTANTS.REGISTRY_DO_NAME) {
       return { ok: true };
@@ -749,11 +753,16 @@ export class SessionManagerDO {
       const registry = this.env.CICADA_SESSIONS.get(
         this.env.CICADA_SESSIONS.idFromName(SESSION_CONSTANTS.REGISTRY_DO_NAME)
       );
+      const { requestId, ...bodyPayload } = payload;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (requestId) {
+        headers['X-Request-ID'] = requestId;
+      }
       const response = await registry.fetch(
         toDurableObjectRequest(new Request('http://registry/registry/agent-online', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+          headers,
+          body: JSON.stringify(bodyPayload),
         }))
       );
       const body = (await response.json()) as { ok?: boolean; error?: string; code?: string };
@@ -1015,7 +1024,8 @@ export class SessionManagerDO {
       lastSeen?: number;
     };
 
-    if (!payload.deviceId || !payload.sessionId || !payload.agentIdentityPublicKey) {
+    const rawDeviceId = payload.deviceId ? normalizeDeviceId(payload.deviceId) : undefined;
+    if (!rawDeviceId || !payload.sessionId || !payload.agentIdentityPublicKey) {
       return this.jsonResponse(
         {
           ok: false,
@@ -1025,6 +1035,7 @@ export class SessionManagerDO {
         { status: 400 }
       );
     }
+    payload.deviceId = rawDeviceId;
 
     const existing = this.registryDevices.get(payload.deviceId);
     if (existing?.agentIdentityPublicKey && existing.agentIdentityPublicKey !== payload.agentIdentityPublicKey) {
@@ -1230,13 +1241,14 @@ export class SessionManagerDO {
     }
 
     const payload = (await request.json()) as { deviceId?: string; sessionId?: string };
-    if (!payload.deviceId) {
+    const normalizedOfflineId = payload.deviceId ? normalizeDeviceId(payload.deviceId) : '';
+    if (!normalizedOfflineId) {
       return this.jsonResponse({ ok: false, error: 'Missing deviceId' }, { status: 400 });
     }
 
-    const record = this.registryDevices.get(payload.deviceId);
+    const record = this.registryDevices.get(normalizedOfflineId);
     if (record && (!payload.sessionId || record.liveSessionId === payload.sessionId)) {
-      this.registryDevices.set(payload.deviceId, {
+      this.registryDevices.set(normalizedOfflineId, {
         ...record,
         connected: false,
         lastSeen: Date.now(),
@@ -1260,6 +1272,9 @@ export class SessionManagerDO {
       lastSeen?: number;
     };
 
+    if (payload.deviceId) {
+      payload.deviceId = normalizeDeviceId(payload.deviceId);
+    }
     if (!payload.deviceId || !payload.sessionId || !payload.grant?.grantId) {
       return this.jsonResponse(
         {
@@ -1344,7 +1359,7 @@ export class SessionManagerDO {
     });
   }
 
-  private async handleControlCommand(request: Request): Promise<Response> {
+  private async handleControlCommand(request: Request, traceRequestId?: string): Promise<Response> {
     if (request.method !== 'POST') {
       return methodNotAllowed(['POST']);
     }
@@ -1366,10 +1381,14 @@ export class SessionManagerDO {
         400
       );
     }
-    const { deviceId, command, requestId, deadline, params } = parseControlCommandPayload(
-      payload,
-      `ctrl-${this.createRandomToken(12)}`
-    );
+    const {
+      deviceId: rawDeviceId,
+      command,
+      requestId,
+      deadline,
+      params,
+    } = parseControlCommandPayload(payload, `ctrl-${this.createRandomToken(12)}`);
+    const deviceId = normalizeDeviceId(rawDeviceId);
 
     if (!deviceId || !command) {
       return this.controlError(
@@ -1460,10 +1479,14 @@ export class SessionManagerDO {
     const sessionRoom = this.env.CICADA_SESSIONS.get(
       this.env.CICADA_SESSIONS.idFromName(deviceId)
     );
+    const roomHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (traceRequestId) {
+      roomHeaders['X-Request-ID'] = traceRequestId;
+    }
     const response = await sessionRoom.fetch(
       toDurableObjectRequest(new Request('http://session/control/command', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: roomHeaders,
         body: JSON.stringify({
           requestId,
           deviceId,
@@ -1618,7 +1641,7 @@ export class SessionManagerDO {
 
   /// 运维解绑：删除设备的身份绑定，之后设备可以用新注册码、以新密钥重新登记。
   /// worker 侧已校验管理员令牌；DO 不对公网暴露，无需二次鉴权。
-  private async handleRegistryAdminResetDevice(request: Request): Promise<Response> {
+  private async handleRegistryAdminResetDevice(request: Request, requestId?: string): Promise<Response> {
     if (request.method !== 'POST') {
       return methodNotAllowed(['POST']);
     }
@@ -1632,14 +1655,15 @@ export class SessionManagerDO {
         { status: 400 }
       );
     }
-    if (!payload.deviceId || !isValidDeviceId(payload.deviceId)) {
+    const normalizedId = typeof payload.deviceId === 'string' ? normalizeDeviceId(payload.deviceId) : '';
+    if (!normalizedId || !isValidDeviceId(normalizedId)) {
       return this.jsonResponse(
         { ok: false, error: 'Valid deviceId is required.', code: 'invalid_device_id' },
         { status: 400 }
       );
     }
 
-    const existed = this.registryDevices.delete(payload.deviceId);
+    const existed = this.registryDevices.delete(normalizedId);
     if (existed) {
       await this.saveRegistryDevices();
     }
@@ -1651,15 +1675,19 @@ export class SessionManagerDO {
     ) {
       try {
         const room = this.env.CICADA_SESSIONS.get(
-          this.env.CICADA_SESSIONS.idFromName(payload.deviceId)
+          this.env.CICADA_SESSIONS.idFromName(normalizedId)
         );
+        const disconnectHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (requestId) {
+          disconnectHeaders['X-Request-ID'] = requestId;
+        }
         await room.fetch(
           toDurableObjectRequest(
             new Request('http://session/room/disconnect', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: disconnectHeaders,
               body: JSON.stringify({
-                deviceId: payload.deviceId,
+                deviceId: normalizedId,
                 reason: 'Device reset by administrator',
               }),
             })
@@ -1668,12 +1696,13 @@ export class SessionManagerDO {
       } catch (error) {
         this.logStructured('warn', 'Failed to disconnect room during admin device reset', {
           error,
+          request_id: requestId,
           do_operation: 'registry_admin_reset_device',
         });
       }
     }
 
-    return this.jsonResponse({ ok: true, deviceId: payload.deviceId, existed });
+    return this.jsonResponse({ ok: true, deviceId: normalizedId, existed });
   }
 
   private async handleRoomDisconnect(request: Request): Promise<Response> {
@@ -1787,8 +1816,8 @@ export class SessionManagerDO {
         const active = matching.filter(
           candidate => !candidate.revokedAt && candidate.expiresAt > now
         );
-        const grant = active[active.length - 1];
-        if (!grant) {
+        const latestGrant = active[active.length - 1];
+        if (!latestGrant) {
           if (matching.some(candidate => Boolean(candidate.revokedAt))) {
             sawRevokedMatch = true;
           } else if (matching.some(candidate => candidate.expiresAt <= now)) {
@@ -1796,15 +1825,21 @@ export class SessionManagerDO {
           }
           return [];
         }
+        // 共享同一 token 存在多条有效授权时，合并允许指令并取最晚过期时间，与 handleControlCommand 鉴权语义一致。
+        const mergedCommands = Array.from(new Set(active.flatMap(g => g.allowedCommands)));
+        const maxExpiresAt = active.reduce(
+          (max, g) => (g.expiresAt > max ? g.expiresAt : max),
+          latestGrant.expiresAt
+        );
         return [
           {
             device_id: device.deviceId,
             ...(device.displayName ? { display_name: device.displayName } : {}),
             connected: device.connected,
             last_seen: device.lastPing ?? device.lastSeen,
-            grant_id: grant.grantId,
-            allowed_commands: grant.allowedCommands,
-            expires_at: grant.expiresAt,
+            grant_id: latestGrant.grantId,
+            allowed_commands: mergedCommands,
+            expires_at: maxExpiresAt,
           },
         ];
       });
@@ -1901,6 +1936,7 @@ export class SessionManagerDO {
         registrationNonce: request.headers.get('X-Agent-Registration-Nonce') ?? undefined,
         registrationSignature: request.headers.get('X-Agent-Registration-Signature') ?? undefined,
         hibernated: supportsHibernation,
+        requestId,
       });
 
       if (!result.success) {
@@ -2004,7 +2040,7 @@ export class SessionManagerDO {
           break;
         case '/registry/admin-reset-device':
           await this.ensureRegistryLoaded();
-          response = await this.handleRegistryAdminResetDevice(request);
+          response = await this.handleRegistryAdminResetDevice(request, requestId);
           break;
         case '/registry/admin-enrollment-code':
           await this.ensureRegistryLoaded();
@@ -2016,7 +2052,7 @@ export class SessionManagerDO {
           break;
         case '/v1/control/command':
           await this.ensureRegistryLoaded();
-          response = await this.handleControlCommand(request);
+          response = await this.handleControlCommand(request, requestId);
           break;
         default:
           response = this.jsonResponse(

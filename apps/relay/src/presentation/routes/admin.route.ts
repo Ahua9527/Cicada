@@ -5,7 +5,7 @@
  */
 
 import type { MiddlewareContext } from '../../types';
-import { isValidDeviceId } from '@cicada/shared';
+import { isValidDeviceId, normalizeDeviceId } from '@cicada/shared';
 import { SESSION_CONSTANTS } from '../../config/constants';
 import { toDurableObjectRequest } from '../../infrastructure/cloudflare/worker-fetch-adapter';
 import { rejectUnlessAdmin } from '../admin-auth';
@@ -32,7 +32,7 @@ export async function handleAdminDeviceResetRoute(context: MiddlewareContext): P
       { status: 400 }
     );
   }
-  const deviceId = body.device_id;
+  const deviceId = typeof body.device_id === 'string' ? normalizeDeviceId(body.device_id) : '';
   if (!deviceId || !isValidDeviceId(deviceId)) {
     return Response.json(
       { ok: false, error: 'Valid device_id is required', code: 'invalid_device_id' },

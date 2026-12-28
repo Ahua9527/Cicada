@@ -189,7 +189,8 @@ final class DaemonRuntime {
                         )
                     }
                 case .powerAssertionStart:
-                    let result = self.commandGateway?.acquirePowerHold()
+                    let holder = request.holder ?? "manual"
+                    let result = self.commandGateway?.acquirePowerHold(holder: holder)
                         ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     return DaemonControlResponse(
                         ok: result.success,
@@ -198,7 +199,8 @@ final class DaemonRuntime {
                         commandResult: result
                     )
                 case .powerAssertionStop:
-                    let result = self.commandGateway?.releasePowerHold()
+                    let holder = request.holder ?? "manual"
+                    let result = self.commandGateway?.releasePowerHold(holder: holder)
                         ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     return DaemonControlResponse(
                         ok: result.success,
@@ -254,19 +256,22 @@ final class DaemonRuntime {
                         )
                     }
                 case .pairingChallengeCreate:
-                    guard let coordinator = self.localServer?.pairingCoordinator else {
+                    guard let localServer = self.localServer,
+                          localServer.isRunning,
+                          let boundPort = localServer.listeningPort
+                    else {
                         return DaemonControlResponse(
                             ok: false,
-                            code: "local_server_unavailable",
-                            error: "Local pairing coordinator is unavailable"
+                            code: "local_server_disabled",
+                            error: "同网直连未开启或局域网端口未就绪，请先开启同网直连"
                         )
                     }
-                    let challenge = coordinator.createChallenge()
+                    let challenge = localServer.pairingCoordinator.createChallenge()
                     return DaemonControlResponse(
                         ok: true,
                         pairingCode: challenge.displayCode,
                         pairingExpiresAtMs: challenge.expiresAtMs,
-                        localControlPort: self.localServer?.listeningPort
+                        localControlPort: boundPort
                     )
                 case .pairingPendingList:
                     let pending = self.localServer?.pairingCoordinator.pendingRequests() ?? []
@@ -424,6 +429,7 @@ final class DaemonRuntime {
     }
 
     private func shutdown() {
+        commandGateway?.shutdown()
         localServer?.stop()
         controlServer?.stop()
         service?.stop()

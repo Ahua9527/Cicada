@@ -87,9 +87,12 @@ export function normalizeClientGrant(
 }
 
 export function extractCapabilityToken(request: Request): string | undefined {
-  const authorization =
-    request.headers.get('Authorization') ?? request.headers.get('authorization') ?? '';
-  return authorization.match(/^Bearer\s+(cicada_tk_[A-Za-z0-9_-]+)$/)?.[1];
+  const authorization = (
+    request.headers.get('Authorization') ??
+    request.headers.get('authorization') ??
+    ''
+  ).trim();
+  return authorization.match(/^bearer\s+(cicada_tk_[A-Za-z0-9_-]+)$/i)?.[1];
 }
 
 export function parseControlCommandPayload(

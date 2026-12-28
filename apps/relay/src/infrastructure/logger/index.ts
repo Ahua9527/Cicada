@@ -18,7 +18,15 @@ export {
 
 import { Logger } from './worker.logger';
 import { JsonFormatter } from './formatters';
-import { LOG_LEVEL, type LoggerOptions } from './types';
+import { LOG_LEVEL, LEVEL_ORDER, type LoggerOptions, type NormalizedLevel } from './types';
+
+function resolveEnvLogLevel(raw?: string): NormalizedLevel | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase() as NormalizedLevel;
+  return LEVEL_ORDER.includes(normalized) ? normalized : undefined;
+}
 
 /**
  * Default logger instance
@@ -33,23 +41,24 @@ export const defaultLogger = new Logger({
  * Get logger instance
  */
 export function getLogger(options?: LoggerOptions): Logger {
-  // Check if debug mode (from environment variables)
-  const isDebugMode =
-    options?.env?.DEBUG_MODE === 'true' ||
-    options?.env?.NODE_ENV === 'development' ||
-    options?.env?.LOG_LEVEL === 'debug';
+  const explicitDebug = options?.env?.DEBUG_MODE === 'true';
+  const explicitEnvLevel = resolveEnvLogLevel(options?.env?.LOG_LEVEL);
+  const isDevFallback = !explicitEnvLevel && options?.env?.NODE_ENV === 'development';
+  const resolvedMinLevel =
+    options?.minLevel ??
+    (explicitDebug ? LOG_LEVEL.DEBUG : explicitEnvLevel ?? (isDevFallback ? LOG_LEVEL.DEBUG : LOG_LEVEL.INFO));
+  const isDebugMode = explicitDebug || resolvedMinLevel === LOG_LEVEL.DEBUG;
 
-  const debugOptions = {
+  const debugOptions: LoggerOptions = {
     ...options,
     enableDebug: options?.enableDebug ?? isDebugMode,
-    minLevel: options?.minLevel ?? (isDebugMode ? LOG_LEVEL.DEBUG : LOG_LEVEL.INFO),
+    minLevel: resolvedMinLevel,
     enableConsole: options?.enableConsole ?? true,
     enableStructured: options?.enableStructured,
   };
 
-  // Use JSON formatter with color output in debug mode
   if (debugOptions.enableDebug) {
-    debugOptions.formatter = new JsonFormatter();
+    debugOptions.formatter ??= new JsonFormatter();
   }
 
   return new Logger(debugOptions);

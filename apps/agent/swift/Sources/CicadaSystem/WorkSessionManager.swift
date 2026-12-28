@@ -34,6 +34,7 @@ public final class WorkSessionManager: @unchecked Sendable {
         let expiresAtMs: Int64
         let autoLockOnExpiry: Bool
         var timer: DispatchSourceTimer?
+        let onExpire: @Sendable (_ autoLock: Bool) -> Void
     }
 
     private let lock = NSLock()
@@ -62,7 +63,8 @@ public final class WorkSessionManager: @unchecked Sendable {
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
         let delayMs = max(10, Int((durationSeconds * 1000.0).rounded()))
-        timer.schedule(deadline: .now() + .milliseconds(delayMs))
+        // 使用 wallDeadline（系统挂钟时间）而非 Mach 绝对时间，确保睡眠/合盖醒来后已过期租约立即触发到期而非推迟误锁。
+        timer.schedule(wallDeadline: .now() + .milliseconds(delayMs))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let shouldFire: Bool = self.lock.withLock {
@@ -84,7 +86,8 @@ public final class WorkSessionManager: @unchecked Sendable {
                 startedAtMs: nowMs,
                 expiresAtMs: expiresAtMs,
                 autoLockOnExpiry: autoLockOnExpiry,
-                timer: timer
+                timer: timer,
+                onExpire: onExpire
             )
         }
         timer.resume()
@@ -105,8 +108,17 @@ public final class WorkSessionManager: @unchecked Sendable {
 
     public func currentSnapshot(now: Date = Date()) -> WorkSessionSnapshot? {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-        return lock.withLock {
+        var expiredCallback: ((Bool) -> Void)?
+        var expiredAutoLock = false
+        let snapshot: WorkSessionSnapshot? = lock.withLock {
             guard let active = state else { return nil }
+            if nowMs >= active.expiresAtMs {
+                active.timer?.cancel()
+                expiredCallback = active.onExpire
+                expiredAutoLock = active.autoLockOnExpiry
+                state = nil
+                return nil
+            }
             let remainingMs = max(0, active.expiresAtMs - nowMs)
             return WorkSessionSnapshot(
                 sessionId: active.sessionId,
@@ -117,6 +129,12 @@ public final class WorkSessionManager: @unchecked Sendable {
                 autoLockOnExpiry: active.autoLockOnExpiry
             )
         }
+        if let expiredCallback {
+            queue.async {
+                expiredCallback(expiredAutoLock)
+            }
+        }
+        return snapshot
     }
 
     private func cancelTimerOnly() {

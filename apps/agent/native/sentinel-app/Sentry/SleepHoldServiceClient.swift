@@ -21,6 +21,7 @@ final class CicadaDaemonSleepHoldServiceClient: SleepHoldServiceClient {
 
     private struct Request: Codable {
         let action: Action
+        let holder: String
     }
 
     private struct Response: Codable {
@@ -80,7 +81,7 @@ final class CicadaDaemonSleepHoldServiceClient: SleepHoldServiceClient {
     }
 
     private func sendSync(_ action: Action) throws -> Response {
-        var payload = try JSONEncoder().encode(Request(action: action))
+        var payload = try JSONEncoder().encode(Request(action: action, holder: "sentry"))
         payload.append(0x0A)
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)

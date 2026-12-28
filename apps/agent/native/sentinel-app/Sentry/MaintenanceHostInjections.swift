@@ -391,12 +391,11 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
                     didEvaluateAutoOnboarding = true
                     guard !OnboardingCompletionPolicy.isCompleted() else { return }
 
-                    // 主动探测后台服务与守护状态（兼容开机自启或覆盖升级时旧 daemon 重启的 1~2 秒窗口），
-                    // 避免固定 700ms 盲等把已安装/已授权的用户误判为未配置而每次弹窗。
+                    // 仅在轮询前加载一次配置，避免重试窗口内反复覆写用户已开始编辑的草稿；并真正 await 首轮探测结果。
+                    AppModel.shared.config.load()
                     var isDaemonReady = false
                     for attempt in 0 ..< 8 {
-                        AppModel.shared.config.load()
-                        AppModel.shared.localInstrument.refreshFromHost(deviceId: AppModel.shared.config.draft.deviceId)
+                        await AppModel.shared.localInstrument.refreshFromHostAsync(deviceId: AppModel.shared.config.draft.deviceId)
                         let smAgentEnabled = SMAppService.agent(plistName: "com.cicada.agent.plist").status == .enabled
                         if AppModel.shared.localInstrument.isLocalDaemonReady || smAgentEnabled {
                             isDaemonReady = true

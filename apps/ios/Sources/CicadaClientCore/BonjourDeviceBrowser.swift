@@ -132,14 +132,15 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
             } else {
                 switch result.endpoint {
                 case let .service(name, _, domain, _):
-                    let sanitized = name.replacingOccurrences(of: " ", with: "-")
-                    host = "\(sanitized).\(domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")))"
+                    let sanitized = Self.sanitizeMDNSLabel(name)
+                    let trimmedDomain = domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                    host = "\(sanitized).\(trimmedDomain.isEmpty ? "local" : trimmedDomain)"
                 default:
                     host = "cicada-mac.local"
                 }
             }
-            let port = Int(dict["port"] ?? "") ?? 8787
-            guard let endpoint = URL(string: "http://\(host):\(port)"),
+            let port = Int(dict["port"] ?? "") ?? 18787
+            guard let endpoint = Self.makeEndpointURL(host: host, port: port),
                   let discovered = Self.parseTXTRecord(dict, endpoint: endpoint)
             else {
                 continue
@@ -175,5 +176,40 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
             lanEndpoint: endpoint,
             protocolVersion: version
         )
+    }
+
+    static func sanitizeMDNSLabel(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-"))
+        var result = ""
+        var previousDash = false
+        for scalar in raw.unicodeScalars {
+            if allowed.contains(scalar), scalar.isASCII {
+                result.unicodeScalars.append(scalar)
+                previousDash = (scalar == "-")
+            } else if scalar == " " || scalar == "_" {
+                if !result.isEmpty && !previousDash {
+                    result.append("-")
+                    previousDash = true
+                }
+            }
+        }
+        let trimmed = result.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return trimmed.isEmpty ? "cicada-mac" : trimmed
+    }
+
+    static func makeEndpointURL(host rawHost: String, port: Int) -> URL? {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !trimmed.isEmpty, (1 ... 65535).contains(port) else { return nil }
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = trimmed
+        components.port = port
+        if let url = components.url {
+            return url
+        }
+        // 回退处理含 zone ID 或特殊字符的地址
+        let bracketed = trimmed.contains(":") ? "[\(trimmed)]" : trimmed
+        return URL(string: "http://\(bracketed):\(port)")
     }
 }

@@ -36,6 +36,7 @@ public struct DaemonControlRequest: Codable {
     public let leaseMinutes: Int?
     public let enrollmentCode: String?
     public let existingToken: String?
+    public let holder: String?
 
     public init(
         action: DaemonControlAction,
@@ -48,7 +49,8 @@ public struct DaemonControlRequest: Codable {
         pairingScopes: [ControlScope]? = nil,
         leaseMinutes: Int? = nil,
         enrollmentCode: String? = nil,
-        existingToken: String? = nil
+        existingToken: String? = nil,
+        holder: String? = nil
     ) {
         self.action = action
         self.name = name
@@ -61,6 +63,7 @@ public struct DaemonControlRequest: Codable {
         self.leaseMinutes = leaseMinutes
         self.enrollmentCode = enrollmentCode
         self.existingToken = existingToken
+        self.holder = holder
     }
 }
 
@@ -165,11 +168,19 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
     }
 
     public func powerAssertionStart() throws -> DaemonControlResponse {
-        try request(DaemonControlRequest(action: .powerAssertionStart))
+        try powerAssertionStart(holder: nil)
+    }
+
+    public func powerAssertionStart(holder: String?) throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .powerAssertionStart, holder: holder))
     }
 
     public func powerAssertionStop() throws -> DaemonControlResponse {
-        try request(DaemonControlRequest(action: .powerAssertionStop))
+        try powerAssertionStop(holder: nil)
+    }
+
+    public func powerAssertionStop(holder: String?) throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .powerAssertionStop, holder: holder))
     }
 
     public func sentryStart() throws -> DaemonControlResponse {

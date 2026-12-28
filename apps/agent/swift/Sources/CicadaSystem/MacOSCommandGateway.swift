@@ -13,7 +13,8 @@ public final class MacOSCommandGateway {
     private let localPolicyStore: LocalPolicyStore
     public let workSessionManager: WorkSessionManager
     private let holdLock = NSLock()
-    private var explicitPowerHoldActive = false
+    /// 按持有人隔离的独立电源防休眠租约集合（如 `"manual"` 与 `"sentry"`），避免离席守护解锁时误关用户的手动防合盖/常亮。
+    private var activePowerHoldOwners: Set<String> = []
 
     public convenience init() {
         self.init(
@@ -114,22 +115,27 @@ public final class MacOSCommandGateway {
         }
     }
 
-    /// 独立电源防休眠租约（供离席守护 10s 心跳与本机常亮开关使用，绝不覆写或中止用户的限时工作会话）。
-    public func acquirePowerHold() -> CommandExecutionResult {
+    /// 独立电源防休眠租约（供离席守护 10s 心跳与本机常亮开关按持有人隔离使用，绝不互相覆盖或中止限时工作会话）。
+    public func acquirePowerHold(holder: String = "manual") -> CommandExecutionResult {
+        let normalizedHolder = holder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "manual" : holder
         let result = startNoSleepHold()
         if result.success {
-            holdLock.withLock { explicitPowerHoldActive = true }
+            holdLock.withLock { _ = activePowerHoldOwners.insert(normalizedHolder) }
         }
         return result
     }
 
-    /// 释放独立电源防休眠租约；若当前仍有用户限时工作会话在运行，保留防休眠直至工作会话结束。
-    public func releasePowerHold() -> CommandExecutionResult {
-        holdLock.withLock { explicitPowerHoldActive = false }
-        if workSessionManager.currentSnapshot() != nil {
+    /// 释放指定持有人的电源防休眠租约；仅当所有独立持有人均已释放且无限时工作会话时才恢复系统休眠。
+    public func releasePowerHold(holder: String = "manual") -> CommandExecutionResult {
+        let normalizedHolder = holder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "manual" : holder
+        let remainingOwners: Set<String> = holdLock.withLock {
+            activePowerHoldOwners.remove(normalizedHolder)
+            return activePowerHoldOwners
+        }
+        if !remainingOwners.isEmpty || workSessionManager.currentSnapshot() != nil {
             return CommandExecutionResult(
                 success: true,
-                message: "独立电源断言已释放，工作会话仍在运行中",
+                message: "独立电源断言已释放，仍有其他防休眠保护运行中",
                 data: [
                     "no_sleep_state": powerController.noSleepAssertionActive ? "active" : "not_running",
                     "sleep_hold_state": sleepHoldLeaseController.isActive ? "active" : "not_running",
@@ -137,6 +143,13 @@ public final class MacOSCommandGateway {
             )
         }
         return stopNoSleepHold()
+    }
+
+    /// 守护进程退出时立即清理所有工作会话与合盖防休眠租约，避免残留系统级 `SleepDisabled = true`。
+    public func shutdown() {
+        workSessionManager.stop()
+        holdLock.withLock { activePowerHoldOwners.removeAll() }
+        _ = stopNoSleepHold()
     }
 
     private func startNoSleepHold() -> CommandExecutionResult {
@@ -273,16 +286,19 @@ public final class MacOSCommandGateway {
             autoLockOnExpiry: autoLock
         ) { [weak self] shouldLock in
             guard let self else { return }
-            let keepPowerHold = self.holdLock.withLock { self.explicitPowerHoldActive }
+            let keepPowerHold = self.holdLock.withLock { !self.activePowerHoldOwners.isEmpty }
             if !keepPowerHold {
                 _ = self.stopNoSleepHold()
             }
             let shieldActive = (try? self.passiveSentinelClient.request(SentinelControlRequest(action: .status)))?.status?.privacyShieldActive == true
-            // 安全顺序：若隐私幕帘处于开启态或策略开启了到期锁屏，必须先锁屏再撤幕帘，严禁撤幕帘暴露未锁屏桌面。
+            // 安全顺序：若隐私幕帘处于开启态或策略开启了到期锁屏，必须先锁屏并确认成功后再撤幕帘，严禁锁屏失败时暴露桌面。
+            var lockSucceeded = true
             if shouldLock || shieldActive {
-                _ = self.lockScreen()
+                lockSucceeded = self.lockScreen().success
             }
-            if shieldActive {
+            if shieldActive && lockSucceeded {
+                // 等待 loginwindow 完成锁屏覆盖后再撤幕帘，避免瞬间露底。
+                usleep(300_000)
                 _ = try? self.passiveSentinelClient.request(SentinelControlRequest(action: .privacyShieldDisable))
             }
         }
@@ -317,8 +333,24 @@ public final class MacOSCommandGateway {
     private func stopWorkSession(params: [String: Any]) -> CommandExecutionResult {
         let disableShield = Self.boolParam(params, key: "disable_privacy_shield") ?? true
         workSessionManager.stop()
-        holdLock.withLock { explicitPowerHoldActive = false }
-        let stopResult = stopNoSleepHold()
+        // 仅清理普通手动开关（若当前正处于 Sentry 离席守护，保留 sentry 持有的防休眠租约）。
+        let remainingOwners: Set<String> = holdLock.withLock {
+            activePowerHoldOwners.remove("manual")
+            return activePowerHoldOwners
+        }
+        let stopResult: CommandExecutionResult
+        if remainingOwners.isEmpty {
+            stopResult = stopNoSleepHold()
+        } else {
+            stopResult = CommandExecutionResult(
+                success: true,
+                message: "工作会话已结束（离席守护防休眠仍保持运行）",
+                data: [
+                    "no_sleep_state": powerController.noSleepAssertionActive ? "active" : "not_running",
+                    "sleep_hold_state": sleepHoldLeaseController.isActive ? "active" : "not_running",
+                ]
+            )
+        }
         var data = stopResult.data ?? [:]
         data["lease_remaining_sec"] = "0"
         if disableShield {

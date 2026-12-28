@@ -361,8 +361,11 @@ public enum HTTPHealthRouteProber {
                 request.cachePolicy = .reloadIgnoringLocalCacheData
                 request.timeoutInterval = 3.0
                 do {
-                    let (_, response) = try await http.perform(request)
-                    guard response.statusCode == 200 else {
+                    let (data, response) = try await http.perform(request)
+                    guard response.statusCode == 200,
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          obj["ok"] as? Bool == true
+                    else {
                         return RouteProbeResult(candidate: candidate, reachable: false, latencyMs: 9999, observedFingerprint: "")
                     }
                     let rtt = max(1, Int((Date().timeIntervalSince(started) * 1000.0).rounded()))

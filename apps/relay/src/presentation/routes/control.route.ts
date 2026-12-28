@@ -10,8 +10,10 @@
 import {
   CONTROL_SCOPES,
   ErrorCode,
+  getDeprecatedCommandReplacement,
   isValidCommand,
   isValidDeviceId,
+  normalizeDeviceId,
   type ControlScope,
 } from '@cicada/shared';
 import type { MiddlewareContext } from '../../types';
@@ -56,7 +58,7 @@ export function normalizeUnifiedControlRequest(
   fallbackRequestId: string,
   nowMs = Date.now()
 ): { ok: true; payload: NormalizedControlPayload } | { ok: false; status: number; code: string; error: string } {
-  const deviceId = typeof raw.device_id === 'string' ? raw.device_id.trim() : '';
+  const deviceId = typeof raw.device_id === 'string' ? normalizeDeviceId(raw.device_id) : '';
   if (!deviceId || !isValidDeviceId(deviceId)) {
     return {
       ok: false,
@@ -73,11 +75,16 @@ export function normalizeUnifiedControlRequest(
         ? raw.action.trim()
         : '';
   if (!command || !isValidCommand(command)) {
+    const replacement = command ? getDeprecatedCommandReplacement(command) : undefined;
     return {
       ok: false,
       status: 400,
       code: ErrorCode.INVALID_COMMAND,
-      error: !command ? 'command (or action) is required.' : `Unsupported command: ${command}.`,
+      error: !command
+        ? 'command (or action) is required.'
+        : replacement
+          ? `Command "${command}" has been replaced by "${replacement}".`
+          : `Unsupported command: ${command}.`,
     };
   }
 
@@ -132,12 +139,19 @@ export function normalizeUnifiedControlRequest(
   const clientId =
     typeof raw.client_id === 'string' && raw.client_id.trim() ? raw.client_id.trim() : undefined;
 
-  const rawParams =
-    raw.params && typeof raw.params === 'object' && !Array.isArray(raw.params)
-      ? { ...(raw.params as Record<string, unknown>) }
-      : raw.arguments && typeof raw.arguments === 'object' && !Array.isArray(raw.arguments)
-        ? { ...(raw.arguments as Record<string, unknown>) }
-        : undefined;
+  const rawParamsInput = raw.params !== undefined ? raw.params : raw.arguments;
+  let rawParams: Record<string, unknown> | undefined;
+  if (rawParamsInput !== undefined) {
+    if (!rawParamsInput || typeof rawParamsInput !== 'object' || Array.isArray(rawParamsInput)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'invalid_params',
+        error: 'params (or arguments) must be a JSON object.',
+      };
+    }
+    rawParams = { ...(rawParamsInput as Record<string, unknown>) };
+  }
 
   return {
     ok: true,
