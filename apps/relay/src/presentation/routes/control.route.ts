@@ -2,7 +2,7 @@
  * Unified Control Command Route (`POST /v1/control/command`)
  *
  * Shared application-layer entry point for iOS UIKit App, CLI, and MCP Gateway.
- * Accepts both the unified `ControlRequest` schema (`action`, `arguments`, `scope`, `deadline`, `test_session_id`)
+ * Accepts both the unified `ControlRequest` schema (`action`, `arguments`, `scope`, `deadline`)
  * and legacy (`command`, `params`) fields, enforces fail-fast deadlines and scope checks,
  * and dispatches through the Registry Durable Object (zero offline queueing).
  */
@@ -20,7 +20,10 @@ import {
   copyDurableObjectResponse,
   toDurableObjectRequest,
 } from '../../infrastructure/cloudflare/worker-fetch-adapter';
-import { createPublicServerErrorResponse } from '../public-error-response';
+import {
+  createPublicServerErrorResponse,
+  PUBLIC_CONTROL_ERROR_HEADER,
+} from '../public-error-response';
 
 const COMMAND_REQUIRED_SCOPE: Readonly<Record<string, ControlScope>> = {
   ping: 'read:status',
@@ -32,10 +35,6 @@ const COMMAND_REQUIRED_SCOPE: Readonly<Record<string, ControlScope>> = {
   sleep_displays: 'control:work_session',
   privacy_shield_enable: 'control:privacy_shield',
   privacy_shield_disable: 'control:privacy_shield',
-  test_run_start: 'run:tests',
-  test_run_cancel: 'run:tests',
-  test_run_status: 'read:test_logs',
-  test_run_logs: 'read:test_logs',
   lock: 'system:high_risk',
   sentry_start: 'system:high_risk',
   sentry_stop: 'system:high_risk',
@@ -48,6 +47,7 @@ export interface NormalizedControlPayload {
   request_id: string;
   client_id?: string;
   scope?: ControlScope;
+  deadline?: number;
   params?: Record<string, unknown>;
 }
 
@@ -81,6 +81,7 @@ export function normalizeUnifiedControlRequest(
     };
   }
 
+  let deadline: number | undefined;
   if (raw.deadline !== undefined) {
     if (typeof raw.deadline !== 'number' || !Number.isFinite(raw.deadline)) {
       return {
@@ -98,6 +99,7 @@ export function normalizeUnifiedControlRequest(
         error: 'Control request deadline has already expired.',
       };
     }
+    deadline = raw.deadline;
   }
 
   let scope: ControlScope | undefined;
@@ -137,11 +139,6 @@ export function normalizeUnifiedControlRequest(
         ? { ...(raw.arguments as Record<string, unknown>) }
         : undefined;
 
-  let mergedParams = rawParams;
-  if (typeof raw.test_session_id === 'string' && raw.test_session_id.trim()) {
-    mergedParams = { ...(mergedParams ?? {}), test_session_id: raw.test_session_id.trim() };
-  }
-
   return {
     ok: true,
     payload: {
@@ -150,7 +147,8 @@ export function normalizeUnifiedControlRequest(
       request_id: requestId,
       ...(clientId ? { client_id: clientId } : {}),
       ...(scope ? { scope } : {}),
-      ...(mergedParams && Object.keys(mergedParams).length > 0 ? { params: mergedParams } : {}),
+      ...(deadline !== undefined ? { deadline } : {}),
+      ...(rawParams && Object.keys(rawParams).length > 0 ? { params: rawParams } : {}),
     },
   };
 }
@@ -214,7 +212,10 @@ export async function handleControlCommandRoute(context: MiddlewareContext): Pro
         error: 'Device registry is unavailable.',
         timestamp: Date.now(),
       },
-      { status: 503 }
+      {
+        status: 503,
+        headers: { [PUBLIC_CONTROL_ERROR_HEADER]: '1' },
+      }
     );
   }
 

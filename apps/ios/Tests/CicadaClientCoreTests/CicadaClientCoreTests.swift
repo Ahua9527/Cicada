@@ -370,7 +370,7 @@ final class CicadaClientCoreTests: XCTestCase {
             if url.path.hasSuffix("/health") {
                 return (Data(#"{"ok":true}"#.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
             }
-            let startResp = #"{"ok":true,"command":"test_run_start","message":"started","data":{"test_session_id":"tst_99887766","state":"running"}}"#
+            let startResp = #"{"ok":true,"command":"work_session_start","message":"started","data":{"session_id":"ws_99887766","lease_minutes":"120"}}"#
             return (Data(startResp.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
 
@@ -393,10 +393,10 @@ final class CicadaClientCoreTests: XCTestCase {
             http: http
         )
 
-        let res = await client.execute(ControlCommandRequest(deviceId: deviceB, command: "test_run_start", params: ["profile": "swiftpm"]))
+        let res = await client.execute(ControlCommandRequest(deviceId: deviceB, command: "work_session_start", params: ["lease_minutes": "120"]))
         let output = try res.get()
         XCTAssertEqual(output.route.channel, .relay)
-        XCTAssertEqual(dir2.device(for: deviceB)?.activeTestSessionId, "tst_99887766")
+        XCTAssertEqual(output.response.data?["session_id"], "ws_99887766")
     }
 
     func testEd25519SignedLANHealthHMACTransportAndRichStatusHydration() async throws {
@@ -433,7 +433,7 @@ final class CicadaClientCoreTests: XCTestCase {
             XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Cicada-Signature"))
 
             let statusResp = """
-            {"ok":true,"command":"status","message":"ok","latency_ms":2,"data":{"away_mode":"privacy_shield","shield_theme":"fluted_glass","lid_guard_active":"true","sentry_state":"running","lease_remaining_sec":"5400","active_test_session_id":"tst_live01","active_test_state":"running"}}
+            {"ok":true,"command":"status","message":"ok","latency_ms":2,"data":{"away_mode":"privacy_shield","shield_theme":"fluted_glass","lid_guard_active":"true","sentry_state":"running","lease_remaining_sec":"5400"}}
             """
             return (Data(statusResp.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
@@ -469,7 +469,6 @@ final class CicadaClientCoreTests: XCTestCase {
         XCTAssertTrue(hydrated.lidCloseGuardEnabled)
         XCTAssertTrue(hydrated.sentryArmed)
         XCTAssertEqual(hydrated.leaseMinutes, 90)
-        XCTAssertEqual(hydrated.activeTestSessionId, "tst_live01")
     }
 
     func testUnauthorizedResponseMarksDeviceOfflineAndAuthorizationExpired() async throws {
@@ -519,5 +518,163 @@ final class CicadaClientCoreTests: XCTestCase {
         XCTAssertFalse(updated.isOnline)
         XCTAssertTrue(updated.authorizationExpired)
         XCTAssertNil(updated.latencyMs)
+    }
+
+    func testRouteSelectorShortCircuitsLANAndCachesWithinTTL() async throws {
+        final class ProbeRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var channels: [RouteChannel] = []
+            func record(_ channel: RouteChannel) {
+                lock.withLock { channels.append(channel) }
+            }
+            var snapshot: [RouteChannel] { lock.withLock { channels } }
+        }
+
+        let lanURL = try XCTUnwrap(URL(string: "http://192.168.1.40:8787"))
+        let vpnURL = try XCTUnwrap(URL(string: "http://100.64.0.9:8787"))
+        let relayURL = try XCTUnwrap(URL(string: "https://relay.example.com"))
+        let device = MacDeviceRecord(
+            deviceId: deviceA,
+            displayName: "Studio",
+            formFactor: .macStudio,
+            publicKeyFingerprint: fpA,
+            lanEndpoint: lanURL,
+            vpnEndpoint: vpnURL,
+            relayEndpoint: relayURL
+        )
+
+        let recorder = ProbeRecorder()
+        let selector = RouteSelector(cacheTTL: 30) { candidate in
+            recorder.record(candidate.channel)
+            return RouteProbeResult(candidate: candidate, reachable: true, latencyMs: 4, observedFingerprint: self.fpA)
+        }
+
+        let r1 = await selector.selectRoute(for: device)
+        XCTAssertEqual(r1?.channel, .lan)
+        XCTAssertEqual(recorder.snapshot, [.lan], "LAN hit should short-circuit without probing VPN or Relay")
+
+        let r2 = await selector.selectRoute(for: device)
+        XCTAssertEqual(r2?.channel, .lan)
+        XCTAssertEqual(recorder.snapshot, [.lan], "Second selectRoute within TTL should reuse cached route")
+
+        selector.invalidateStickyRoute(deviceId: deviceA)
+        let r3 = await selector.selectRoute(for: device)
+        XCTAssertEqual(r3?.channel, .lan)
+        XCTAssertEqual(recorder.snapshot, [.lan, .lan], "Invalidate should force fresh probe")
+    }
+
+    func testCommandNotAllowed403DoesNotMarkDeviceExpiredOrOffline() async throws {
+        let relayURL = try XCTUnwrap(URL(string: "https://relay.example.com"))
+        let http = StubHTTPPerformer { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/health") {
+                return (Data(#"{"ok":true}"#.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            let body = #"{"ok":false,"code":"command_not_allowed","error":"Command sentry_stop is not in grant"}"#
+            return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let directory = DeviceDirectory(initialDevices: [
+            MacDeviceRecord(
+                deviceId: deviceA,
+                displayName: "Work Mac",
+                formFactor: .macBookPro,
+                publicKeyFingerprint: fpA,
+                relayEndpoint: relayURL,
+                isOnline: true,
+                activeRoute: .relay,
+                latencyMs: 25
+            ),
+        ])
+        let store = AuthorizationStore(keychain: InMemoryKeychainStore())
+        try store.save(
+            DeviceAuthorizationGrant(
+                grantId: "grant-limited",
+                deviceId: deviceA,
+                publicKeyFingerprint: fpA,
+                bearerToken: "cicada_tk_limited_scope",
+                scopes: [.readStatus],
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+        )
+        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http))
+        let client = CicadaControlClient(directory: directory, authorizationStore: store, routeSelector: selector, http: http)
+
+        let res = await client.execute(ControlCommandRequest(deviceId: deviceA, command: "sentry_stop"))
+        guard case let .failure(.commandNotAllowed(detail)) = res else {
+            return XCTFail("Expected commandNotAllowed, got \(res)")
+        }
+        XCTAssertEqual(detail, "Command sentry_stop is not in grant")
+        let updated = try XCTUnwrap(directory.device(for: deviceA))
+        XCTAssertTrue(updated.isOnline, "Single denied command must keep device online")
+        XCTAssertFalse(updated.authorizationExpired, "Single denied command must not mark device authorizationExpired")
+    }
+
+    func testHighRiskCommandFailsOverFromStaleStickyLANToRelay() async throws {
+        final class NetworkToggle: @unchecked Sendable {
+            private let lock = NSLock()
+            var lanAlive = true
+            func isLanAlive() -> Bool { lock.withLock { lanAlive } }
+            func killLan() { lock.withLock { lanAlive = false } }
+        }
+
+        let lanURL = try XCTUnwrap(URL(string: "http://192.168.1.44:8787"))
+        let relayURL = try XCTUnwrap(URL(string: "https://relay.example.com"))
+        let toggle = NetworkToggle()
+
+        let http = StubHTTPPerformer { request in
+            let url = try XCTUnwrap(request.url)
+            if url.host == "192.168.1.44" {
+                if !toggle.isLanAlive() {
+                    throw URLError(.cannotConnectToHost)
+                }
+                if url.path.hasSuffix("/v1/local/health") {
+                    let body = """
+                    {"ok":true,"auth_required":true,"device_id":"\(self.deviceA)","public_key_fingerprint":"\(self.fpA)"}
+                    """
+                    return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+                return (Data(#"{"ok":true,"command":"status","message":"ok"}"#.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            if url.path.hasSuffix("/health") {
+                return (Data(#"{"ok":true}"#.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            return (Data(#"{"ok":true,"command":"lock","message":"已锁屏","latency_ms":28}"#.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let directory = DeviceDirectory(initialDevices: [
+            MacDeviceRecord(
+                deviceId: deviceA,
+                displayName: "Mobile Mac",
+                formFactor: .macBookPro,
+                publicKeyFingerprint: fpA,
+                lanEndpoint: lanURL,
+                relayEndpoint: relayURL
+            ),
+        ])
+        let store = AuthorizationStore(keychain: InMemoryKeychainStore())
+        try store.save(
+            DeviceAuthorizationGrant(
+                grantId: "grant-failover",
+                deviceId: deviceA,
+                publicKeyFingerprint: fpA,
+                bearerToken: "cicada_tk_failover",
+                scopes: ClientScope.allCases,
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+        )
+        let selector = RouteSelector(cacheTTL: 60, prober: HTTPHealthRouteProber.makeProber(http: http))
+        let client = CicadaControlClient(directory: directory, authorizationStore: store, routeSelector: selector, http: http)
+
+        // First status succeeds on LAN and primes the sticky/cached route.
+        let initial = try await client.execute(ControlCommandRequest(deviceId: deviceA, command: "status")).get()
+        XCTAssertEqual(initial.route.channel, .lan)
+
+        // Simulate leaving Wi-Fi onto cellular; high-risk lock must invalidate stale LAN and fail over to Relay.
+        toggle.killLan()
+        let lockOut = try await client.execute(ControlCommandRequest(deviceId: deviceA, command: "lock"), isHighRisk: true).get()
+        XCTAssertTrue(lockOut.response.ok)
+        XCTAssertEqual(lockOut.route.channel, .relay)
+        XCTAssertEqual(directory.device(for: deviceA)?.activeRoute, .relay)
     }
 }

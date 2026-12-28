@@ -49,6 +49,8 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private let haptic = UIImpactFeedbackGenerator(style: .medium)
     private var bonjourBrowser: BonjourDeviceBrowser?
     private var foregroundObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
+    private var showingLockConfirmation = false
 
     public init(client: CicadaControlClient, pairingManager: PairingManager) {
         self.client = client
@@ -60,6 +62,9 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         bonjourBrowser?.stop()
         if let foregroundObserver {
             NotificationCenter.default.removeObserver(foregroundObserver)
+        }
+        if let backgroundObserver {
+            NotificationCenter.default.removeObserver(backgroundObserver)
         }
     }
 
@@ -83,11 +88,21 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             self?.startBonjourEndpointRefresher()
             self?.syncActiveDeviceStatusSilently()
         }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.bonjourBrowser?.stop()
+            self?.bonjourBrowser = nil
+        }
         reloadFromDirectory()
     }
 
     /// 仅对已配对且公钥指纹一致的 Mac 自动刷新 Bonjour 广播的最新局域网端口（绝不自动信任未知设备）。
     private func startBonjourEndpointRefresher() {
+        bonjourBrowser?.stop()
+        bonjourBrowser = nil
         let browser = BonjourDeviceBrowser(pairingManager: pairingManager) { [weak self] discovered in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -418,7 +433,19 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         }
 
         slideToLockView.onConfirmed = { [weak self] in
-            self?.dispatchCommand("lock", isHighRisk: true)
+            guard let self, let device = self.client.directory.activeDevice else { return }
+            let previousMode = device.protectionMode
+            self.dispatchCommand(
+                "lock",
+                isHighRisk: true,
+                onSuccess: { [weak self] in
+                    self?.showingLockConfirmation = false
+                    self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .systemLock }
+                },
+                rollback: { [weak self] in
+                    self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = previousMode }
+                }
+            )
         }
     }
 
@@ -438,13 +465,26 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         let hours = minutes / 60
         let mins = minutes % 60
         leaseValueLabel.text = String(format: "%02d:%02d", hours, mins)
-        let activeForm = client.directory.activeDevice?.formFactor ?? .macBookPro
+        let active = client.directory.activeDevice
+        let activeForm = active?.formFactor ?? .macBookPro
         let guardWord = (activeForm == .macStudio || activeForm == .macMini) ? "熄屏保持运行" : "合盖保持运行"
-        leaseMinutesBadge.text = "\(minutes) 分钟 · \(guardWord)"
+        if active?.lidCloseGuardEnabled == true {
+            leaseMinutesBadge.text = "\(minutes) 分钟 · 已开启\(guardWord)"
+            leaseMinutesBadge.textColor = GalleryPalette.jadeText
+        } else {
+            leaseMinutesBadge.text = "\(minutes) 分钟 · 拖动即开启\(guardWord)"
+            leaseMinutesBadge.textColor = GalleryPalette.inkSecondary
+        }
     }
 
     public func reloadFromDirectory() {
         let active = client.directory.activeDevice
+        let hasDevice = (active != nil)
+        leaseSlider.isUserInteractionEnabled = hasDevice
+        leaseSlider.alpha = hasDevice ? 1.0 : 0.48
+        protectionSegment.isUserInteractionEnabled = hasDevice
+        protectionSegment.alpha = hasDevice ? 1.0 : 0.48
+
         if let active {
             heroImageView.image = HardwareCutoutLoader.image(for: active.formFactor)
             heroDeviceNameLabel.text = active.displayName
@@ -476,10 +516,15 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             leaseSlider.setMinutes(clampedMinutes, animated: false)
             updateLeaseDisplay(minutes: clampedMinutes)
 
-            let modeIdx = ProtectionVisualMode.allCases.firstIndex(of: active.protectionMode) ?? 0
+            if active.protectionMode == .systemLock {
+                showingLockConfirmation = false
+            }
+            let effectiveMode: ProtectionVisualMode = showingLockConfirmation ? .systemLock : active.protectionMode
+            let modeIdx = ProtectionVisualMode.allCases.firstIndex(of: effectiveMode) ?? 0
             protectionSegment.setSelectedIndex(modeIdx, animated: false)
-            slideToLockView.isHidden = active.protectionMode != .systemLock
+            slideToLockView.isHidden = !showingLockConfirmation
         } else {
+            showingLockConfirmation = false
             let symbolConfig = UIImage.SymbolConfiguration(pointSize: 78, weight: .ultraLight)
             heroImageView.image = UIImage(systemName: "macbook", withConfiguration: symbolConfig)
             heroImageView.tintColor = GalleryPalette.inkSecondary
@@ -491,6 +536,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             routeBadgeButton.configuration = config
             leaseValueLabel.text = "--:--"
             leaseMinutesBadge.text = "连接电脑后可设置时长"
+            leaseMinutesBadge.textColor = GalleryPalette.inkSecondary
             slideToLockView.isHidden = true
         }
 
@@ -612,7 +658,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         meta.font = GalleryTypography.caption
 
         let progress = UIProgressView(progressViewStyle: .bar)
-        progress.progress = Float(min(max(device.testProgressFraction > 0 ? device.testProgressFraction : Double(device.leaseMinutes) / 240.0, 0.08), 1.0))
+        progress.progress = Float(min(max(Double(device.leaseMinutes) / 240.0, 0.08), 1.0))
         progress.progressTintColor = isSelected ? GalleryPalette.jadeMid : GalleryPalette.jadeBright
         progress.trackTintColor = GalleryPalette.recessedTrack
         progress.layer.cornerRadius = 2
@@ -641,6 +687,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             if self.client.directory.activeDevice?.deviceId == device.deviceId {
                 self.openActiveDeviceDetail()
             } else {
+                self.showingLockConfirmation = false
                 self.client.directory.select(deviceId: device.deviceId)
                 self.reloadFromDirectory()
                 self.syncActiveDeviceStatusSilently()
@@ -653,9 +700,16 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private func commitLeaseMinutes(_ minutes: Int) {
         guard let device = client.directory.activeDevice else { return }
         let previousMinutes = device.leaseMinutes
-        client.directory.update(deviceId: device.deviceId) { $0.leaseMinutes = minutes }
+        let previousLidGuard = device.lidCloseGuardEnabled
+        client.directory.update(deviceId: device.deviceId) {
+            $0.leaseMinutes = minutes
+            $0.lidCloseGuardEnabled = true
+        }
         dispatchCommand("work_session_start", params: ["lease_minutes": String(minutes)]) { [weak self] in
-            self?.client.directory.update(deviceId: device.deviceId) { $0.leaseMinutes = previousMinutes }
+            self?.client.directory.update(deviceId: device.deviceId) {
+                $0.leaseMinutes = previousMinutes
+                $0.lidCloseGuardEnabled = previousLidGuard
+            }
         }
     }
 
@@ -664,35 +718,47 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         guard index >= 0, index < modes.count,
               let device = client.directory.activeDevice
         else { return }
-        let previousMode = device.protectionMode
+        let actualMode = device.protectionMode
         let selected = modes[index]
-        client.directory.update(deviceId: device.deviceId) { $0.protectionMode = selected }
-        UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4) {
-            self.slideToLockView.isHidden = selected != .systemLock
-            self.contentStack.layoutIfNeeded()
-        }
 
         switch selected {
         case .awake:
-            if previousMode == .privacyShield {
+            showingLockConfirmation = false
+            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4) {
+                self.slideToLockView.isHidden = true
+                self.contentStack.layoutIfNeeded()
+            }
+            if actualMode == .privacyShield {
+                client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .awake }
                 dispatchCommand("privacy_shield_disable") { [weak self] in
-                    self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = previousMode }
+                    self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = actualMode }
                 }
             }
         case .privacyShield:
+            showingLockConfirmation = false
+            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4) {
+                self.slideToLockView.isHidden = true
+                self.contentStack.layoutIfNeeded()
+            }
+            client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .privacyShield }
             dispatchCommand("privacy_shield_enable", params: ["theme": device.shieldTheme.rawValue]) { [weak self] in
-                self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = previousMode }
+                self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = actualMode }
             }
         case .systemLock:
-            break
+            // 仅展开滑动锁屏确认条，绝不提前改写设备真实保护状态（避免未滑动就显示「已锁屏」或切回常亮漏发解除幕帘）。
+            showingLockConfirmation = true
+            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4) {
+                self.slideToLockView.isHidden = false
+                self.contentStack.layoutIfNeeded()
+            }
         }
-        reloadFromDirectory()
     }
 
     private func dispatchCommand(
         _ command: String,
         params: [String: String] = [:],
         isHighRisk: Bool = false,
+        onSuccess: (() -> Void)? = nil,
         rollback: (() -> Void)? = nil
     ) {
         guard let device = client.directory.activeDevice else { return }
@@ -704,6 +770,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 switch result {
                 case let .success(output):
                     if output.response.ok {
+                        onSuccess?()
                         if let msg = output.response.message, !msg.isEmpty {
                             self.showToast(msg, isError: false)
                         }

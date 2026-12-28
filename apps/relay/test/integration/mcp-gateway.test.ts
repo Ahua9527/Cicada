@@ -1,6 +1,6 @@
 /**
  * Streamable HTTP MCP Gateway 集成测试
- * 验证多设备授权隔离、10 个受控能力工具、禁止任意 Shell 与离线 fail-fast。
+ * 验证多设备授权隔离、6 个受控能力工具、禁止任意 Shell 与离线 fail-fast。
  */
 
 import { CicadaRelayApp } from '../../src/presentation/app';
@@ -66,7 +66,7 @@ describe('MCP Gateway Integration Tests', () => {
     );
   };
 
-  it('handles initialize and tools/list returning the exact 10 capability-scoped tools', async () => {
+  it('handles initialize and tools/list returning the exact 6 capability-scoped tools', async () => {
     const env = makeEnv(() => Response.json({ ok: true }));
 
     const initRes = await postMcp(env, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
@@ -77,7 +77,7 @@ describe('MCP Gateway Integration Tests', () => {
     const listRes = await postMcp(env, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as any;
-    expect(listJson.result.tools).toHaveLength(10);
+    expect(listJson.result.tools).toHaveLength(6);
     expect(listJson.result.tools.map((t: any) => t.name)).toEqual(
       MCP_TOOL_DEFINITIONS.map(t => t.name)
     );
@@ -109,7 +109,7 @@ describe('MCP Gateway Integration Tests', () => {
     expect(missingBody.error.data.code).toBe('invalid_device_id');
   });
 
-  it('rejects arbitrary shell tools and invalid test_run profiles', async () => {
+  it('rejects arbitrary shell tools and invalid privacy_shield theme', async () => {
     const env = makeEnv(() => Response.json({ ok: true }));
 
     const unknownTool = await postMcp(
@@ -126,25 +126,25 @@ describe('MCP Gateway Integration Tests', () => {
     const unknownBody = (await unknownTool.json()) as any;
     expect(unknownBody.error.data.code).toBe('tool_not_allowed');
 
-    const badProfile = await postMcp(
+    const badTheme = await postMcp(
       env,
       {
         jsonrpc: '2.0',
         id: 6,
         method: 'tools/call',
         params: {
-          name: 'test_run.start',
-          arguments: { device_id: validDeviceA, profile: 'bash' },
+          name: 'privacy_shield.enable',
+          arguments: { device_id: validDeviceA, theme: 'invalid_theme' },
         },
       },
       validToken
     );
-    expect(badProfile.status).toBe(400);
-    const badProfileBody = (await badProfile.json()) as any;
-    expect(badProfileBody.error.data.code).toBe('invalid_test_profile');
+    expect(badTheme.status).toBe(400);
+    const badThemeBody = (await badTheme.json()) as any;
+    expect(badThemeBody.error.data.code).toBe('invalid_theme');
   });
 
-  it('lists only authorized devices and dispatches work_session/test_run to target device', async () => {
+  it('lists only authorized devices and dispatches work_session to target device', async () => {
     const dispatched: Array<{ pathname: string; body: any }> = [];
     const env = makeEnv(async req => {
       const url = new URL(req.url);
@@ -157,7 +157,7 @@ describe('MCP Gateway Integration Tests', () => {
               connected: true,
               last_seen: Date.now(),
               grant_id: 'g-1',
-              allowed_commands: ['status', 'work_session_start', 'test_run_start'],
+              allowed_commands: ['status', 'work_session_start', 'privacy_shield_enable'],
               expires_at: Date.now() + 60_000,
             },
           ],
@@ -174,9 +174,10 @@ describe('MCP Gateway Integration Tests', () => {
         }
         return Response.json({
           ok: true,
+          success: true,
           command: (body as any).command,
           message: 'ok',
-          data: { test_session_id: 'tst_12345678', state: 'running' },
+          data: { session_id: 'ws_12345678', lease_minutes: '120' },
           latency_ms: 14,
         });
       }
@@ -201,8 +202,8 @@ describe('MCP Gateway Integration Tests', () => {
         id: 8,
         method: 'tools/call',
         params: {
-          name: 'test_run.start',
-          arguments: { device_id: validDeviceA, profile: 'swiftpm', filter: 'PrivacyShieldTests' },
+          name: 'work_session.start',
+          arguments: { device_id: validDeviceA, lease_minutes: 120, privacy_shield: true, theme: 'fluted_glass' },
         },
       },
       validToken
@@ -210,10 +211,11 @@ describe('MCP Gateway Integration Tests', () => {
     expect(runRes.status).toBe(200);
     const runBody = (await runRes.json()) as any;
     expect(runBody.result.isError).toBe(false);
-    expect(dispatched[0].body.command).toBe('test_run_start');
+    expect(dispatched[0].body.command).toBe('work_session_start');
     expect(dispatched[0].body.params).toEqual({
-      profile: 'swiftpm',
-      filter: 'PrivacyShieldTests',
+      lease_minutes: 120,
+      privacy_shield: true,
+      theme: 'fluted_glass',
     });
 
     const offlineRes = await postMcp(
@@ -259,8 +261,7 @@ describe('MCP Gateway Integration Tests', () => {
         headers: { 'Content-Type': 'application/json', Authorization: validToken },
         body: JSON.stringify({
           device_id: validDeviceA,
-          action: 'test_run_status',
-          test_session_id: 'tst_expired',
+          action: 'status',
           deadline: Date.now() - 1000,
         }),
       }),
@@ -296,10 +297,9 @@ describe('MCP Gateway Integration Tests', () => {
           request_id: 'req-ctrl-1',
           client_id: 'ios-16-pro',
           device_id: validDeviceA,
-          action: 'test_run_logs',
-          scope: 'read:test_logs',
-          arguments: { cursor: 10, limit: 40 },
-          test_session_id: 'tst_abc123',
+          action: 'work_session_start',
+          scope: 'control:work_session',
+          arguments: { lease_minutes: 120, privacy_shield: true },
           deadline: Date.now() + 30_000,
         }),
       }),
@@ -309,12 +309,56 @@ describe('MCP Gateway Integration Tests', () => {
     expect(okRes.status).toBe(200);
     expect(dispatched).toHaveLength(1);
     expect(dispatched[0]).toEqual({
-      device_id: validDeviceA,
-      command: 'test_run_logs',
       request_id: 'req-ctrl-1',
       client_id: 'ios-16-pro',
-      scope: 'read:test_logs',
-      params: { cursor: 10, limit: 40, test_session_id: 'tst_abc123' },
+      device_id: validDeviceA,
+      command: 'work_session_start',
+      scope: 'control:work_session',
+      deadline: expect.any(Number),
+      params: { lease_minutes: 120, privacy_shield: true },
     });
+  });
+
+  it('supports Streamable HTTP MCP 405 on GET/DELETE, 202 on notifications/*, 200/-32601 on unknown method, and treats success:false as error', async () => {
+    const env = makeEnv(async req => {
+      const url = new URL(req.url);
+      if (url.pathname === '/v1/control/command') {
+        return Response.json({
+          ok: true,
+          success: false,
+          command: 'privacy_shield_enable',
+          message: 'Sentinel unavailable',
+        });
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    });
+
+    const getRes = await app.handle(new Request('http://localhost/mcp', { method: 'GET' }), env, mockCtx);
+    expect(getRes.status).toBe(405);
+    expect(getRes.headers.get('Allow')).toContain('POST');
+
+    const delRes = await app.handle(new Request('http://localhost/mcp', { method: 'DELETE' }), env, mockCtx);
+    expect(delRes.status).toBe(405);
+
+    const notifRes = await postMcp(env, { jsonrpc: '2.0', method: 'notifications/cancelled', params: {} });
+    expect(notifRes.status).toBe(202);
+
+    const unknownMethod = await postMcp(env, { jsonrpc: '2.0', id: 20, method: 'resources/list' });
+    expect(unknownMethod.status).toBe(200);
+    expect(((await unknownMethod.json()) as any).error.code).toBe(-32601);
+
+    const failedCmd = await postMcp(
+      env,
+      {
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'privacy_shield.enable', arguments: { device_id: validDeviceA } },
+      },
+      validToken
+    );
+    expect(failedCmd.status).toBe(200);
+    const failedBody = (await failedCmd.json()) as any;
+    expect(failedBody.result.isError).toBe(true);
   });
 });

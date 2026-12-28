@@ -628,6 +628,47 @@ struct OnboardingPermissionsSheet: View {
 
             Spacer(minLength: DesignMetrics.Spacing.s1)
 
+            if !localInstrument.pendingPairingRequests.isEmpty {
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
+                    Text("待确认连接")
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(CicadaPalette.amberDark)
+                    ForEach(localInstrument.pendingPairingRequests) { pending in
+                        HStack(spacing: DesignMetrics.Spacing.s2) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(pending.clientName)
+                                    .font(CicadaTypography.caption)
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text("请求访问本机")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Color.white.opacity(0.60))
+                            }
+                            Spacer()
+                            Button {
+                                localInstrument.rejectPendingPairing(requestId: pending.requestId)
+                            } label: {
+                                Text("拒绝").padding(.horizontal, DesignMetrics.Spacing.s2)
+                            }
+                            .buttonStyle(CicadaSoftPillButtonStyle(isDark: true, height: 28))
+
+                            Button {
+                                localInstrument.approvePendingPairing(
+                                    requestId: pending.requestId,
+                                    scopes: ControlScope.iosDefaultScopes
+                                )
+                            } label: {
+                                Text("允许连接").padding(.horizontal, DesignMetrics.Spacing.s3)
+                            }
+                            .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 28))
+                        }
+                        .padding(DesignMetrics.Spacing.s2)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                    }
+                }
+            }
+
             if localInstrument.hasActiveDaemonChallenge,
                let qrImage = makeQRCodeImage(
                    from: localInstrument.pairingQRPayload(
@@ -667,6 +708,22 @@ struct OnboardingPermissionsSheet: View {
                     }
                 }
                 .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
+            } else if isAgentReady {
+                VStack(spacing: DesignMetrics.Spacing.s3) {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 38, weight: .ultraLight))
+                        .foregroundStyle(CicadaPalette.jadeDarkBright)
+                    Text("配对码已过期或已使用")
+                        .font(CicadaTypography.body)
+                        .foregroundStyle(Color.white.opacity(0.82))
+                    Button {
+                        copiedPairCode = false
+                        localInstrument.rotatePairingCode()
+                    } label: {
+                        Text("生成新配对码").padding(.horizontal, DesignMetrics.Spacing.s5)
+                    }
+                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 36))
+                }
             } else {
                 VStack(spacing: DesignMetrics.Spacing.s3) {
                     Image(systemName: "qrcode")
@@ -682,6 +739,13 @@ struct OnboardingPermissionsSheet: View {
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 36))
                 }
+            }
+
+            if let feedback = actionFeedback, !feedback.isEmpty {
+                Text(feedback)
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(Color.white.opacity(0.76))
+                    .multilineTextAlignment(.center)
             }
 
             Spacer(minLength: DesignMetrics.Spacing.s1)
@@ -803,7 +867,6 @@ struct OnboardingPermissionsSheet: View {
                 actionFeedback = "后台服务已开启"
             case .requiresApproval:
                 actionFeedback = "请在系统设置「登录项与扩展」中允许后台运行"
-                SystemSettings.open(.loginItems)
             case .failed:
                 actionFeedback = "开启未成功，可复制备用命令在终端执行"
             }
@@ -827,7 +890,6 @@ struct OnboardingPermissionsSheet: View {
                 _ = await localInstrument.setLidSleepPreventionAsync(enabled: true)
             case .requiresApproval:
                 actionFeedback = "请在系统设置「登录项与扩展」中允许后台运行"
-                SystemSettings.open(.loginItems)
             case .failed:
                 actionFeedback = "开启未成功，请稍后重试"
             }
@@ -850,7 +912,9 @@ struct OnboardingPermissionsSheet: View {
         cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
         locationPermission.refreshStatus()
 
-        appModel.config.load()
+        if step == .welcome {
+            appModel.config.load()
+        }
         localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
         if localInstrument.isLocalDaemonReady {
             localInstrument.ensurePairingChallenge()

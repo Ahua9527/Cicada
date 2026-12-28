@@ -1,3 +1,4 @@
+import CicadaUI
 import CoreAudio
 import Foundation
 
@@ -110,6 +111,27 @@ struct StartupCheckSnapshot {
     let batteryLevel: Int?
     let hasDefaultSpeaker: Bool
     let systemVolume: Float?
+    let hasClamshellAndBattery: Bool
+
+    init(
+        clamshellClosed: Bool?,
+        screenLocked: Bool?,
+        wifiConnected: Bool,
+        powerConnected: Bool,
+        batteryLevel: Int?,
+        hasDefaultSpeaker: Bool,
+        systemVolume: Float?,
+        hasClamshellAndBattery: Bool = true
+    ) {
+        self.clamshellClosed = clamshellClosed
+        self.screenLocked = screenLocked
+        self.wifiConnected = wifiConnected
+        self.powerConnected = powerConnected
+        self.batteryLevel = batteryLevel
+        self.hasDefaultSpeaker = hasDefaultSpeaker
+        self.systemVolume = systemVolume
+        self.hasClamshellAndBattery = hasClamshellAndBattery
+    }
 }
 
 protocol StartupCheckProviding {
@@ -118,14 +140,16 @@ protocol StartupCheckProviding {
 
 struct DeviceStartupCheckProvider: StartupCheckProviding {
     func snapshot() -> StartupCheckSnapshot {
-        .init(
+        let profile = MacHardwareProfile.current
+        return .init(
             clamshellClosed: DeviceCheck.isMacLidClosed(),
             screenLocked: DeviceCheck.isMacLocked(),
             wifiConnected: DeviceCheck.isConnectedToWirelessNetwork(),
             powerConnected: DeviceCheck.isConnectedToPower(),
             batteryLevel: DeviceCheck.getBatteryLevel(),
             hasDefaultSpeaker: AlarmEngine.defaultSpeakerDevice() != kAudioDeviceUnknown,
-            systemVolume: AlarmEngine.readSystemVolume()
+            systemVolume: AlarmEngine.readSystemVolume(),
+            hasClamshellAndBattery: !profile.isDesktop
         )
     }
 }
@@ -134,9 +158,13 @@ enum StartupDiagnosticsEvaluator {
     static func evaluate(_ snapshot: StartupCheckSnapshot) -> [StartupDiagnostic] {
         var diagnostics: [StartupDiagnostic] = []
 
-        appendFailureIfNil(snapshot.clamshellClosed, id: "clamshell-state", to: &diagnostics)
+        if snapshot.hasClamshellAndBattery {
+            appendFailureIfNil(snapshot.clamshellClosed, id: "clamshell-state", to: &diagnostics)
+        }
         appendFailureIfNil(snapshot.screenLocked, id: "screen-lock-state", to: &diagnostics)
-        appendFailureIfNil(snapshot.batteryLevel, id: "battery-level", to: &diagnostics)
+        if snapshot.hasClamshellAndBattery {
+            appendFailureIfNil(snapshot.batteryLevel, id: "battery-level", to: &diagnostics)
+        }
 
         if !snapshot.hasDefaultSpeaker {
             diagnostics.append(.defaultSpeakerUnavailable)

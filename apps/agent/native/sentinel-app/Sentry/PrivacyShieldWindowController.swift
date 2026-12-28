@@ -18,6 +18,8 @@ final class PrivacyShieldWindowController {
     private weak var boundModel: PrivacyShieldModel?
     private var weatherController: ShieldWeatherController?
     private var savedPresentationOptions: NSApplication.PresentationOptions?
+    private var savedActivationPolicy: NSApplication.ActivationPolicy?
+    private var screenParametersObserver: NSObjectProtocol?
 
     private init() {}
 
@@ -30,7 +32,8 @@ final class PrivacyShieldWindowController {
         model.onEngageChanged = { [weak self] engaged in
             guard let self else { return }
             if engaged {
-                if model.environment.scene == .clock || (model.environment.scene == .live && model.environment.weather == nil) {
+                let hasFreshWeather = model.environment.weather.map { Date() < $0.expires } ?? false
+                if model.environment.scene == .clock || (model.environment.scene == .live && !hasFreshWeather) {
                     self.weatherController?.beginIfAlreadyAuthorized()
                 }
                 self.presentAllScreens(model: model)
@@ -38,8 +41,11 @@ final class PrivacyShieldWindowController {
                 self.dismissAllScreens()
             }
         }
+        model.onAuthenticateUnlockOutcome = { [weak self] in
+            await self?.authenticateOwnerOutcome() ?? .failed(nil)
+        }
         model.onAuthenticateUnlock = { [weak self] in
-            await self?.authenticateOwner() ?? false
+            await self?.authenticateOwnerOutcome() == .authenticated
         }
         model.onEscalateToSystemLock = { [weak self] in
             self?.boundModel?.disengage()
@@ -60,16 +66,25 @@ final class PrivacyShieldWindowController {
     func presentAllScreens(model: PrivacyShieldModel) {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return }
-        // 若幕帘窗口已按当前屏幕数完整展示，仅切换主题时复用现有窗口以实现 0 闪烁切换
-        if windows.count == screens.count, windows.allSatisfy(\.isVisible) {
+
+        installScreenObserverIfNeeded()
+
+        // 若幕帘窗口已按当前屏幕集合完整展示，直接复用并同步 frame，避免闪烁与卸载系统拦截策略。
+        if windows.count == screens.count,
+           windows.allSatisfy(\.isVisible),
+           zip(windows, screens).allSatisfy({ $0.screen == $1 }) {
             for (window, screen) in zip(windows, screens) {
                 window.setFrame(screen.frame, display: true)
                 window.orderFrontRegardless()
             }
+            applyShieldPresentationLockdown()
+            NSApp.activate(ignoringOtherApps: true)
+            windows.first?.makeKeyAndOrderFront(nil)
             return
         }
 
-        dismissAllScreens()
+        // 重建窗口时保留屏幕监听与系统级拦截策略，避免外接屏热插拔瞬间闪出 Dock 或允许 Cmd+Tab。
+        teardownWindowsOnly()
 
         for (index, screen) in screens.enumerated() {
             let isPrimary = (index == 0)
@@ -94,6 +109,48 @@ final class PrivacyShieldWindowController {
             window.orderFrontRegardless()
             windows.append(window)
         }
+
+        applyShieldPresentationLockdown()
+        NSApp.activate(ignoringOtherApps: true)
+        // 确保挂载 LAAuthenticationView 的主屏窗口成为 key window，实现无需点击直接轻触 Touch ID 解锁。
+        windows.first?.makeKeyAndOrderFront(nil)
+    }
+
+    func dismissAllScreens() {
+        removeScreenObserver()
+        teardownWindowsOnly()
+        // 必须先恢复 presentationOptions，再还原 activationPolicy（仅 .regular 状态下允许修改 presentationOptions）。
+        if let saved = savedPresentationOptions {
+            if NSApp.activationPolicy() == .regular {
+                NSApp.presentationOptions = saved
+            }
+            savedPresentationOptions = nil
+        }
+        if let savedPolicy = savedActivationPolicy {
+            NSApp.setActivationPolicy(savedPolicy)
+            savedActivationPolicy = nil
+        }
+    }
+
+    private func teardownWindowsOnly() {
+        for window in windows {
+            window.orderOut(nil)
+            window.contentViewController = nil
+            window.close()
+        }
+        windows.removeAll()
+    }
+
+    private func applyShieldPresentationLockdown() {
+        // 菜单栏常驻模式默认使用 .accessory；若不临时切为 .regular，AppKit 会忽略 presentationOptions，
+        // 导致旁人可通过 Cmd+Tab / Cmd+H / Dock 绕过隐私幕帘。
+        if savedActivationPolicy == nil {
+            let currentPolicy = NSApp.activationPolicy()
+            if currentPolicy != .regular {
+                savedActivationPolicy = currentPolicy
+                NSApp.setActivationPolicy(.regular)
+            }
+        }
         if NSApp.activationPolicy() == .regular {
             if savedPresentationOptions == nil {
                 savedPresentationOptions = NSApp.presentationOptions
@@ -107,36 +164,51 @@ final class PrivacyShieldWindowController {
                 .disableProcessSwitching,
             ]
         }
-        NSApp.activate(ignoringOtherApps: true)
-        // 确保挂载 LAAuthenticationView 的主屏窗口成为 key window，实现无需点击直接轻触 Touch ID 解锁。
-        windows.first?.makeKeyAndOrderFront(nil)
     }
 
-    func dismissAllScreens() {
-        for window in windows {
-            window.orderOut(nil)
-            window.contentViewController = nil
-            window.close()
-        }
-        windows.removeAll()
-        if let saved = savedPresentationOptions {
-            if NSApp.activationPolicy() == .regular {
-                NSApp.presentationOptions = saved
+    private func installScreenObserverIfNeeded() {
+        guard screenParametersObserver == nil else { return }
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let model = self.boundModel, model.isEngaged else { return }
+                self.presentAllScreens(model: model)
             }
-            savedPresentationOptions = nil
         }
     }
 
-    private func authenticateOwner() async -> Bool {
+    private func removeScreenObserver() {
+        if let observer = screenParametersObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenParametersObserver = nil
+        }
+    }
+
+    private func authenticateOwnerOutcome() async -> PrivacyShieldAuthOutcome {
         let context = LAContext()
         var authError: NSError?
         let policy: LAPolicy = .deviceOwnerAuthentication
         guard context.canEvaluatePolicy(policy, error: &authError) else {
-            return false
+            return .failed("系统身份验证不可用")
         }
         return await withCheckedContinuation { continuation in
-            context.evaluatePolicy(policy, localizedReason: "验证身份以解除 Cicada 隐私幕帘") { success, _ in
-                continuation.resume(returning: success)
+            context.evaluatePolicy(policy, localizedReason: "验证身份以解除 Cicada 隐私幕帘") { success, error in
+                if success {
+                    continuation.resume(returning: .authenticated)
+                    return
+                }
+                let code = (error as? LAError)?.code
+                switch code {
+                case .userCancel, .appCancel, .systemCancel:
+                    continuation.resume(returning: .cancelled)
+                case .biometryLockout:
+                    continuation.resume(returning: .failed("生物识别已锁定，请使用系统密码"))
+                default:
+                    continuation.resume(returning: .failed(nil))
+                }
             }
         }
     }

@@ -40,6 +40,14 @@ struct GrantCreateArguments: Equatable {
     let name: String
     let commands: [String]
     let ttlMs: Int64
+    let existingToken: String?
+
+    init(name: String, commands: [String], ttlMs: Int64, existingToken: String? = nil) {
+        self.name = name
+        self.commands = commands
+        self.ttlMs = ttlMs
+        self.existingToken = existingToken
+    }
 }
 
 enum CLIArgumentParser {
@@ -47,6 +55,7 @@ enum CLIArgumentParser {
         var name = "Client"
         var commands = ["ping", "status"]
         var ttl: String?
+        var existingToken: String?
         var index = 0
 
         while index < arguments.count {
@@ -65,6 +74,18 @@ enum CLIArgumentParser {
                     arguments[index + 1].split(separator: ",").map(String.init)
                 )
                 index += 2
+            case "--mcp":
+                commands = ControlScope.commands(for: ControlScope.mcpDefaultScopes)
+                if name == "Client" {
+                    name = "MCP Client"
+                }
+                index += 1
+            case "--token":
+                guard index + 1 < arguments.count else {
+                    throw CLIArgumentError.message("--token 需要值")
+                }
+                existingToken = arguments[index + 1]
+                index += 2
             case "--ttl":
                 guard index + 1 < arguments.count else {
                     throw CLIArgumentError.message("--ttl 需要值")
@@ -79,7 +100,8 @@ enum CLIArgumentParser {
         return GrantCreateArguments(
             name: name,
             commands: commands,
-            ttlMs: durationMilliseconds(ttl)
+            ttlMs: durationMilliseconds(ttl),
+            existingToken: existingToken
         )
     }
 

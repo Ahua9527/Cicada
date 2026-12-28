@@ -21,6 +21,7 @@ public enum DaemonControlAction: String, Codable {
     case workSessionStart = "work_session_start"
     case workSessionStop = "work_session_stop"
     case workSessionStatus = "work_session_status"
+    case relayConfigReload = "relay_config_reload"
 }
 
 public struct DaemonControlRequest: Codable {
@@ -33,6 +34,8 @@ public struct DaemonControlRequest: Codable {
     public let pairingRequestId: String?
     public let pairingScopes: [ControlScope]?
     public let leaseMinutes: Int?
+    public let enrollmentCode: String?
+    public let existingToken: String?
 
     public init(
         action: DaemonControlAction,
@@ -43,7 +46,9 @@ public struct DaemonControlRequest: Codable {
         localPolicy: LocalPolicy? = nil,
         pairingRequestId: String? = nil,
         pairingScopes: [ControlScope]? = nil,
-        leaseMinutes: Int? = nil
+        leaseMinutes: Int? = nil,
+        enrollmentCode: String? = nil,
+        existingToken: String? = nil
     ) {
         self.action = action
         self.name = name
@@ -54,6 +59,8 @@ public struct DaemonControlRequest: Codable {
         self.pairingRequestId = pairingRequestId
         self.pairingScopes = pairingScopes
         self.leaseMinutes = leaseMinutes
+        self.enrollmentCode = enrollmentCode
+        self.existingToken = existingToken
     }
 }
 
@@ -135,14 +142,16 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
     public func grantCreate(
         name: String,
         commands: [String],
-        ttlMs: Int64
+        ttlMs: Int64,
+        existingToken: String? = nil
     ) throws -> DaemonControlResponse {
         try request(
             DaemonControlRequest(
                 action: .grantCreate,
                 name: name,
                 commands: commands,
-                ttlMs: ttlMs
+                ttlMs: ttlMs,
+                existingToken: existingToken
             )
         )
     }
@@ -215,6 +224,12 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
         try request(DaemonControlRequest(action: .workSessionStatus))
     }
 
+    public func relayConfigReload(enrollmentCode: String? = nil) throws -> DaemonControlResponse {
+        let trimmed = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = (trimmed?.isEmpty == false) ? trimmed : nil
+        return try request(DaemonControlRequest(action: .relayConfigReload, enrollmentCode: code))
+    }
+
     public func request(_ request: DaemonControlRequest) throws -> DaemonControlResponse {
         var payload = try JSONEncoder().encode(request)
         payload.append(0x0A)
@@ -278,6 +293,7 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
 public final class UdsDaemonControlServer {
     private let socketPath: String
     private let queue = DispatchQueue(label: "com.cicada.agent.daemon-control")
+    private let clientQueue = DispatchQueue(label: "com.cicada.agent.daemon-control.client", attributes: .concurrent)
     private var fd: Int32 = -1
     private var running = false
 
@@ -338,8 +354,13 @@ public final class UdsDaemonControlServer {
             // 客户端可能等不到回包先断开；不设这个选项，回包时的 SIGPIPE 会杀掉整个进程。
             var noSigPipe: Int32 = 1
             _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-            handleClient(clientFd, handler: handler)
-            close(clientFd)
+            var timeout = timeval(tv_sec: 2, tv_usec: 0)
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            clientQueue.async { [weak self] in
+                defer { close(clientFd) }
+                self?.handleClient(clientFd, handler: handler)
+            }
         }
     }
 

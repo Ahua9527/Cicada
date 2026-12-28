@@ -1,8 +1,8 @@
 # Cicada 多设备控制架构决策
 
-状态：核心架构已落地（macOS 本机控制仪 / 三材质 Privacy Shield / Headless Test & Bonjour / Serverless Relay `/mcp` 网关 / `apps/ios` `CicadaClientCore` + UIKit 工作台）
+状态：核心架构已落地（macOS 本机控制仪 / 三材质 Privacy Shield / Bonjour 局域网直连 / Serverless Relay `/mcp` 网关 / `apps/ios` `CicadaClientCore` + UIKit 工作台）
 
-本文记录 Cicada 在移除 Shortcuts 依赖、支持多台 Mac、加入 Headless Test 后的目标架构。软件保持开源和免费。用户自行部署 Relay，项目不提供强制云服务和 Web 控制台。
+本文记录 Cicada 在移除 Shortcuts 依赖、支持多台 Mac 后的目标架构。软件保持开源和免费。用户自行部署 Relay，项目不提供强制云服务和 Web 控制台。
 
 ## 已确认的产品边界
 
@@ -10,12 +10,11 @@
 - Relay 必须 Serverless 化。
 - MCP 是统一的智能体控制入口。
 - 一个 MCP 入口可以控制多台 Mac。
-- Mac Agent 负责执行 macOS 原生操作和测试任务。
+- Mac Agent 负责执行 macOS 原生操作。
 - iOS App 支持局域网、用户自己的 VPN 和用户自部署 Relay。
 - 局域网设备可以自动发现，但发现不等于授权。
 - 首次配对需要用户确认，不能因为设备出现在局域网中就自动授权。
-- Headless Test 需要保留。
-- Shortcuts 和未来 Web 控制台不属于目标产品形态。
+- Shortcuts、远程 Headless Test 和未来 Web 控制台不属于目标产品形态。
 
 ## 总体结构
 
@@ -35,8 +34,7 @@ Serverless Relay
             ├── local policy check
             ├── WorkSession
             ├── Privacy Shield
-            ├── power and sleep policy
-            └── Headless Test Runner
+            └── power and sleep policy
 
 iOS UIKit App
     └── CicadaClientCore
@@ -72,9 +70,8 @@ Relay 使用 Worker 处理请求，使用 Durable Objects 保存需要稳定归�
 - 保存该设备的 Agent WebSocket
 - 管理请求超时
 - 转发控制请求和结果
-- 维护短期测试会话索引
 
-Relay 不执行测试，也不执行 macOS 系统命令。它负责认证、授权、路由、超时和审计。
+Relay 不执行 macOS 系统命令。它负责认证、授权、路由、超时和审计。
 
 ## MCP Gateway
 
@@ -93,29 +90,16 @@ MCP Gateway 不直接访问 Unix socket、原始 WebSocket 或 Shell。
 
 工具按能力划分，设备作为参数传入。不要为每台 Mac 生成一套工具。
 
-\`\`\`text
+```text
 device.list
 device.status
 work_session.start
 work_session.stop
 privacy_shield.enable
 privacy_shield.disable
-test_run.start
-test_run.status
-test_run.logs
-test_run.cancel
-\`\`\`
+```
 
-除设备列表外，设备相关工具都必须提供 \`device_id\`。Relay 不默认选择设备，也不默认向多台设备广播。
-
-长时间任务使用异步会话：
-
-\`\`\`text
-test_run.start  -> test_session_id
-test_run.status -> 状态和退出信息
-test_run.logs   -> 增量日志
-test_run.cancel -> 取消请求
-\`\`\`
+除设备列表外，设备相关工具都必须提供 `device_id`。Relay 不默认选择设备，也不默认向多台设备广播。
 
 ## 统一控制请求
 
@@ -131,7 +115,7 @@ arguments
 deadline
 \`\`\`
 
-测试任务额外带有 \`test_session_id\`。\`request_id\` 用于幂等处理。设备失联时立即返回设备不可用，不跨设备重试，也不把请求放入离线队列。
+`request_id` 用于请求追踪。设备失联时立即返回设备不可用，不跨设备重试，也不把请求放入离线队列。
 
 ## 身份和权限模型
 
@@ -156,7 +140,7 @@ expires_at
 
 Relay 先检查客户端是否能访问指定设备和操作范围。Mac Agent 再检查 Relay 的签名、请求范围和本地策略。高风险操作必须拥有独立 scope，并可要求 Mac 本地确认。
 
-不提供通用远程 Shell。Headless Test 只能使用预定义的测试 Profile，例如 \`swiftpm\` 和 \`xcodebuild\`。
+不提供通用远程 Shell 或远程测试执行。
 
 ## iOS UIKit App
 
@@ -211,34 +195,20 @@ CicadaClientCore
 
 MCP 请求通常直接进入 Relay。iOS App 可以优先使用局域网或 VPN，失败后再使用 Relay。三种路径最终都使用相同的请求模型和权限检查。
 
-## Headless Test
-
-Headless Test 是 Mac Agent 的测试执行能力。Relay 只负责编排，测试进程始终在目标 Mac 上运行。
-
-第一阶段支持固定 Profile：
-
-- \`swiftpm\`
-- \`xcodebuild\`
-
-每个测试会话绑定到一个 \`device_id\` 和一个 \`test_session_id\`。测试运行与控制连接断开后可以继续执行，之后通过新的连接读取状态和日志。
-
-Headless Test 表示测试流程不依赖人工操作和物理屏幕。它不代表 macOS GUI 自动化在真正系统锁屏后仍然可以运行。需要 GUI 自动化时，必须单独验证显示会话和 WindowServer 条件。
-
 ## 迁移状态与兼容说明
 
-1. 共享协议已补齐 `device_id`、`client_id`、`scope`、`request_id`、`deadline` 与 `test_session_id`（见 [control.types.ts](../packages/shared/src/types/control.types.ts) 与 [Models.swift](../apps/agent/swift/Sources/CicadaCore/Models.swift)）。
+1. 共享协议已补齐 `device_id`、`client_id`、`scope`、`request_id` 与 `deadline`（见 [control.types.ts](../packages/shared/src/types/control.types.ts) 与 [Models.swift](../apps/agent/swift/Sources/CicadaCore/Models.swift)）。
 2. Relay 已提供统一控制入口 `POST /v1/control/command`（[control.route.ts](../apps/relay/src/presentation/routes/control.route.ts)）与 Streamable HTTP MCP 网关 `POST /mcp`（[mcp.route.ts](../apps/relay/src/presentation/routes/mcp.route.ts)），并完成 [architecture.md](./architecture.md) 信任模型同步。
-3. Mac Agent 已落地原生 `LocalControlServer`（LAN/VPN `/v1/local/*`）、`LocalPairingCoordinator`（两步显式确认）、`LocalPolicyStore`（本机策略门禁）、v1/v2 首次注册绑定验签与 `HeadlessTestRunner`。
-4. iOS UIKit 端（`apps/ios`）已落地 `BonjourDeviceBrowser`、`LocalHTTPPairingClient`、`HTTPHealthRouteProber`、`RouteSelector`、统一 `/v1/control/command` 传输与增量测试日志拉取。
-5. 旧 `/v1/shortcuts/command` 路由与 Shortcuts 命名/命令已彻底移除，全链路统一为 `POST /v1/control/command`、`POST /mcp` 与 `cicada_tk_*` 客户端能力令牌（共 17 条收敛命令）。
+3. Mac Agent 已落地原生 `LocalControlServer`（LAN/VPN `/v1/local/*`）、`LocalPairingCoordinator`（两步显式确认）、`LocalPolicyStore`（本机策略门禁）与 v1/v2 首次注册绑定验签。
+4. iOS UIKit 端（`apps/ios`）已落地 `BonjourDeviceBrowser`、`LocalHTTPPairingClient`、`HTTPHealthRouteProber`、`RouteSelector` 与统一 `/v1/control/command` 传输。
+5. 旧 `/v1/shortcuts/command` 路由、Shortcuts 命名与 Headless Test 已彻底移除，全链路统一为 `POST /v1/control/command`、`POST /mcp` 与 `cicada_tk_*` 客户端能力令牌（共 13 条收敛命令）。
 
 ## 非目标
 
 - 不建立官方云端控制服务。
 - 不建立 Web 控制台。
 - 不依赖 Shortcuts。
-- 不提供远程任意 Shell。
+- 不提供远程任意 Shell 或远程测试执行。
 - 不自动授权局域网内发现的设备。
-- 不让 Relay 直接执行 Mac 测试。
 - 不把 MCP 工具复制成每台 Mac 一套。
 

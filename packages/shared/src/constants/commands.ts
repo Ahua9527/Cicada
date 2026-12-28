@@ -38,10 +38,6 @@ export const COMMAND_DESCRIPTIONS: Readonly<Record<CommandType, string>> = {
   work_session_stop: '结束离开工作会话',
   privacy_shield_enable: '启用隐私幕帘',
   privacy_shield_disable: '解除隐私幕帘',
-  test_run_start: '启动受控无头测试',
-  test_run_status: '查询无头测试状态',
-  test_run_logs: '读取无头测试增量日志',
-  test_run_cancel: '取消无头测试会话',
 } as const;
 
 /**
@@ -52,7 +48,6 @@ export const COMMAND_CATEGORIES = {
   UTILITY: ['ping', 'status'] as const,
   SENTRY: ['sentry_start', 'sentry_stop', 'sentry_status', 'sentry_unlock'] as const,
   WORK_SESSION: ['work_session_start', 'work_session_stop', 'privacy_shield_enable', 'privacy_shield_disable'] as const,
-  HEADLESS_TEST: ['test_run_start', 'test_run_status', 'test_run_logs', 'test_run_cancel'] as const,
 } as const;
 
 /**

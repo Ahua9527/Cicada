@@ -61,12 +61,20 @@ public typealias RouteProber = @Sendable (RouteCandidate) async -> RouteProbeRes
 /// - 任何候选路径必须通过目标 Mac 的 Ed25519 公钥指纹校验，否则丢弃（防局域网中间人/仿冒）。
 /// - 处于高风险动作执行期时（`beginHighRiskAction`），锁定当前已选通道避免中途切路由导致状态撕裂。
 public final class RouteSelector: @unchecked Sendable {
+    private struct CachedRouteEntry {
+        let route: SelectedRoute
+        let cachedAt: Date
+    }
+
     private let lock = NSLock()
     private var stickyRoutes: [String: SelectedRoute] = [:]
+    private var cachedRoutes: [String: CachedRouteEntry] = [:]
     private var highRiskLocks: Set<String> = []
+    private let cacheTTL: TimeInterval
     private let prober: RouteProber
 
-    public init(prober: @escaping RouteProber) {
+    public init(cacheTTL: TimeInterval = 20, prober: @escaping RouteProber) {
+        self.cacheTTL = max(0, cacheTTL)
         self.prober = prober
     }
 
@@ -85,8 +93,9 @@ public final class RouteSelector: @unchecked Sendable {
     }
 
     public func invalidateStickyRoute(deviceId: String) {
-        _ = lock.withLock {
+        lock.withLock {
             stickyRoutes.removeValue(forKey: deviceId)
+            cachedRoutes.removeValue(forKey: deviceId)
         }
     }
 
@@ -104,12 +113,17 @@ public final class RouteSelector: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func selectRoute(for device: MacDeviceRecord) async -> SelectedRoute? {
-        let (isLocked, currentSticky) = lock.withLock {
-            (highRiskLocks.contains(device.deviceId), stickyRoutes[device.deviceId])
+    public func selectRoute(for device: MacDeviceRecord, forceReprobe: Bool = false) async -> SelectedRoute? {
+        let candidates = Self.orderedCandidates(for: device)
+        let candidateSet = Set(candidates.map { "\($0.channel.rawValue)|\($0.endpoint.absoluteString)" })
+
+        let (isLocked, currentSticky, cachedEntry) = lock.withLock {
+            (highRiskLocks.contains(device.deviceId), stickyRoutes[device.deviceId], cachedRoutes[device.deviceId])
         }
 
-        if isLocked, let currentSticky {
+        if isLocked, !forceReprobe, let currentSticky,
+           candidateSet.contains("\(currentSticky.channel.rawValue)|\(currentSticky.endpoint.absoluteString)")
+        {
             return SelectedRoute(
                 channel: currentSticky.channel,
                 endpoint: currentSticky.endpoint,
@@ -118,17 +132,65 @@ public final class RouteSelector: @unchecked Sendable {
             )
         }
 
-        let candidates = Self.orderedCandidates(for: device)
+        if !forceReprobe, cacheTTL > 0, let cachedEntry,
+           Date().timeIntervalSince(cachedEntry.cachedAt) < cacheTTL,
+           candidateSet.contains("\(cachedEntry.route.channel.rawValue)|\(cachedEntry.route.endpoint.absoluteString)")
+        {
+            return SelectedRoute(
+                channel: cachedEntry.route.channel,
+                endpoint: cachedEntry.route.endpoint,
+                latencyMs: cachedEntry.route.latencyMs,
+                lockedForHighRisk: isLocked
+            )
+        }
+
         guard !candidates.isEmpty else { return nil }
 
-        var verifiedResults: [RouteProbeResult] = []
-        for candidate in candidates {
-            let probe = await prober(candidate)
-            guard probe.reachable else { continue }
-            guard Self.fingerprintMatches(expected: device.publicKeyFingerprint, observed: probe.observedFingerprint) else {
-                continue
+        // 优先探测局域网直连：命中且公钥指纹一致时立即短路，避免每次请求都额外探测 Relay `/health` 消耗配额。
+        var remainingCandidates = candidates
+        if let first = candidates.first, first.channel == .lan {
+            let lanProbe = await prober(first)
+            if lanProbe.reachable,
+               Self.fingerprintMatches(expected: device.publicKeyFingerprint, observed: lanProbe.observedFingerprint)
+            {
+                let chosen = SelectedRoute(
+                    channel: .lan,
+                    endpoint: lanProbe.candidate.endpoint,
+                    latencyMs: lanProbe.latencyMs,
+                    lockedForHighRisk: isLocked
+                )
+                lock.withLock {
+                    stickyRoutes[device.deviceId] = chosen
+                    cachedRoutes[device.deviceId] = CachedRouteEntry(route: chosen, cachedAt: Date())
+                }
+                return chosen
             }
-            verifiedResults.append(probe)
+            remainingCandidates = Array(candidates.dropFirst())
+        }
+
+        guard !remainingCandidates.isEmpty else { return nil }
+
+        // 局域网不可达时并行探测 VPN 与 Relay，避免顺序等待拖慢外出切网体验。
+        let prober = self.prober
+        let expectedFingerprint = device.publicKeyFingerprint
+        var verifiedResults: [RouteProbeResult] = await withTaskGroup(of: RouteProbeResult?.self) { group in
+            for candidate in remainingCandidates {
+                group.addTask {
+                    let probe = await prober(candidate)
+                    guard probe.reachable else { return nil }
+                    guard Self.fingerprintMatches(expected: expectedFingerprint, observed: probe.observedFingerprint) else {
+                        return nil
+                    }
+                    return probe
+                }
+            }
+            var collected: [RouteProbeResult] = []
+            for await item in group {
+                if let item {
+                    collected.append(item)
+                }
+            }
+            return collected
         }
 
         verifiedResults.sort { lhs, rhs in
@@ -146,10 +208,11 @@ public final class RouteSelector: @unchecked Sendable {
             channel: best.candidate.channel,
             endpoint: best.candidate.endpoint,
             latencyMs: best.latencyMs,
-            lockedForHighRisk: false
+            lockedForHighRisk: isLocked
         )
         lock.withLock {
             stickyRoutes[device.deviceId] = chosen
+            cachedRoutes[device.deviceId] = CachedRouteEntry(route: chosen, cachedAt: Date())
         }
         return chosen
     }
@@ -199,7 +262,7 @@ public enum HTTPHealthRouteProber {
                 }
                 var request = URLRequest(url: url)
                 request.httpMethod = "GET"
-                request.timeoutInterval = 2.0
+                request.timeoutInterval = candidate.channel == .lan ? 1.0 : 2.0
                 do {
                     let (data, response) = try await http.perform(request)
                     guard response.statusCode == 200,

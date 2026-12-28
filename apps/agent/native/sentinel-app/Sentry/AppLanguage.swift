@@ -128,18 +128,19 @@ private func presentRestartAlert(message: String, onConfirmRestart: () -> Void) 
 }
 
 private func restartApplication() {
-    guard let appPath = Bundle.main.executablePath else {
+    let bundlePath = Bundle.main.bundlePath
+    let helper = Process()
+    helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+    if bundlePath.hasSuffix(".app") {
+        helper.arguments = ["-c", "sleep 0.6; /usr/bin/open -n \"$1\"", "_", bundlePath]
+    } else if let execPath = Bundle.main.executablePath {
+        helper.arguments = ["-c", "sleep 0.6; \"$1\" >/dev/null 2>&1 &", "_", execPath]
+    } else {
         NSApp.terminate(nil)
         return
     }
+    try? helper.run()
     NSApp.terminate(nil)
-
-    DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: appPath)
-        try? process.run()
-        exit(0)
-    }
 }
 
 private extension Bundle {

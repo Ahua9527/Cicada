@@ -26,6 +26,7 @@ public protocol SentinelAppManaging {
 
 public protocol DaemonControlClienting {
     func grantCreate(name: String, commands: [String], ttlMs: Int64) throws -> DaemonControlResponse
+    func grantCreate(name: String, commands: [String], ttlMs: Int64, existingToken: String?) throws -> DaemonControlResponse
     func grantList() throws -> DaemonControlResponse
     func grantRevoke(grantId: String) throws -> DaemonControlResponse
     func powerAssertionStart() throws -> DaemonControlResponse
@@ -34,6 +35,17 @@ public protocol DaemonControlClienting {
     func sentryStop() throws -> DaemonControlResponse
     func sentryStatus() throws -> DaemonControlResponse
     func sentryUnlock() throws -> DaemonControlResponse
+    func relayConfigReload(enrollmentCode: String?) throws -> DaemonControlResponse
+}
+
+public extension DaemonControlClienting {
+    func grantCreate(name: String, commands: [String], ttlMs: Int64, existingToken: String?) throws -> DaemonControlResponse {
+        try grantCreate(name: name, commands: commands, ttlMs: ttlMs)
+    }
+
+    func relayConfigReload(enrollmentCode: String?) throws -> DaemonControlResponse {
+        DaemonControlResponse(ok: true)
+    }
 }
 
 public protocol LocalCommandExecuting {
@@ -58,7 +70,11 @@ extension SentinelAppManager: SentinelAppManaging {
         try install(sourceAppPath: nil)
     }
 }
-extension UdsDaemonControlClient: DaemonControlClienting {}
+extension UdsDaemonControlClient: DaemonControlClienting {
+    public func grantCreate(name: String, commands: [String], ttlMs: Int64) throws -> DaemonControlResponse {
+        try grantCreate(name: name, commands: commands, ttlMs: ttlMs, existingToken: nil)
+    }
+}
 extension MacOSCommandGateway: LocalCommandExecuting {}
 
 public struct CLIResult: Equatable {
@@ -184,13 +200,15 @@ public final class CicadaCLI {
 
     private func handleSetup(_ args: [String]) -> CLIResult {
         let relayURL: String?
+        let enrollmentCode: String?
         do {
             relayURL = try CLIArgumentParser.optionalValue(args, flag: "--relay-url")
+            enrollmentCode = try CLIArgumentParser.optionalValue(args, flag: "--enrollment-code")
         } catch {
             return .failure(String(describing: error))
         }
 
-        if let unknown = CLIArgumentParser.firstUnknownFlag(args, allowed: ["--relay-url"]) {
+        if let unknown = CLIArgumentParser.firstUnknownFlag(args, allowed: ["--relay-url", "--enrollment-code"]) {
             return .failure("未知参数: \(unknown)")
         }
 
@@ -199,8 +217,13 @@ public final class CicadaCLI {
             var updated = config
             if let relayURL {
                 updated.relayURL = relayURL
+                updated.autoConnect = !updated.isPlaceholderRelayURL
             }
             try configStore.save(updated)
+            let reloadCode = enrollmentCode ?? ProcessInfo.processInfo.environment["CICADA_ENROLLMENT_CODE"]
+            if !updated.isPlaceholderRelayURL {
+                _ = try? daemonControlClient.relayConfigReload(enrollmentCode: reloadCode)
+            }
 
             var lines = [
                 "Cicada 已准备好配置。",
@@ -208,7 +231,7 @@ public final class CicadaCLI {
                 "Device ID: \(updated.deviceId)",
                 "Relay URL: \(updated.relayURL)",
             ]
-            if relayURL == nil || updated.relayURL == "https://example.com" {
+            if relayURL == nil || updated.isPlaceholderRelayURL {
                 lines.append("下一步: cicada setup --relay-url <url>")
             } else {
                 lines.append("下一步: cicada start")
@@ -327,11 +350,13 @@ public final class CicadaCLI {
             return .failure(String(describing: error))
         }
 
+        let resolvedToken = parsed.existingToken ?? ProcessInfo.processInfo.environment["CICADA_CLIENT_TOKEN"]
         do {
             let response = try daemonControlClient.grantCreate(
                 name: parsed.name,
                 commands: parsed.commands,
-                ttlMs: parsed.ttlMs
+                ttlMs: parsed.ttlMs,
+                existingToken: resolvedToken
             )
             guard response.ok, let token = response.clientToken, let grant = response.clientGrant else {
                 return .failure(response.error ?? "grant create 失败")
@@ -352,7 +377,18 @@ public final class CicadaCLI {
             if grants.isEmpty {
                 return .success("没有已签发的客户端访问令牌。")
             }
-            return .success(grants.map { "\($0.grantId)  \($0.name)  \($0.tokenPreview)  \($0.allowedCommands.joined(separator: ","))" }.joined(separator: "\n"))
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            return .success(grants.map { grant in
+                let status: String
+                if grant.revokedAt != nil {
+                    status = "[revoked]"
+                } else if grant.expiresAt <= nowMs {
+                    status = "[expired]"
+                } else {
+                    status = "[active]"
+                }
+                return "\(grant.grantId)  \(status)  \(grant.name)  \(grant.tokenPreview)  \(grant.allowedCommands.joined(separator: ","))"
+            }.joined(separator: "\n"))
         } catch {
             return .failure("daemon 未运行或控制通道不可用。请先运行: cicada start")
         }

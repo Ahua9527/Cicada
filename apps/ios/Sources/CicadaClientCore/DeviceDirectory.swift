@@ -103,8 +103,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
     public var leaseMinutes: Int
     public var lidCloseGuardEnabled: Bool
     public var sentryArmed: Bool
-    public var activeTestSessionId: String?
-    public var testProgressFraction: Double
+    public var sentryAlarming: Bool
     public var lastSeenAt: Date
 
     public init(
@@ -124,8 +123,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         leaseMinutes: Int = 120,
         lidCloseGuardEnabled: Bool = true,
         sentryArmed: Bool = false,
-        activeTestSessionId: String? = nil,
-        testProgressFraction: Double = 0,
+        sentryAlarming: Bool = false,
         lastSeenAt: Date = Date()
     ) {
         self.deviceId = deviceId
@@ -144,8 +142,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.leaseMinutes = leaseMinutes
         self.lidCloseGuardEnabled = lidCloseGuardEnabled
         self.sentryArmed = sentryArmed
-        self.activeTestSessionId = activeTestSessionId
-        self.testProgressFraction = testProgressFraction
+        self.sentryAlarming = sentryAlarming
         self.lastSeenAt = lastSeenAt
     }
 
@@ -154,8 +151,8 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         case lanEndpoint, vpnEndpoint, relayEndpoint
         case isOnline, authorizationExpired, activeRoute, latencyMs
         case protectionMode, shieldTheme, leaseMinutes
-        case lidCloseGuardEnabled, sentryArmed
-        case activeTestSessionId, testProgressFraction, lastSeenAt
+        case lidCloseGuardEnabled, sentryArmed, sentryAlarming
+        case lastSeenAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -176,8 +173,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.leaseMinutes = try c.decodeIfPresent(Int.self, forKey: .leaseMinutes) ?? 120
         self.lidCloseGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .lidCloseGuardEnabled) ?? true
         self.sentryArmed = try c.decodeIfPresent(Bool.self, forKey: .sentryArmed) ?? false
-        self.activeTestSessionId = try c.decodeIfPresent(String.self, forKey: .activeTestSessionId)
-        self.testProgressFraction = try c.decodeIfPresent(Double.self, forKey: .testProgressFraction) ?? 0
+        self.sentryAlarming = try c.decodeIfPresent(Bool.self, forKey: .sentryAlarming) ?? false
         self.lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt) ?? Date()
     }
 }

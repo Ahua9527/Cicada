@@ -65,10 +65,7 @@ export class CicadaRelayApp {
     pipeline.use(loggingMiddleware());
     pipeline.use(securityHeadersMiddleware());
 
-    // Request body size limit
-    pipeline.use(requestSizeLimitMiddleware({ maxSize: 10 * 1024 }));
-
-    // CORS middleware
+    // CORS middleware placed before size/rate limits so 413/429 responses carry CORS headers.
     if (enableCORS) {
       const allowedOrigins = this.env?.ALLOWED_ORIGINS
         ? this.env.ALLOWED_ORIGINS.split(',').map(origin => origin.trim())
@@ -77,23 +74,29 @@ export class CicadaRelayApp {
       pipeline.use(
         corsMiddleware({
           allowedOrigins,
-          allowedMethods: ['GET', 'POST', 'OPTIONS'],
+          allowedMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
           allowedHeaders: [
             'Content-Type',
             'Authorization',
             'mcp-session-id',
+            'MCP-Protocol-Version',
             'X-Request-ID',
             'X-Device-ID',
+            'X-Device-Name',
             'X-Agent-Identity-Public-Key',
             'X-Agent-Registration-Timestamp',
             'X-Agent-Registration-Nonce',
             'X-Agent-Registration-Signature',
             'X-Agent-Enrollment-Code',
           ],
+          exposedHeaders: ['MCP-Protocol-Version', 'mcp-session-id', 'X-Request-ID'],
           enabled: true,
         })
       );
     }
+
+    // Request body size limit
+    pipeline.use(requestSizeLimitMiddleware({ maxSize: 10 * 1024 }));
 
     // Rate limiting（限流键只使用可信来源，见 rate-limit.middleware）
     if (enableRateLimit) {

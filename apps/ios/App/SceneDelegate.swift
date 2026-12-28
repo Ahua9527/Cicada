@@ -37,7 +37,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.window = window
 
         if let incomingURL = connectionOptions.urlContexts.first?.url {
-            root.handlePairingDeepLink(incomingURL)
+            DispatchQueue.main.async {
+                root.handlePairingDeepLink(incomingURL)
+            }
         }
     }
 

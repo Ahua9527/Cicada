@@ -100,11 +100,20 @@ public final class ClientGrantStore {
         commands: [String],
         ttlMs: Int64,
         replaceExistingMatchingClient: Bool = false,
+        existingToken: String? = nil,
         now: Date = Date()
     ) throws -> ClientGrantCreateResult {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         let ttl = min(max(ttlMs, 1), Self.maxTtlMs)
-        let token = "\(Self.tokenPrefix)\(Self.randomBase64URL(byteCount: 32))"
+        let token: String
+        if let provided = existingToken?.trimmingCharacters(in: .whitespacesAndNewlines), !provided.isEmpty {
+            guard provided.hasPrefix(Self.tokenPrefix), provided.count >= 24 else {
+                throw ClientGrantStoreError.invalidToken
+            }
+            token = provided
+        } else {
+            token = "\(Self.tokenPrefix)\(Self.randomBase64URL(byteCount: 32))"
+        }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = trimmedName.isEmpty ? "Client" : trimmedName
         let trimmedClientId = clientId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -354,6 +363,7 @@ public final class ClientGrantStore {
 
 public enum ClientGrantStoreError: Error {
     case notFound
+    case invalidToken
 }
 
 public extension ControlScope {
@@ -361,8 +371,6 @@ public extension ControlScope {
         .readStatus,
         .controlWorkSession,
         .controlPrivacyShield,
-        .runTests,
-        .readTestLogs,
         .systemHighRisk,
     ]
 
@@ -370,8 +378,6 @@ public extension ControlScope {
         .readStatus,
         .controlWorkSession,
         .controlPrivacyShield,
-        .runTests,
-        .readTestLogs,
     ]
 
     static func commands(for scopes: [ControlScope]) -> [String] {
@@ -385,12 +391,6 @@ public extension ControlScope {
         }
         if set.contains(.controlPrivacyShield) {
             result.append(contentsOf: ["privacy_shield_enable", "privacy_shield_disable"])
-        }
-        if set.contains(.runTests) {
-            result.append(contentsOf: ["test_run_start", "test_run_cancel"])
-        }
-        if set.contains(.readTestLogs) {
-            result.append(contentsOf: ["test_run_status", "test_run_logs"])
         }
         if set.contains(.systemHighRisk) {
             result.append(contentsOf: ["lock", "sentry_start", "sentry_stop", "sentry_unlock"])

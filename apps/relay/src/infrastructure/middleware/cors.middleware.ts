@@ -9,6 +9,7 @@ export interface CorsOptions {
   allowedOrigins?: string[];
   allowedMethods?: string[];
   allowedHeaders?: string[];
+  exposedHeaders?: string[];
   maxAge?: number;
   enabled?: boolean;
 }
@@ -21,6 +22,7 @@ export function corsMiddleware(options: CorsOptions = {}): Middleware {
     allowedOrigins = [],
     allowedMethods = ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders = ['Content-Type', 'Authorization', 'X-Request-ID'],
+    exposedHeaders = [],
     maxAge = 86400,
     enabled = true,
   } = options;
@@ -37,6 +39,7 @@ export function corsMiddleware(options: CorsOptions = {}): Middleware {
         allowedOrigins,
         allowedMethods,
         allowedHeaders,
+        exposedHeaders,
         maxAge
       );
       return new Response(null, {
@@ -62,6 +65,7 @@ export function corsMiddleware(options: CorsOptions = {}): Middleware {
       allowedOrigins,
       allowedMethods,
       allowedHeaders,
+      exposedHeaders,
       maxAge
     );
 
@@ -80,6 +84,7 @@ function getCorsHeaders(
   allowedOrigins: string[],
   allowedMethods: string[],
   allowedHeaders: string[],
+  exposedHeaders: string[],
   maxAge: number
 ): Record<string, string> {
   const headers: Record<string, string> = {};
@@ -93,6 +98,9 @@ function getCorsHeaders(
     headers['Access-Control-Allow-Origin'] = allowedOrigins.includes('*') ? '*' : origin;
     headers['Access-Control-Allow-Methods'] = allowedMethods.join(', ');
     headers['Access-Control-Allow-Headers'] = allowedHeaders.join(', ');
+    if (exposedHeaders.length > 0) {
+      headers['Access-Control-Expose-Headers'] = exposedHeaders.join(', ');
+    }
     headers['Access-Control-Max-Age'] = maxAge.toString();
   }
 

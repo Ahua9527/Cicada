@@ -5,8 +5,7 @@ public enum ClientScope: String, Codable, CaseIterable, Sendable {
     case readStatus = "read:status"
     case controlWorkSession = "control:work_session"
     case controlPrivacyShield = "control:privacy_shield"
-    case runTests = "run:tests"
-    case readTestLogs = "read:test_logs"
+    case systemHighRisk = "system:high_risk"
 }
 
 public struct DeviceAuthorizationGrant: Codable, Equatable, Sendable {

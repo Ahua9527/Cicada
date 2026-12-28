@@ -3,16 +3,14 @@
  *
  * Implements JSON-RPC 2.0 MCP endpoints over `POST /mcp`:
  * - `initialize`, `notifications/initialized`, `ping`
- * - `tools/list` (10 fixed capability-scoped tools)
+ * - `tools/list` (6 fixed capability-scoped tools)
  * - `tools/call` (strict per-device authorization, mandatory `device_id`, zero arbitrary shell, fail-fast offline)
  */
 
 import {
-  HEADLESS_TEST_PROFILES,
   MCP_TOOL_NAMES,
   PRIVACY_SHIELD_THEMES,
   isValidDeviceId,
-  type HeadlessTestProfile,
   type McpToolName,
   type PrivacyShieldTheme,
 } from '@cicada/shared';
@@ -21,17 +19,13 @@ import { API_CONSTANTS } from '../../config/constants';
 export interface McpToolDefinition {
   name: McpToolName;
   description: string;
-  requiredScope:
-    | 'read:status'
-    | 'control:work_session'
-    | 'control:privacy_shield'
-    | 'run:tests'
-    | 'read:test_logs';
+  requiredScope: 'read:status' | 'control:work_session' | 'control:privacy_shield';
   inputSchema: Record<string, unknown>;
 }
 
 export interface AuthorizedDeviceEntry {
   device_id: string;
+  display_name?: string;
   connected: boolean;
   last_seen: number;
   grant_id: string;
@@ -149,66 +143,6 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
-  {
-    name: 'test_run.start',
-    description: '在指定 Mac 上以固定白名单配置（swiftpm / xcodebuild）异步启动 Headless Test',
-    requiredScope: 'run:tests',
-    inputSchema: {
-      type: 'object',
-      required: ['device_id', 'profile'],
-      properties: {
-        device_id: { type: 'string' },
-        profile: { type: 'string', enum: [...HEADLESS_TEST_PROFILES] },
-        filter: { type: 'string', maxLength: 160 },
-        workspace: { type: 'string', maxLength: 512 },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'test_run.status',
-    description: '查询指定 Mac 上 Headless Test 会话的执行状态与退出码',
-    requiredScope: 'read:test_logs',
-    inputSchema: {
-      type: 'object',
-      required: ['device_id', 'test_session_id'],
-      properties: {
-        device_id: { type: 'string' },
-        test_session_id: { type: 'string' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'test_run.logs',
-    description: '按增量游标分页拉取指定 Mac 上 Headless Test 会话的输出日志',
-    requiredScope: 'read:test_logs',
-    inputSchema: {
-      type: 'object',
-      required: ['device_id', 'test_session_id'],
-      properties: {
-        device_id: { type: 'string' },
-        test_session_id: { type: 'string' },
-        cursor: { type: 'integer', minimum: 0 },
-        limit: { type: 'integer', minimum: 1, maximum: 500 },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'test_run.cancel',
-    description: '取消指定 Mac 上正在运行的 Headless Test 会话',
-    requiredScope: 'run:tests',
-    inputSchema: {
-      type: 'object',
-      required: ['device_id', 'test_session_id'],
-      properties: {
-        device_id: { type: 'string' },
-        test_session_id: { type: 'string' },
-      },
-      additionalProperties: false,
-    },
-  },
 ] as const;
 
 const TOOL_TO_COMMAND: Readonly<Record<Exclude<McpToolName, 'device.list'>, string>> = {
@@ -217,13 +151,7 @@ const TOOL_TO_COMMAND: Readonly<Record<Exclude<McpToolName, 'device.list'>, stri
   'work_session.stop': 'work_session_stop',
   'privacy_shield.enable': 'privacy_shield_enable',
   'privacy_shield.disable': 'privacy_shield_disable',
-  'test_run.start': 'test_run_start',
-  'test_run.status': 'test_run_status',
-  'test_run.logs': 'test_run_logs',
-  'test_run.cancel': 'test_run_cancel',
 };
-
-const VALID_FILTER_PATTERN = /^[A-Za-z0-9_./:-]{1,160}$/;
 
 function jsonRpcResult(id: string | number | null, result: unknown, status = 200): Response {
   return Response.json(
@@ -313,6 +241,13 @@ export async function handleMcpJsonRpcRequest(
     return jsonRpcError(id, -32600, 'Invalid Request: jsonrpc="2.0" and string method are required.', 400);
   }
 
+  if (rpc.method.startsWith('notifications/')) {
+    return new Response(null, {
+      status: 202,
+      headers: { 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION },
+    });
+  }
+
   switch (rpc.method) {
     case 'initialize':
       return jsonRpcResult(id, {
@@ -326,12 +261,6 @@ export async function handleMcpJsonRpcRequest(
           name: 'cicada-relay-mcp',
           version: API_CONSTANTS.VERSION,
         },
-      });
-
-    case 'notifications/initialized':
-      return new Response(null, {
-        status: 202,
-        headers: { 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION },
       });
 
     case 'ping':
@@ -350,7 +279,9 @@ export async function handleMcpJsonRpcRequest(
       return handleToolsCall(id, rpc.params, request, requestId, bridge);
 
     default:
-      return jsonRpcError(id, -32601, `Method not found: ${rpc.method}`, 404);
+      // Streamable HTTP MCP: unknown JSON-RPC methods return HTTP 200 with -32601
+      // (HTTP 404 is reserved for expired MCP sessions).
+      return jsonRpcError(id, -32601, `Method not found: ${rpc.method}`, 200);
   }
 }
 
@@ -432,7 +363,11 @@ async function handleToolsCall(
     ...(validation.commandParams ? { params: validation.commandParams } : {}),
   });
 
-  const ok = dispatchResult.status >= 200 && dispatchResult.status < 300 && dispatchResult.body.ok === true;
+  const ok =
+    dispatchResult.status >= 200 &&
+    dispatchResult.status < 300 &&
+    dispatchResult.body.ok === true &&
+    dispatchResult.body.success !== false;
   if (!ok) {
     return jsonRpcResult(
       id,
@@ -551,65 +486,6 @@ function validateToolArguments(
           };
         }
         commandParams.theme = args.theme;
-      }
-      return { ok: true, commandParams };
-    }
-
-    case 'test_run.start': {
-      const profile = typeof args.profile === 'string' ? args.profile.trim() : '';
-      if (!(HEADLESS_TEST_PROFILES as readonly string[]).includes(profile as HeadlessTestProfile)) {
-        return {
-          ok: false,
-          code: 'invalid_test_profile',
-          error: `profile must be one of the fixed profiles: ${HEADLESS_TEST_PROFILES.join(', ')}.`,
-        };
-      }
-      const commandParams: Record<string, unknown> = { profile };
-      if (args.filter !== undefined) {
-        if (typeof args.filter !== 'string' || !VALID_FILTER_PATTERN.test(args.filter.trim())) {
-          return {
-            ok: false,
-            code: 'invalid_test_filter',
-            error: 'filter contains disallowed characters (only A-Z a-z 0-9 . _ / - : are permitted).',
-          };
-        }
-        commandParams.filter = args.filter.trim();
-      }
-      if (args.workspace !== undefined) {
-        if (typeof args.workspace !== 'string' || args.workspace.trim().length === 0 || args.workspace.length > 512) {
-          return { ok: false, code: 'invalid_workspace', error: 'workspace must be a non-empty path string.' };
-        }
-        commandParams.workspace = args.workspace.trim();
-      }
-      return { ok: true, commandParams };
-    }
-
-    case 'test_run.status':
-    case 'test_run.cancel': {
-      const sessionId = typeof args.test_session_id === 'string' ? args.test_session_id.trim() : '';
-      if (!sessionId) {
-        return { ok: false, code: 'missing_test_session_id', error: 'test_session_id is required.' };
-      }
-      return { ok: true, commandParams: { test_session_id: sessionId } };
-    }
-
-    case 'test_run.logs': {
-      const sessionId = typeof args.test_session_id === 'string' ? args.test_session_id.trim() : '';
-      if (!sessionId) {
-        return { ok: false, code: 'missing_test_session_id', error: 'test_session_id is required.' };
-      }
-      const commandParams: Record<string, unknown> = { test_session_id: sessionId };
-      if (args.cursor !== undefined) {
-        if (typeof args.cursor !== 'number' || !Number.isInteger(args.cursor) || args.cursor < 0) {
-          return { ok: false, code: 'invalid_cursor', error: 'cursor must be a non-negative integer.' };
-        }
-        commandParams.cursor = args.cursor;
-      }
-      if (args.limit !== undefined) {
-        if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 500) {
-          return { ok: false, code: 'invalid_limit', error: 'limit must be an integer between 1 and 500.' };
-        }
-        commandParams.limit = args.limit;
       }
       return { ok: true, commandParams };
     }
