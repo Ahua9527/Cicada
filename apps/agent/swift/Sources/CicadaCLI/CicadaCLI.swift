@@ -38,6 +38,7 @@ public protocol DaemonControlClienting {
     func relayConfigReload(enrollmentCode: String?) throws -> DaemonControlResponse
     func workSessionStart(leaseMinutes: Int?) throws -> DaemonControlResponse
     func workSessionStop() throws -> DaemonControlResponse
+    func workSessionStatus() throws -> DaemonControlResponse
 }
 
 public extension DaemonControlClienting {
@@ -55,6 +56,10 @@ public extension DaemonControlClienting {
 
     func workSessionStop() throws -> DaemonControlResponse {
         try powerAssertionStop()
+    }
+
+    func workSessionStatus() throws -> DaemonControlResponse {
+        DaemonControlResponse(ok: false, code: "unsupported", error: "unsupported")
     }
 }
 
@@ -83,6 +88,11 @@ extension SentinelAppManager: SentinelAppManaging {
 extension UdsDaemonControlClient: DaemonControlClienting {
     public func grantCreate(name: String, commands: [String], ttlMs: Int64) throws -> DaemonControlResponse {
         try grantCreate(name: name, commands: commands, ttlMs: ttlMs, existingToken: nil)
+    }
+
+    public func workSessionStart(leaseMinutes: Int?) throws -> DaemonControlResponse {
+        let resolvedMinutes = leaseMinutes ?? LocalPolicyStore().load().defaultLeaseMinutes
+        return try workSessionStart(leaseMinutes: resolvedMinutes)
     }
 }
 extension MacOSCommandGateway: LocalCommandExecuting {}
@@ -454,7 +464,24 @@ public final class CicadaCLI {
             }
         }
 
-        let result = commandExecutor.execute(command: command, params: params)
+        let result: CommandExecutionResult
+        if command == RemoteCommand.status.rawValue {
+            var base = commandExecutor.execute(command: command, params: params)
+            // 优先从正在运行的 cicada-agent 读取真实防休眠与工作会话倒计时，避免返回 CLI 短命进程内的空状态。
+            if let wsResp = try? daemonControlClient.workSessionStatus(), wsResp.ok {
+                var merged = base.data ?? [:]
+                if let noSleep = wsResp.commandResult?.data?["no_sleep_active"] {
+                    merged["lid_guard_active"] = noSleep
+                }
+                if let rem = wsResp.workSessionRemainingSeconds {
+                    merged["lease_remaining_sec"] = String(max(0, rem))
+                }
+                base = CommandExecutionResult(success: base.success, message: base.message, data: merged)
+            }
+            result = base
+        } else {
+            result = commandExecutor.execute(command: command, params: params)
+        }
         if let config = try? configStore.load(), config.showNotifications {
             let level: NotificationLevel = result.success ? .success : .error
             _ = notifier.notifyQuick(

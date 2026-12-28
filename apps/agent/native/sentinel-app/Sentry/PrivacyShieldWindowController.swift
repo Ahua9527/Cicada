@@ -49,7 +49,9 @@ final class PrivacyShieldWindowController {
         }
         model.onEscalateToSystemLock = { [weak self] in
             self?.boundModel?.disengage()
-            _ = SentinelController.shared.start()
+            if SentryConfigurationManager.shared.hasTriggerEnabled {
+                _ = SentinelController.shared.start()
+            }
             Self.triggerImmediateScreenLock()
         }
     }

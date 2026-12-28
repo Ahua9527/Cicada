@@ -108,9 +108,26 @@ final class CicadaUITests: XCTestCase {
         var cfg = SentryConfiguration()
         cfg.sentryTriggersLidEnabled = true
         cfg.sentryAlarmsNotificationType = .bark
+        // 仅开启 Bark 开关但未填有效地址时，不算已配置可用通知，避免静默漏报。
         XCTAssertTrue(cfg.hasTriggerEnabled)
+        XCTAssertFalse(cfg.hasNotificationEnabled)
+        XCTAssertFalse(cfg.canActivate)
+
+        cfg.sentryNotificationConfigBark.endpoint = "https://"
+        XCTAssertFalse(cfg.hasNotificationEnabled)
+
+        cfg.sentryNotificationConfigBark.endpoint = "https://api.day.app/test_key"
         XCTAssertTrue(cfg.hasNotificationEnabled)
         XCTAssertTrue(cfg.canActivate)
+    }
+
+    func testSentryConfigurationActiveTriggersSummaryAdaptsToFormFactor() {
+        var cfg = SentryConfiguration()
+        cfg.sentryTriggersLidEnabled = true
+        cfg.sentryTriggersPowerEnabled = true
+        cfg.sentryTriggersInternetEnabled = true
+        XCTAssertEqual(cfg.activeTriggersSummary(isDesktop: false), "合盖、断电或断网将立即报警")
+        XCTAssertEqual(cfg.activeTriggersSummary(isDesktop: true), "断电或断网将立即报警")
     }
 
     func testSentryConfigurationEnabledTriggerCountReflectsAllThreeFlags() {

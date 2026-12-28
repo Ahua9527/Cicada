@@ -66,7 +66,7 @@ export function loggingMiddleware(): Middleware {
       const status = response.status;
 
       // WebSocket 升级响应（101）头部不可变，跳过日志记录以避免错误
-      if (status === 101) {
+      if (isWebSocketUpgradeResponse(response)) {
         context.logger.info('WebSocket upgrade completed', {
           requestId: context.requestId,
           context: {
@@ -137,6 +137,15 @@ function getDurableObjectOperation(pathname: string): string | undefined {
   }
   if (pathname === '/status') {
     return 'registry_status';
+  }
+  if (pathname === '/health') {
+    return 'registry_health';
+  }
+  if (pathname === '/v1/admin/device-reset') {
+    return 'registry_admin_reset_device';
+  }
+  if (pathname === '/v1/admin/enrollment-codes') {
+    return 'registry_admin_enrollment_code';
   }
   return undefined;
 }

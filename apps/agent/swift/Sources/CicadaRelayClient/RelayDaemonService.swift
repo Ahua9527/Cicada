@@ -616,11 +616,8 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func sendPing() {
-        guard let text = RelayMessageCodec.ping(
-            timestamp: Int64(Date().timeIntervalSince1970 * 1000)
-        ) else { return }
         stateLock.withLock { awaitingPongSince = Date() }
-        sendRelayText(text)
+        sendRelayText(RelayMessageCodec.staticHeartbeatPing)
     }
 
     private func sendGrantUpdate(state: String, grant: ClientGrant) {

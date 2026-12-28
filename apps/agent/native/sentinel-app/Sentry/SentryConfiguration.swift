@@ -58,14 +58,11 @@ final class SentryConfigurationManager: ObservableObject {
     }
 
     var hasTriggerEnabled: Bool {
-        cfg.sentryTriggersLidEnabled
-            || cfg.sentryTriggersInternetEnabled
-            || cfg.sentryTriggersPowerEnabled
+        cfg.hasTriggerEnabled
     }
 
     var hasNotificationEnabled: Bool {
-        cfg.sentryAlarmsNotificationType != .none
-            || cfg.sentryAlarmsSoundsEnabled
+        cfg.hasNotificationEnabled
     }
 
     var hasRecordingEnabled: Bool {

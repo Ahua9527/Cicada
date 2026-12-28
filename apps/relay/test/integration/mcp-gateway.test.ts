@@ -364,4 +364,43 @@ describe('MCP Gateway Integration Tests', () => {
     const failedBody = (await failedCmd.json()) as any;
     expect(failedBody.result.isError).toBe(true);
   });
+
+  it('exposes MCP tool annotations and preserves JSON-RPC 2.0 envelope on 503 upstream errors', async () => {
+    const env = makeEnv(async req => {
+      const url = new URL(req.url);
+      if (url.pathname === '/registry/mcp/authorized-devices') {
+        return Response.json(
+          { ok: false, code: 'registry_unavailable', error: 'Registry is temporarily unavailable.' },
+          { status: 503 }
+        );
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    });
+
+    const listRes = await postMcp(env, { jsonrpc: '2.0', id: 30, method: 'tools/list' });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as any;
+    const tools = listBody.result.tools as Array<{ name: string; annotations?: Record<string, unknown> }>;
+    const deviceListTool = tools.find(t => t.name === 'device.list');
+    const workSessionTool = tools.find(t => t.name === 'work_session.start');
+    expect(deviceListTool?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+    expect(workSessionTool?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
+
+    const errorRes = await postMcp(
+      env,
+      { jsonrpc: '2.0', id: 31, method: 'tools/call', params: { name: 'device.list', arguments: {} } },
+      validToken
+    );
+    expect(errorRes.status).toBe(503);
+    expect(errorRes.headers.get('MCP-Protocol-Version')).toBe('2025-03-26');
+    const errorBody = (await errorRes.json()) as any;
+    expect(errorBody).toMatchObject({
+      jsonrpc: '2.0',
+      id: 31,
+      error: {
+        code: -32002,
+        data: { code: 'registry_unavailable' },
+      },
+    });
+  });
 });

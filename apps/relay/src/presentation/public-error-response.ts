@@ -10,6 +10,7 @@ const SAFE_RESPONSE_HEADERS = [
   'Access-Control-Max-Age',
   'Cache-Control',
   'Content-Security-Policy',
+  'MCP-Protocol-Version',
   'Permissions-Policy',
   'Referrer-Policy',
   'Strict-Transport-Security',

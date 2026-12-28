@@ -35,13 +35,18 @@ public struct PrivacyShieldOverlayView: View {
     @State private var peekFraction: CGFloat = 0
     @State private var loupeNormPoint: CGPoint?
     @State private var recondenseNonce: Int = 0
-    @State private var isUnlocking: Bool = false
     @State private var passiveTouchIDArmed: Bool = false
     @State private var supportsBiometry: Bool = Self.detectBiometrySupport()
+    @State private var clockScheduleAnchor: Date = Self.alignedMinuteStart()
 
     public init(model: PrivacyShieldModel, enablePassiveTouchID: Bool = false) {
         self.model = model
         self.enablePassiveTouchID = enablePassiveTouchID
+    }
+
+    private static func alignedMinuteStart(from date: Date = Date()) -> Date {
+        let minuteFloor = floor(date.timeIntervalSinceReferenceDate / 60.0) * 60.0
+        return Date(timeIntervalSinceReferenceDate: minuteFloor)
     }
 
     private static func detectBiometrySupport() -> Bool {
@@ -51,7 +56,7 @@ public struct PrivacyShieldOverlayView: View {
     }
 
     public var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { timeline in
+        TimelineView(.periodic(from: clockScheduleAnchor, by: 60)) { timeline in
             let atmosphere = CircadianAtmosphere.compute(date: timeline.date, slotOverride: model.solarSlot, environment: model.environment)
             let isDark = atmosphere.isDark
 
@@ -71,6 +76,8 @@ public struct PrivacyShieldOverlayView: View {
                             .font(.system(size: 82, weight: .light))
                             .monospacedDigit()
                             .tracking(-2.4)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
                             .foregroundStyle(isDark ? Color(white: 0.98) : Color(red: 0.07, green: 0.08, blue: 0.10))
                             .shadow(
                                 color: isDark ? .black.opacity(0.42) : .white.opacity(0.88),
@@ -121,18 +128,16 @@ public struct PrivacyShieldOverlayView: View {
                 VStack {
                     Spacer()
                     Button {
-                        guard !isUnlocking else { return }
-                        isUnlocking = true
+                        guard !model.isUnlocking else { return }
                         Task {
                             await model.requestUnlock()
-                            isUnlocking = false
                         }
                     } label: {
                         HStack(spacing: 10) {
                             if enablePassiveTouchID {
                                 EmbeddedPassiveTouchIDView(
                                     isEnabled: model.isEngaged,
-                                    isPaused: isUnlocking,
+                                    isPaused: model.isUnlocking,
                                     onArmedChanged: { armed in
                                         passiveTouchIDArmed = armed
                                     },
@@ -167,6 +172,7 @@ public struct PrivacyShieldOverlayView: View {
                         .shadow(color: .black.opacity(isDark ? 0.45 : 0.14), radius: 22, y: 10)
                     }
                     .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
+                    .keyboardShortcut(.defaultAction)
                     .padding(.bottom, 30)
                 }
                 .opacity(showUnlockPill ? 1 : 0)
@@ -189,6 +195,16 @@ public struct PrivacyShieldOverlayView: View {
                             .padding(.bottom, 76)
                             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
                     }
+
+                    Button("") {
+                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.32, dampingFraction: 0.88)) {
+                            model.isThemeHubOpen = false
+                        }
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
                 }
 
                 // ========== LAYER 5：左右下角极简纯图标液态玻璃圆钮（零文字，无 4 框框） ==========
@@ -209,7 +225,7 @@ public struct PrivacyShieldOverlayView: View {
     }
 
     private var unlockCapsuleText: String {
-        if isUnlocking {
+        if model.isUnlocking {
             return "正在验证…"
         }
         if passiveTouchIDArmed {
@@ -303,15 +319,24 @@ public struct PrivacyShieldOverlayView: View {
     // MARK: - Helpers
 
     private func formattedClock(from date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        date.formatted(date: .omitted, time: .shortened)
     }
 
     private func statusCaption(atmosphere: CircadianAtmosphere, date: Date) -> String {
         if let weather = model.environment.currentWeather(at: date) {
             let temp = String(format: "%.0f°C", weather.celsius)
-            let cond = weather.kind == .dry ? "晴好" : weather.kind.rawValue
+            let cond: String
+            if weather.kind == .dry {
+                if weather.clouds >= 0.75 {
+                    cond = "阴天"
+                } else if weather.clouds >= 0.35 {
+                    cond = "多云"
+                } else {
+                    cond = atmosphere.isDark ? "晴夜" : "晴朗"
+                }
+            } else {
+                cond = weather.kind.rawValue
+            }
             return "\(model.activeTheme.displayName) · \(cond) \(temp)"
         }
         switch model.activeTheme {

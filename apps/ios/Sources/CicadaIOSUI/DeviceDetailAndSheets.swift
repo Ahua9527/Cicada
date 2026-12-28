@@ -263,7 +263,13 @@ public final class DeviceDetailViewController: UIViewController {
             self?.themeChanged(index)
         }
         slideToLockView.onConfirmed = { [weak self] in
-            self?.triggerCommand("lock", isHighRisk: true)
+            self?.triggerCommand(
+                "lock",
+                isHighRisk: true,
+                onComplete: { [weak self] in
+                    self?.slideToLockView.setPending(false)
+                }
+            )
         }
     }
 
@@ -546,6 +552,7 @@ public final class DeviceDetailViewController: UIViewController {
         _ command: String,
         params: [String: String] = [:],
         isHighRisk: Bool = false,
+        onComplete: (() -> Void)? = nil,
         rollback: (() -> Void)? = nil
     ) {
         let req = ControlCommandRequest(deviceId: deviceId, command: command, params: params)
@@ -553,6 +560,7 @@ public final class DeviceDetailViewController: UIViewController {
             guard let self else { return }
             let result = await self.client.execute(req, isHighRisk: isHighRisk)
             await MainActor.run {
+                onComplete?()
                 switch result {
                 case let .success(output):
                     if output.response.ok {
@@ -597,6 +605,7 @@ public final class PairingRadarSheetViewController: UIViewController {
     private let pairingSpinner = UIActivityIndicatorView(style: .medium)
     private let discoveredStack = UIStackView()
     private var browser: BonjourDeviceBrowser?
+    private var browseState: BonjourDeviceBrowser.BrowseState = .scanning
     private var pairingTask: Task<Void, Never>?
     private var isPairingInFlight = false
     private var otpSubmitButton: UIButton?
@@ -747,11 +756,20 @@ public final class PairingRadarSheetViewController: UIViewController {
         super.viewWillAppear(animated)
         // 扫码页取消返回后重启局域网发现，避免全屏 modal 触发 viewWillDisappear 后雷达永久停摆。
         if browser == nil {
-            let liveBrowser = BonjourDeviceBrowser(pairingManager: pairingManager) { [weak self] _ in
-                DispatchQueue.main.async {
-                    self?.reloadDiscoveredList()
+            let liveBrowser = BonjourDeviceBrowser(
+                pairingManager: pairingManager,
+                onStateChanged: { [weak self] state in
+                    DispatchQueue.main.async {
+                        self?.browseState = state
+                        self?.reloadDiscoveredList()
+                    }
+                },
+                onDevicesChanged: { [weak self] _ in
+                    DispatchQueue.main.async {
+                        self?.reloadDiscoveredList()
+                    }
                 }
-            }
+            )
             browser = liveBrowser
             liveBrowser.start()
         }
@@ -814,7 +832,70 @@ public final class PairingRadarSheetViewController: UIViewController {
     private func reloadDiscoveredList() {
         discoveredStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let discovered = pairingManager.discoveredDevices
-        guard !discovered.isEmpty else { return }
+        if discovered.isEmpty {
+            let card = UIView()
+            GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.md)
+            let vbox = UIStackView()
+            vbox.axis = .vertical
+            vbox.spacing = 10
+            vbox.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(vbox)
+
+            if browseState == .permissionDenied {
+                let title = UILabel()
+                title.text = "未开启「本地网络」权限"
+                title.font = GalleryTypography.cardTitle
+                title.textColor = GalleryPalette.amber
+                title.numberOfLines = 0
+
+                let hint = UILabel()
+                hint.text = "无法搜索同一 Wi-Fi 下的 Mac，请前往系统设置开启本地网络权限，或直接扫码连接。"
+                hint.font = GalleryTypography.caption
+                hint.textColor = GalleryPalette.inkSecondary
+                hint.numberOfLines = 0
+
+                let openSettingsBtn = GalleryStyle.makePrimaryJadeButton(title: "前往系统设置", symbol: "gearshape", height: 42) {
+                    guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+                    UIApplication.shared.open(url)
+                }
+                vbox.addArrangedSubview(title)
+                vbox.addArrangedSubview(hint)
+                vbox.addArrangedSubview(openSettingsBtn)
+            } else {
+                let spinner = UIActivityIndicatorView(style: .medium)
+                spinner.color = GalleryPalette.jadeMid
+                spinner.startAnimating()
+
+                let label = UILabel()
+                label.text = "正在搜索同一 Wi-Fi 下的电脑…"
+                label.font = GalleryTypography.bodyStrong
+                label.textColor = GalleryPalette.inkPrimary
+                label.numberOfLines = 0
+
+                let row = UIStackView(arrangedSubviews: [spinner, label])
+                row.axis = .horizontal
+                row.alignment = .center
+                row.spacing = 10
+
+                let hint = UILabel()
+                hint.text = "请确保 Mac 端已开启 Cicada 后台服务与「同网直连」，或直接点击上方扫码连接。"
+                hint.font = GalleryTypography.caption
+                hint.textColor = GalleryPalette.inkSecondary
+                hint.numberOfLines = 0
+
+                vbox.addArrangedSubview(row)
+                vbox.addArrangedSubview(hint)
+            }
+
+            NSLayoutConstraint.activate([
+                vbox.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+                vbox.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+                vbox.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+                vbox.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+            ])
+            discoveredStack.addArrangedSubview(card)
+            return
+        }
 
         let sectionTitle = UILabel()
         sectionTitle.text = "附近电脑"

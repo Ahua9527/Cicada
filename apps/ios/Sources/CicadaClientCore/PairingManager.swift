@@ -189,7 +189,8 @@ public final class PairingManager: @unchecked Sendable {
     }
 
     public func isAuthorized(deviceId: String) -> Bool {
-        authorizationStore.activeGrant(for: deviceId) != nil
+        // 必须同时具备有效 Keychain 授权与本机设备目录记录，避免卸装重装后残留 Keychain 导致雷达页误显示「已连接」。
+        authorizationStore.activeGrant(for: deviceId) != nil && directory.device(for: deviceId) != nil
     }
 
     /// 只有经过短码/二维码 + Mac 侧确认返回有效 grant 后，才会写入 Keychain 与设备目录。

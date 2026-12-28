@@ -306,18 +306,10 @@ public final class ClientGrantStore {
     }
 
     private func save(_ grants: [ClientGrant]) throws {
-        let directory = (path as NSString).deletingLastPathComponent
-        try fm.createDirectory(atPath: directory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(grants)
-        let tempPath = path + ".tmp"
-        try data.write(to: URL(fileURLWithPath: tempPath), options: .atomic)
-        _ = chmod(tempPath, 0o600)
-        if fm.fileExists(atPath: path) {
-            try fm.removeItem(atPath: path)
-        }
-        try fm.moveItem(atPath: tempPath, toPath: path)
+        try AtomicFileWriter.writePrivate(data, to: path, fileManager: fm)
     }
 
     public static func normalizeCommands(_ commands: [String]) -> [String] {

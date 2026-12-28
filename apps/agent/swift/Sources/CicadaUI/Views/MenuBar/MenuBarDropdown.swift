@@ -72,7 +72,7 @@ public struct MenuBarDropdown: View {
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 36)
-                    .background(CicadaPalette.crimsonAccent(isDark: isDark))
+                    .background(CicadaPalette.crimsonDeep)
                     .foregroundStyle(.white)
                     .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
                 }
