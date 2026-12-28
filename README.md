@@ -52,6 +52,16 @@ bun run lint
 bun run test
 ```
 
+## Mac 和 iOS 版本
+
+两端共用 [apps/Version.xcconfig](apps/Version.xcconfig)。发版时只在这里修改版本号 `MARKETING_VERSION` 和递增的构建号 `CURRENT_PROJECT_VERSION`，再从同一提交构建两个安装包。不要在打包命令中单独覆盖版本。
+
+用以下命令预览 AOTA 双端发布。脚本会检查 DMG 和 IPA 里的实际版本号与构建号，两个包都与共享配置一致时才会继续。确认预览后，将 `--dry-run` 换成 `--publish` 即可同批发布。
+
+```bash
+bun run release:apple --dry-run Cicada.dmg Cicada.ipa changelog.md
+```
+
 ## 包边界
 
 - `apps/relay` 负责 Worker、Durable Object、MCP Gateway、Wrangler 配置和 Relay 测试。

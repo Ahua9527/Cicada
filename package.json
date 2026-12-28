@@ -17,6 +17,7 @@
     "vendor:audit": "bash apps/agent/scripts/audit-vendored.sh",
     "deploy:relay:dry-run": "bun run --cwd apps/relay wrangler deploy --dry-run",
     "build:agent": "bash apps/agent/scripts/build.sh",
+    "release:apple": "bash scripts/release-apple.sh",
     "lint:agent": "bash apps/agent/scripts/lint.sh",
     "test:agent": "bash apps/agent/scripts/test.sh",
     "sign:agent": "bash apps/agent/native/sentinel-app/scripts/sign.sh"
