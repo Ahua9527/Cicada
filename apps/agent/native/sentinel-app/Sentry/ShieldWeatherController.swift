@@ -203,7 +203,11 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
             clouds: current.cloudCover, kind: kind, millimetersPerHour: intensity,
             wind: current.wind.speed.converted(to: .metersPerSecond).value,
             celsius: current.temperature.converted(to: .celsius).value, humidity: current.humidity,
-            lastRain: lastRain, hasHistory: !past.isEmpty, credit: attribution, now: Date()
+            lastRain: lastRain, hasHistory: !past.isEmpty, credit: attribution, now: Date(),
+            windDirection: current.wind.direction.converted(to: .degrees).value,
+            dewPoint: current.dewPoint.converted(to: .celsius).value,
+            visibility: current.visibility.converted(to: .meters).value,
+            foggy: current.condition == .foggy
         )
     }
 }

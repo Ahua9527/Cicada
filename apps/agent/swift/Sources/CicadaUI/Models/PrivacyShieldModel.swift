@@ -2,9 +2,9 @@ import Foundation
 
 /// Privacy Shield 三大物理光学材质主题。
 public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sendable {
-    /// 日照透光白纱（轻拉可看到内置窗景）
+    /// 日照透光白纱，可从中间拉开至半屏。
     case sheerSilk = "sheer_silk"
-    /// 电致变色长虹玻璃（32pt 建筑柱面棱镜 + 通电波 + 0V 按压局部透视）
+    /// 长虹玻璃，指针拂过时各片绕竖直中轴旋转。
     case flutedGlass = "fluted_glass"
     /// 交互擦雾雨窗（水汽结雾 + 雨痕微珠 + 指尖擦雾 4 秒自动复愈）
     case rainFog = "rain_fog"
@@ -21,18 +21,14 @@ public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sen
 
     public var shortSubtitle: String {
         switch self {
-        case .sheerSilk: return "柔光微风白纱，持续遮蔽桌面内容"
-        case .flutedGlass: return "竖纹长虹棱镜，持续防窥保护"
-        case .rainFog: return "水雾雨窗遮挡，擦拭雾面自动复原"
+        case .sheerSilk: return "左右拖动，最多拉开半屏"
+        case .flutedGlass: return "滑动鼠标，逐片拨动玻璃"
+        case .rainFog: return "拖动擦雾，稍后自动复原"
         }
     }
 
     public var unlockPrompt: String {
-        switch self {
-        case .sheerSilk: return "轻触指纹即可解除幕帘"
-        case .flutedGlass: return "轻触指纹即可恢复清晰"
-        case .rainFog: return "轻触指纹即可散去水雾"
-        }
+        "轻触指纹解除幕帘"
     }
 }
 
@@ -196,20 +192,25 @@ public struct FogWipePoint: Identifiable, Equatable, Sendable {
 /// 幕帘可见并不代表本机输入已被过滤。只有宿主确认过滤器生效后才允许远端操作。
 public enum PrivacyShieldInputMode: Equatable, Sendable {
     case inactive
+    case localInteractive
     case remote
+    /// 远程输入过滤失败，允许本机验证和锁屏，但不允许透视。
     case localOnly(String)
     case authenticating
     case suspended
 
     public var allowsLocalControls: Bool {
-        if case .localOnly = self { return true }
-        return false
+        switch self {
+        case .localInteractive, .localOnly: return true
+        default: return false
+        }
     }
 
     var statusText: String {
         switch self {
         case .inactive: return "正在开启幕帘"
-        case .remote: return "本机键鼠已暂停"
+        case .localInteractive: return "本机幕帘 · 仅可查看"
+        case .remote: return "远程幕帘 · 本机仅可查看"
         case .localOnly: return "仅本机遮挡"
         case .authenticating: return "正在验证身份"
         case .suspended: return "远程操作已暂停"
@@ -228,9 +229,16 @@ public enum PrivacyShieldAuthOutcome: Equatable, Sendable {
 @MainActor
 public final class PrivacyShieldModel: ObservableObject {
     @Published public private(set) var isEngaged: Bool = false
+    public private(set) var prefersLocalInteraction = false
     @Published public var inputMode: PrivacyShieldInputMode = .inactive
     @Published public var activeTheme: PrivacyShieldTheme = .sheerSilk
     @Published public var isThemeHubOpen: Bool = false
+
+    /// 只决定是否可以透过材质查看；远程期间仍禁止点击底层窗口或触发本机控件。
+    public var allowsDesktopReveal: Bool {
+        guard isEngaged, !isUnlocking, !isThemeHubOpen else { return false }
+        return inputMode == .localInteractive || inputMode == .remote
+    }
 
     // 日照白纱参数
     @Published public var solarSlot: SolarSlot = .auto
@@ -262,7 +270,7 @@ public final class PrivacyShieldModel: ObservableObject {
         clearWipes()
     }
 
-    /// 仅本机按钮可以引导用户前往权限设置。远程命令直接调用 engage。
+    /// 仅在 Mac 主动选择远程幕帘时引导辅助功能授权。远程命令直接调用 engage。
     public var onPrepareLocalEngagement: (() -> Bool)?
     /// 宿主挂载钩子：开启/关闭全屏无边框窗口。
     public var onEngageChanged: ((Bool) -> Void)?
@@ -282,8 +290,17 @@ public final class PrivacyShieldModel: ObservableObject {
         self.maxFailedUnlocksBeforeEscalation = max(1, maxFailedUnlocksBeforeEscalation)
     }
 
-    /// 激活 Privacy Shield（可选切入指定主题）。
+    /// IPC 沿用远程模式。切换输入来源时先结束上一笔交互。
     public func engage(theme: PrivacyShieldTheme? = nil) {
+        engage(theme: theme, local: false)
+    }
+
+    private func engage(theme: PrivacyShieldTheme?, local: Bool) {
+        if prefersLocalInteraction != local {
+            prefersLocalInteraction = local
+            clearWipes()
+            isThemeHubOpen = false
+        }
         if let theme {
             activeTheme = theme
         }
@@ -301,6 +318,7 @@ public final class PrivacyShieldModel: ObservableObject {
     /// 解除 Privacy Shield（停止后台天气轮询但保留未过期的实况缓存，避免每次重新开启重复请求定位与 WeatherKit）。
     public func disengage() {
         cancelUnlock()
+        prefersLocalInteraction = false
         inputMode = .inactive
         if environment.scene == .live {
             onStopWeather?()
@@ -318,9 +336,14 @@ public final class PrivacyShieldModel: ObservableObject {
     public func toggle() {
         if isEngaged {
             Task { await requestUnlock() }
-        } else if onPrepareLocalEngagement?() != false {
-            engage()
+        } else {
+            engage(theme: nil, local: true)
         }
+    }
+
+    public func startRemoteShield() {
+        guard !isEngaged, onPrepareLocalEngagement?() != false else { return }
+        engage()
     }
 
     /// 生物识别或系统密码鉴权成功后立即解除幕帘。

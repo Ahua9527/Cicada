@@ -1,22 +1,34 @@
 import AppKit
+import Combine
 import LocalAuthentication
 import LocalAuthenticationEmbeddedUI
 import SwiftUI
 
-/// 实体屏始终以不透明窗景打底，所有材质和交互只作用于幕帘自身。
+/// 幕帘内的本机手势。坐标原点在当前屏幕左上角，单位为点。
+public enum ShieldPointerEvent {
+    case moved(CGPoint), pressed(CGPoint), dragged(CGPoint)
+    case released, exited
+}
+
+/// 本机与远程幕帘都能拨开查看。远程期间本机手势只作用于材质。
 public struct PrivacyShieldOverlayView: View {
     @ObservedObject public var model: PrivacyShieldModel
     public let enablePassiveTouchID: Bool
+    private let pointer: PassthroughSubject<ShieldPointerEvent, Never>
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var peekFraction: CGFloat = 0
-    @State private var loupeNormPoint: CGPoint?
+    @State private var isRevealing = false
     @State private var recondenseNonce: Int = 0
     @State private var passiveTouchIDArmed: Bool = false
     @State private var supportsBiometry: Bool = Self.detectBiometrySupport()
     @State private var clockScheduleAnchor: Date = Self.alignedMinuteStart()
 
-    public init(model: PrivacyShieldModel, enablePassiveTouchID: Bool = false) {
+    public init(
+        model: PrivacyShieldModel,
+        enablePassiveTouchID: Bool = false,
+        pointer: PassthroughSubject<ShieldPointerEvent, Never> = .init()
+    ) {
+        self.pointer = pointer
         self.model = model
         self.enablePassiveTouchID = enablePassiveTouchID
     }
@@ -32,14 +44,17 @@ public struct PrivacyShieldOverlayView: View {
         return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
     }
 
+    private var captionFade: Animation {
+        .easeInOut(duration: isRevealing || reduceMotion ? 0.14 : 0.48)
+    }
+
     public var body: some View {
         TimelineView(.periodic(from: clockScheduleAnchor, by: 60)) { timeline in
             let atmosphere = CircadianAtmosphere.compute(date: timeline.date, slotOverride: model.solarSlot, environment: model.environment)
             let isDark = atmosphere.isDark
 
             ZStack {
-                PrivacyShieldSurface(model: model, isDark: isDark, peekFraction: $peekFraction, loupeNormPoint: $loupeNormPoint,
-                                     recondenseNonce: recondenseNonce, bottomInset: 88)
+                PrivacyShieldSurface(model: model, isRevealing: $isRevealing, recondenseNonce: recondenseNonce, pointer: pointer)
                     .allowsHitTesting(model.inputMode.allowsLocalControls)
                 if let weather = model.environment.currentWeather(at: timeline.date) {
                     WeatherCredit(weather: weather, shield: model, isDark: isDark)
@@ -49,7 +64,7 @@ public struct PrivacyShieldOverlayView: View {
                 }
 
                 // ========== LAYER 2：极净居中时刻与状态胶囊 ==========
-                if peekFraction < 0.08 && loupeNormPoint == nil {
+                Group {
                     VStack(spacing: DesignMetrics.Spacing.s3) {
                         Text(formattedClock(from: timeline.date))
                             .font(.system(size: 82, weight: .light))
@@ -111,12 +126,14 @@ public struct PrivacyShieldOverlayView: View {
                     .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.36, dampingFraction: 0.88), value: model.isThemeHubOpen)
                     .allowsHitTesting(false)
                 }
+                .opacity(isRevealing ? 0 : 1)
+                .animation(captionFade, value: isRevealing)
 
                 if model.inputMode.allowsLocalControls {
                     localControls(isDark: isDark)
                 } else if model.inputMode == .remote || model.inputMode == .authenticating {
                     Label(
-                        model.inputMode == .remote ? "本机键鼠已暂停 · 按 Esc 验证身份" : "正在验证机主身份…",
+                        model.inputMode == .remote ? "本机仅可查看 · 按 Esc 验证并解除幕帘" : "正在验证机主身份…",
                         systemImage: model.inputMode == .remote ? "lock.fill" : "touchid"
                     )
                     .font(.system(size: 14, weight: .medium))
@@ -128,6 +145,8 @@ public struct PrivacyShieldOverlayView: View {
                     .overlay(glassBorder(isDark: isDark, shape: Capsule()))
                     .padding(.bottom, 30)
                     .frame(maxHeight: .infinity, alignment: .bottom)
+                    .opacity(isRevealing && model.inputMode == .remote ? 0 : 1)
+                    .animation(captionFade, value: isRevealing)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -138,7 +157,7 @@ public struct PrivacyShieldOverlayView: View {
     @ViewBuilder
     private func localControls(isDark: Bool) -> some View {
         // ========== LAYER 3：底部居中 Touch ID 无感直解胶囊（保留 LAAuthenticationView 被动传感常驻） ==========
-        let showUnlockPill = !model.isThemeHubOpen && peekFraction < 0.08 && loupeNormPoint == nil
+        let showUnlockPill = !model.isThemeHubOpen && (!isRevealing || model.activeTheme == .flutedGlass)
         VStack {
             Spacer()
             Button {
@@ -190,7 +209,7 @@ public struct PrivacyShieldOverlayView: View {
         }
         .opacity(showUnlockPill ? 1 : 0)
         .allowsHitTesting(showUnlockPill)
-        .animation(.easeOut(duration: 0.18), value: showUnlockPill)
+        .animation(captionFade, value: showUnlockPill)
 
         // ========== LAYER 4：内置 Cut-Crystal 液态玻璃「主题中心」 ==========
         if model.isThemeHubOpen {
@@ -336,7 +355,9 @@ public struct PrivacyShieldOverlayView: View {
             let temp = String(format: "%.0f°C", weather.celsius)
             let cond: String
             if weather.kind == .dry {
-                if weather.clouds >= 0.75 {
+                if weather.foggy {
+                    cond = "雾"
+                } else if weather.clouds >= 0.75 {
                     cond = "阴天"
                 } else if weather.clouds >= 0.35 {
                     cond = "多云"
@@ -348,14 +369,10 @@ public struct PrivacyShieldOverlayView: View {
             }
             return "\(model.activeTheme.displayName) · \(cond) \(temp)"
         }
-        switch model.activeTheme {
-        case .sheerSilk:
-            return atmosphere.goldenFactor > 0.45 ? "日照白纱 · 暖阳柔光" : "日照白纱 · 自然光影"
-        case .flutedGlass:
-            return "长虹玻璃 · 屏幕防窥中"
-        case .rainFog:
-            return model.wipePoints.isEmpty ? "擦雾雨窗 · 屏幕防窥中" : "水雾正在自动恢复"
+        if model.allowsDesktopReveal {
+            return model.activeTheme.shortSubtitle + " · 仅可查看"
         }
+        return model.activeTheme.displayName + " · 屏幕防窥中"
     }
 
     private func glassBackground(isDark: Bool) -> some View {
@@ -385,94 +402,96 @@ public struct PrivacyShieldOverlayView: View {
     }
 }
 
-/// 不透明底色在 Metal 首帧到达前和暂时不可用时也能遮住桌面。
+/// 只有可透视的画面已经上屏后才撤下底色，确保首次打开和无 GPU 时不会露出桌面。
 struct PrivacyShieldSurface: View {
     @ObservedObject var model: PrivacyShieldModel
-    let isDark: Bool
-    @Binding var peekFraction: CGFloat
-    @Binding var loupeNormPoint: CGPoint?
+    @Binding var isRevealing: Bool
     let recondenseNonce: Int
-    let bottomInset: CGFloat
+    let pointer: PassthroughSubject<ShieldPointerEvent, Never>
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var cursorNormPoint = CGPoint(x: 0.42, y: 0.45)
-    @State private var lastWipeNormPoint: CGPoint?
-    @State private var wipeSegment: (prev: CGPoint, curr: CGPoint, nonce: Int)?
-    @State private var wipeNonce: Int = 0
+    @State private var dragging = false
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                // 不透明渐变底色在 Metal 首帧到达前即完全遮蔽桌面，配合远程桌面窗口隔离无闪屏漏底。
-                LinearGradient(
-                    colors: isDark
-                        ? [Color(red: 0.10, green: 0.15, blue: 0.24), Color(red: 0.23, green: 0.30, blue: 0.38)]
-                        : [Color(red: 0.75, green: 0.84, blue: 0.94), Color(red: 0.99, green: 0.91, blue: 0.80)],
-                    startPoint: .top, endPoint: .bottom
-                )
-
-                Rectangle()
-                    .fill(
-                        isDark
-                            ? Color(red: 0.05, green: 0.07, blue: 0.11).opacity(0.42)
-                            : Color(white: 0.96).opacity(0.40)
-                    )
-                    .allowsHitTesting(false)
-
+                Color(red: 0.09, green: 0.13, blue: 0.20)
+                    .opacity(model.allowsDesktopReveal && isRevealing ? 0 : 1)
+                    .transaction { $0.animation = nil }
                 MetalPrivacyShieldView(
-                    activeTheme: model.activeTheme,
-                    solarSlot: model.solarSlot,
-                    peekFraction: 0,
-                    cursorPoint: cursorNormPoint,
-                    loupePoint: nil,
-                    environment: model.environment,
+                    model: model,
+                    pointer: pointer,
+                    isRevealing: $isRevealing,
                     reduceMotion: reduceMotion,
-                    wipeSegment: wipeSegment,
                     recondenseNonce: recondenseNonce
                 )
                 .frame(width: geo.size.width, height: geo.size.height)
                 .allowsHitTesting(false)
 
-                // 全屏物理交互热区（避开底部 88pt 图标圆钮与 Touch ID 胶囊，保留丝绸/雨窗触感但不暴露真实桌面）
-                if model.inputMode.allowsLocalControls && !model.isThemeHubOpen {
+                if model.allowsDesktopReveal && model.inputMode == .localInteractive {
+                    // 即使视觉上拉开，整块幕帘仍是命中区域，最上层的解锁和材质按钮优先响应。
                     Color.clear
                         .contentShape(Rectangle())
-                        .padding(.bottom, bottomInset)
-                        .onContinuousHover { phase in
-                            if model.activeTheme != .rainFog, case .active(let loc) = phase {
-                                let w = max(1, geo.size.width)
-                                let h = max(1, geo.size.height)
-                                let nx = max(0, min(1, loc.x / w))
-                                let ny = max(0, min(1, loc.y / h))
-                                cursorNormPoint = CGPoint(x: nx, y: ny)
-                            }
+                        .onHover { inside in
+                            if !inside && !dragging { pointer.send(.exited) }
                         }
                         .gesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { value in
-                                    let w = max(1, geo.size.width)
-                                    let h = max(1, geo.size.height)
-                                    let nx = max(0, min(1, value.location.x / w))
-                                    let ny = max(0, min(1, value.location.y / h))
-                                    cursorNormPoint = CGPoint(x: nx, y: ny)
-
-                                    if model.activeTheme == .rainFog {
-                                        let curr = CGPoint(x: nx, y: ny)
-                                        let prev = lastWipeNormPoint ?? curr
-                                        lastWipeNormPoint = curr
-                                        wipeNonce += 1
-                                        wipeSegment = (prev: prev, curr: curr, nonce: wipeNonce)
-                                        model.appendWipePoint(normalizedX: Double(nx), normalizedY: Double(ny))
+                                    if !dragging {
+                                        dragging = true
+                                        pointer.send(.pressed(value.startLocation))
+                                        if value.location == value.startLocation { return }
                                     }
+                                    pointer.send(.dragged(value.location))
                                 }
                                 .onEnded { _ in
-                                    if model.activeTheme == .rainFog {
-                                        lastWipeNormPoint = nil
-                                    }
+                                    dragging = false
+                                    pointer.send(.released)
                                 }
                         )
+                        .onDisappear { dragging = false }
+                } else if model.allowsDesktopReveal && model.inputMode == .remote {
+                    LocalCurtainCursor(pointer: pointer)
+                        .allowsHitTesting(false)
                 }
             }
         }
+        .onChange(of: model.activeTheme) { _ in isRevealing = false }
+        .onChange(of: model.inputMode) { _ in isRevealing = false }
+        .onChange(of: model.allowsDesktopReveal) { allowed in
+            if !allowed { isRevealing = false }
+        }
+    }
+}
+
+/// 远程操作继续使用系统指针。本机只在动鼠标时短暂显示自己的位置。
+private struct LocalCurtainCursor: View {
+    let pointer: PassthroughSubject<ShieldPointerEvent, Never>
+    @State private var position: CGPoint?
+
+    var body: some View {
+        let arrow = NSCursor.arrow
+        Color.clear
+            .overlay(alignment: .topLeading) {
+                if let position {
+                    Image(nsImage: arrow.image)
+                        .offset(x: position.x - arrow.hotSpot.x, y: position.y - arrow.hotSpot.y)
+                        .shadow(radius: 2, y: 1)
+                }
+            }
+            .onReceive(pointer) { event in
+                switch event {
+                case let .moved(point), let .pressed(point), let .dragged(point): position = point
+                case .exited: position = nil
+                case .released: break
+                }
+            }
+            .task(id: position) {
+                guard position != nil else { return }
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                if !Task.isCancelled { position = nil }
+            }
+            .accessibilityHidden(true)
     }
 }
 
@@ -488,7 +507,7 @@ struct PrivacyShieldThemeHubView: View {
                     .font(CicadaTypography.sectionTitle)
                     .tracking(-0.3)
                     .foregroundStyle(inkPrimary)
-                Text("光影随所在时间与天气自动变化，点选即切换。")
+                Text(model.inputMode == .localInteractive ? "拨开幕帘可查看真实桌面，无法操作下方窗口。" : "远程操作已暂停，屏幕保持遮挡。")
                     .font(CicadaTypography.caption)
                     .foregroundStyle(inkSecondary)
             }

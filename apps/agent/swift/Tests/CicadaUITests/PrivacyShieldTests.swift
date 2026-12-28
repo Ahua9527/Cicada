@@ -5,6 +5,21 @@ import XCTest
 
 @MainActor
 final class PrivacyShieldTests: XCTestCase {
+    func testRemoteShieldAllowsViewingWithoutLocalControls() {
+        let model = PrivacyShieldModel()
+        model.engage(theme: .rainFog)
+        XCTAssertFalse(model.prefersLocalInteraction)
+        XCTAssertFalse(model.allowsDesktopReveal)
+
+        model.inputMode = .remote
+        XCTAssertTrue(model.allowsDesktopReveal)
+        XCTAssertFalse(model.inputMode.allowsLocalControls)
+        for mode in [PrivacyShieldInputMode.authenticating, .suspended, .localOnly("输入过滤不可用")] {
+            model.inputMode = mode
+            XCTAssertFalse(model.allowsDesktopReveal)
+        }
+    }
+
     func testSolarLightingTracksDawnNoonSunsetAndNight() {
         let dawn = SolarLighting.compute(slot: .dawn)
         XCTAssertFalse(dawn.isNight)
