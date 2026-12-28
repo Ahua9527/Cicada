@@ -37,7 +37,9 @@ public protocol DaemonControlClienting {
     func sentryUnlock() throws -> DaemonControlResponse
     func relayConfigReload(enrollmentCode: String?) throws -> DaemonControlResponse
     func workSessionStart(leaseMinutes: Int?) throws -> DaemonControlResponse
+    func workSessionStart(leaseMinutes: Int?, params: [String: String]?) throws -> DaemonControlResponse
     func workSessionStop() throws -> DaemonControlResponse
+    func workSessionStop(params: [String: String]?) throws -> DaemonControlResponse
     func workSessionStatus() throws -> DaemonControlResponse
 }
 
@@ -54,8 +56,16 @@ public extension DaemonControlClienting {
         try powerAssertionStart()
     }
 
+    func workSessionStart(leaseMinutes: Int?, params: [String: String]?) throws -> DaemonControlResponse {
+        try workSessionStart(leaseMinutes: leaseMinutes)
+    }
+
     func workSessionStop() throws -> DaemonControlResponse {
         try powerAssertionStop()
+    }
+
+    func workSessionStop(params: [String: String]?) throws -> DaemonControlResponse {
+        try workSessionStop()
     }
 
     func workSessionStatus() throws -> DaemonControlResponse {
@@ -91,8 +101,12 @@ extension UdsDaemonControlClient: DaemonControlClienting {
     }
 
     public func workSessionStart(leaseMinutes: Int?) throws -> DaemonControlResponse {
+        try workSessionStart(leaseMinutes: leaseMinutes, params: nil)
+    }
+
+    public func workSessionStart(leaseMinutes: Int?, params: [String: String]?) throws -> DaemonControlResponse {
         let resolvedMinutes = leaseMinutes ?? LocalPolicyStore().load().defaultLeaseMinutes
-        return try workSessionStart(leaseMinutes: resolvedMinutes)
+        return try workSessionStart(leaseMinutes: resolvedMinutes, params: params)
     }
 }
 extension MacOSCommandGateway: LocalCommandExecuting {}
@@ -128,7 +142,7 @@ public final class CicadaCLI {
             sleepHoldManager: SleepHoldServiceManager(),
             daemonControlClient: UdsDaemonControlClient(),
             commandExecutor: MacOSCommandGateway(),
-            notifier: UdsNotifier(),
+            notifier: UdsNotifier(autoStart: false),
             nativeCapabilities: { NativeCapabilityReporter().snapshot().dictionary() },
             runtimeSnapshotLoader: Self.loadDaemonRuntimeSnapshot
         )
@@ -193,7 +207,7 @@ public final class CicadaCLI {
           cicada run ping
 
         Commands:
-          cicada setup [--relay-url <url>]
+          cicada setup [--relay-url <url>] [--enrollment-code <code>]
           cicada start
           cicada stop
           cicada restart
@@ -239,10 +253,31 @@ public final class CicadaCLI {
                 updated.relayURL = relayURL
                 updated.autoConnect = !updated.isPlaceholderRelayURL
             }
+            let trimmedEnrollment = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let explicitCode = trimmedEnrollment {
+                guard !explicitCode.isEmpty else {
+                    return .failure("--enrollment-code 不能为空")
+                }
+                guard !updated.isPlaceholderRelayURL else {
+                    return .failure("提供 --enrollment-code 时需要先配置有效的 --relay-url")
+                }
+            }
             try configStore.save(updated)
-            let reloadCode = enrollmentCode ?? ProcessInfo.processInfo.environment["CICADA_ENROLLMENT_CODE"]
+
+            let reloadCode = trimmedEnrollment ?? ProcessInfo.processInfo.environment["CICADA_ENROLLMENT_CODE"]
             if !updated.isPlaceholderRelayURL {
-                _ = try? daemonControlClient.relayConfigReload(enrollmentCode: reloadCode)
+                if let explicitCode = trimmedEnrollment {
+                    do {
+                        let resp = try daemonControlClient.relayConfigReload(enrollmentCode: explicitCode)
+                        if !resp.ok {
+                            return .failure("配置已保存，但后台服务重载注册码失败: \(resp.error ?? "unknown error")")
+                        }
+                    } catch {
+                        return .failure("配置已保存，但后台服务未运行（一次性注册码不落盘）。请先运行 cicada start，再执行 cicada setup --enrollment-code <code>")
+                    }
+                } else {
+                    _ = try? daemonControlClient.relayConfigReload(enrollmentCode: reloadCode)
+                }
             }
 
             var lines = [
@@ -251,7 +286,7 @@ public final class CicadaCLI {
                 "Device ID: \(updated.deviceId)",
                 "Relay URL: \(updated.relayURL)",
             ]
-            if relayURL == nil || updated.isPlaceholderRelayURL {
+            if updated.isPlaceholderRelayURL {
                 lines.append("下一步: cicada setup --relay-url <url>")
             } else {
                 lines.append("下一步: cicada start")
@@ -307,6 +342,9 @@ public final class CicadaCLI {
     }
 
     private func handleStatus(_ args: [String]) -> CLIResult {
+        if let invalid = args.first(where: { $0 != "--json" }) {
+            return .failure("未知参数: \(invalid)\n用法: cicada status [--json]")
+        }
         let json = args.contains("--json")
         let report = statusReport()
         if json {
@@ -330,6 +368,9 @@ public final class CicadaCLI {
             "Accessibility: \(boolText(native["accessibilityTrusted"] as? Bool))",
             "No-sleep: \(boolText(native["noSleepAssertionActive"] as? Bool))",
         ]
+        if let lastError = runtime["lastError"] as? String, !lastError.isEmpty {
+            lines.append("Last error: \(lastError)")
+        }
         if health == "needs_setup" {
             lines.append("下一步: cicada setup --relay-url <url>")
         } else if health == "stopped" {
@@ -430,16 +471,20 @@ public final class CicadaCLI {
         guard let command = args.first else {
             return .failure("用法: cicada run <command> [key=value ...]")
         }
-        let params = Self.parseRunParams(Array(args.dropFirst()))
+        let paramArgs = Array(args.dropFirst())
+        if let malformed = paramArgs.first(where: { !$0.contains("=") || $0.hasPrefix("=") }) {
+            return .failure("参数格式错误: \(malformed)（请使用 key=value 形式，例如 lease_minutes=60）")
+        }
+        let params = Self.parseRunParams(paramArgs)
 
         if command == RemoteCommand.workSessionStart.rawValue || command == RemoteCommand.workSessionStop.rawValue {
             do {
                 let response: DaemonControlResponse
                 if command == RemoteCommand.workSessionStart.rawValue {
                     let leaseMinutes = params["lease_minutes"].flatMap { Int($0) }
-                    response = try daemonControlClient.workSessionStart(leaseMinutes: leaseMinutes)
+                    response = try daemonControlClient.workSessionStart(leaseMinutes: leaseMinutes, params: params.isEmpty ? nil : params)
                 } else {
-                    response = try daemonControlClient.workSessionStop()
+                    response = try daemonControlClient.workSessionStop(params: params.isEmpty ? nil : params)
                 }
                 let result = response.commandResult ?? CommandExecutionResult(
                     success: response.ok,
@@ -472,6 +517,12 @@ public final class CicadaCLI {
                 var merged = base.data ?? [:]
                 if let noSleep = wsResp.commandResult?.data?["no_sleep_active"] {
                     merged["lid_guard_active"] = noSleep
+                }
+                if let sessionId = wsResp.commandResult?.data?["work_session_id"] {
+                    merged["work_session_id"] = sessionId
+                }
+                if let leaseMins = wsResp.commandResult?.data?["lease_minutes"] {
+                    merged["lease_minutes"] = leaseMins
                 }
                 if let rem = wsResp.workSessionRemainingSeconds {
                     merged["lease_remaining_sec"] = String(max(0, rem))
@@ -663,6 +714,21 @@ public final class CicadaCLI {
         var native = nativeCapabilities()
         if let daemonNative = runtimeSnapshot?["nativeCapabilities"] as? [String: Any] {
             native["daemonSnapshot"] = daemonNative
+            if daemonStatus.running, let daemonNoSleep = daemonNative["noSleepAssertionActive"] as? Bool {
+                native["noSleepAssertionActive"] = daemonNoSleep
+            }
+        }
+        if daemonStatus.running,
+           let wsResp = try? daemonControlClient.workSessionStatus(),
+           wsResp.ok,
+           let data = wsResp.commandResult?.data
+        {
+            if let noSleep = data["no_sleep_active"] {
+                native["noSleepAssertionActive"] = (noSleep == "true")
+            }
+            if let sleepHoldActive = data["sleep_hold_active"] {
+                native["sleepHoldActive"] = (sleepHoldActive == "true")
+            }
         }
 
         let configValid = configExists && loadedConfig != nil
@@ -679,7 +745,7 @@ public final class CicadaCLI {
             "effectiveConfig": effectiveConfig(loadedConfig),
         ]
         if daemonStatus.running, let runtimeSnapshot {
-            for key in ["mode", "connectionState", "updatedAt"] {
+            for key in ["mode", "connectionState", "updatedAt", "lastError", "lastHttpStatus", "lastRttMs", "publicKeyFingerprint"] {
                 if let value = runtimeSnapshot[key] {
                     runtime[key] = value
                 }
@@ -702,8 +768,11 @@ public final class CicadaCLI {
     }
 
     private func grantCreateText(token: String, grant: ClientGrant) -> String {
-        let relayURL = ((try? configStore.load().relayURL) ?? "https://relay.example.com")
+        let loaded = try? configStore.load()
+        let isPlaceholder = loaded?.isPlaceholderRelayURL ?? true
+        let relayURL = (isPlaceholder ? "https://<your-relay-domain>" : (loaded?.relayURL ?? "https://<your-relay-domain>"))
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let relayNote = isPlaceholder ? "\n  (尚未配置 Relay，请先运行 cicada setup --relay-url <url>)" : ""
         return """
         Capability token:
         \(token)
@@ -714,7 +783,7 @@ public final class CicadaCLI {
           token preview: \(grant.tokenPreview)
 
         Unified Control API:
-          URL: \(relayURL)/v1/control/command
+          URL: \(relayURL)/v1/control/command\(relayNote)
           Method: POST
           Header: Authorization: Bearer \(token)
           Header: Content-Type: application/json
@@ -794,8 +863,9 @@ public final class CicadaCLI {
     }
 
     private func runningText(_ object: [String: Any]) -> String {
+        if object["running"] as? Bool == true { return "running" }
         guard object["installed"] as? Bool == true else { return "not installed" }
-        return object["running"] as? Bool == true ? "running" : "stopped"
+        return "stopped"
     }
 
     private static func loadDaemonRuntimeSnapshot() -> [String: Any]? {

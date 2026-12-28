@@ -74,11 +74,14 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
         let params = NWParameters.tcp
         params.includePeerToPeer = false
         let newBrowser = NWBrowser(for: descriptor, using: params)
-        newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            self?.handleBrowseResults(results)
+        newBrowser.browseResultsChangedHandler = { [weak self, weak newBrowser] results, _ in
+            guard let self, let newBrowser else { return }
+            guard self.lock.withLock({ self.browser === newBrowser }) else { return }
+            self.handleBrowseResults(results)
         }
-        newBrowser.stateUpdateHandler = { [weak self] browserState in
-            guard let self else { return }
+        newBrowser.stateUpdateHandler = { [weak self, weak newBrowser] browserState in
+            guard let self, let newBrowser else { return }
+            guard self.lock.withLock({ self.browser === newBrowser }) else { return }
             switch browserState {
             case .ready:
                 self.updateState(.scanning)
@@ -92,7 +95,7 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
                 } else {
                     self.updateState(.failed(error.localizedDescription))
                 }
-                self.stop()
+                self.stop(resetState: false)
             default:
                 break
             }
@@ -106,11 +109,20 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
     }
 
     public func stop() {
+        stop(resetState: true)
+    }
+
+    private func stop(resetState: Bool) {
         let active: NWBrowser? = lock.withLock {
             let current = browser
             browser = nil
+            if resetState {
+                state = .idle
+            }
             return current
         }
+        active?.browseResultsChangedHandler = nil
+        active?.stateUpdateHandler = nil
         active?.cancel()
     }
 

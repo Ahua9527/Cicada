@@ -70,9 +70,21 @@ enum CLIArgumentParser {
                 guard index + 1 < arguments.count else {
                     throw CLIArgumentError.message("--commands 需要值")
                 }
-                commands = ClientGrantStore.normalizeCommands(
-                    arguments[index + 1].split(separator: ",").map(String.init)
-                )
+                let rawItems = arguments[index + 1]
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                guard !rawItems.isEmpty else {
+                    throw CLIArgumentError.message("--commands 不能为空")
+                }
+                if !rawItems.contains("all") {
+                    let allowed = Set(RemoteCommand.allCases.map(\.rawValue))
+                    let invalid = rawItems.filter { !allowed.contains($0) }
+                    if !invalid.isEmpty {
+                        throw CLIArgumentError.message("未知命令: \(invalid.joined(separator: ","))")
+                    }
+                }
+                commands = ClientGrantStore.normalizeCommands(rawItems)
                 index += 2
             case "--mcp":
                 commands = ControlScope.commands(for: ControlScope.mcpDefaultScopes)
@@ -97,12 +109,40 @@ enum CLIArgumentParser {
             }
         }
 
+        let ttlMs: Int64
+        if let ttl {
+            ttlMs = try parseDurationMilliseconds(ttl)
+        } else {
+            ttlMs = ClientGrantStore.defaultTtlMs
+        }
+
         return GrantCreateArguments(
             name: name,
             commands: commands,
-            ttlMs: durationMilliseconds(ttl),
+            ttlMs: ttlMs,
             existingToken: existingToken
         )
+    }
+
+    static func parseDurationMilliseconds(_ raw: String) throws -> Int64 {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CLIArgumentError.message("--ttl 格式无效，示例: 30d、12h、45m 或毫秒数")
+        }
+        let parsed: Int64?
+        if trimmed.hasSuffix("d"), let days = Int64(String(trimmed.dropLast())) {
+            parsed = days * 24 * 60 * 60 * 1000
+        } else if trimmed.hasSuffix("h"), let hours = Int64(String(trimmed.dropLast())) {
+            parsed = hours * 60 * 60 * 1000
+        } else if trimmed.hasSuffix("m"), let minutes = Int64(String(trimmed.dropLast())) {
+            parsed = minutes * 60 * 1000
+        } else {
+            parsed = Int64(trimmed)
+        }
+        guard let value = parsed, value > 0 else {
+            throw CLIArgumentError.message("--ttl 无效或必须大于 0（示例: 30d、12h、45m）")
+        }
+        return value
     }
 
     static func durationMilliseconds(_ raw: String?) -> Int64 {

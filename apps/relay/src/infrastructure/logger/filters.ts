@@ -4,6 +4,7 @@
  */
 
 import type { LogEntry } from './types';
+import { redactSensitiveText } from '../../utils/sensitive-error';
 
 /**
  * Sensitive data filter
@@ -42,11 +43,7 @@ export class SensitiveDataFilter {
   ];
 
   private static redactString(value: string): string {
-    return value
-      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/g, 'Bearer [FILTERED]')
-      .replace(/cicada_tk_(?![A-Za-z0-9_-]*\.\.\.)[A-Za-z0-9_-]+/g, 'cicada_tk_[FILTERED]')
-      .replace(/cicada_enroll_[A-Za-z0-9._-]+/g, 'cicada_enroll_[FILTERED]')
-      .replace(/\/relay\/(?!:liveSession\b)[^\s/?#]+/g, '/relay/:liveSession');
+    return redactSensitiveText(value);
   }
 
   /**

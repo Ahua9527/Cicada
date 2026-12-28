@@ -18,7 +18,7 @@
 
 ## 总体结构
 
-\`\`\`text
+```text
 MCP Client
     │ HTTPS /mcp
     ▼
@@ -26,8 +26,8 @@ Serverless Relay
     ├── MCP Gateway
     ├── Client Authentication
     ├── Device Authorization
-    ├── Device Registry Durable Object
-    └── Device Channel Durable Object
+    ├── SessionManagerDO (Global Registry role: __cicada_device_registry__)
+    └── SessionManagerDO (Per-Device Room role: keyed by device_id)
             │ persistent outbound WebSocket
             ▼
         Mac Agent
@@ -43,43 +43,42 @@ iOS UIKit App
         ├── Relay transport
         ├── route selection
         └── pairing and key storage
-\`\`\`
+```
 
 部署上，MCP 和 Relay 放在同一个 Serverless 部署单元。代码上，MCP 只做协议适配，控制业务仍由统一的应用层和设备路由层处理。
 
 ## Relay 的职责
 
-Relay 使用 Worker 处理请求，使用 Durable Objects 保存需要稳定归属的状态。Worker isolate 不能作为长期状态存储。
+Relay 使用 Worker 处理请求，使用单一 Durable Object 类（`SessionManagerDO`）按两种角色保存需要稳定归属的状态。Worker isolate 不能作为长期状态存储。
 
-### DeviceRegistry Durable Object
+### 全局注册表角色（`__cicada_device_registry__`）
 
 保存以下内容：
 
-- \`device_id\`
-- 设备公钥
-- 用户可读的设备名称和标签
-- 设备能力快照
-- 客户端授权记录
-- 设备在线状态和最近连接时间
-- 配对记录
+- `device_id`
+- 设备 Ed25519 公钥
+- 用户可读的设备名称（`displayName`）
+- 一次性注册码哈希（`enrollment_codes`）
+- 客户端授权记录（`clientGrants`）
+- 设备在线状态、当前 `liveSessionId` 和最近连接时间
 
-### DeviceChannel Durable Object
+### 单设备房间角色（按 `device_id` 命名）
 
 每台 Mac 使用稳定的设备通道，负责：
 
-- 保存该设备的 Agent WebSocket
-- 管理请求超时
+- 保存该设备的 Agent WebSocket（重连时以 close code `4001` 替换旧连接）
+- 管理请求超时与离线宽限（DO Alarm）
 - 转发控制请求和结果
 
 Relay 不执行 macOS 系统命令。它负责认证、授权、路由、超时和审计。
 
 ## MCP Gateway
 
-Relay 提供一个统一的 \`/mcp\` 入口。MCP Gateway 的职责是：
+Relay 提供一个统一的 `/mcp` 入口。MCP Gateway 的职责是：
 
 1. 解析 MCP 请求。
 2. 识别客户端身份。
-3. 校验 \`device_id\` 和权限范围。
+3. 校验 `device_id` 和权限范围。
 4. 转换为内部控制请求。
 5. 将请求发送到目标设备通道。
 6. 将 Agent 结果转换为 MCP 响应。
@@ -105,7 +104,7 @@ privacy_shield.disable
 
 MCP、iOS App 和 CLI 都应转换为同一种内部请求模型：
 
-\`\`\`text
+```text
 request_id
 client_id
 device_id
@@ -113,7 +112,7 @@ action
 scope
 arguments
 deadline
-\`\`\`
+```
 
 `request_id` 用于请求追踪。设备失联时立即返回设备不可用，不跨设备重试，也不把请求放入离线队列。
 
@@ -121,7 +120,7 @@ deadline
 
 ### 设备身份
 
-每台 Mac 的 Agent 在安装或首次初始化时生成 Ed25519 密钥。Relay 保存公钥，私钥留在 Mac 的 Keychain 中。\`device_id\` 可以由公钥指纹生成，用户界面显示独立的友好名称。
+每台 Mac 的 Agent 在安装或首次初始化时生成 Ed25519 密钥。Relay 保存公钥，私钥留在 Mac 本地受保护存储中。`device_id` 标识单台 Mac，用户界面显示独立的友好名称。
 
 ### 客户端身份
 
@@ -131,14 +130,14 @@ MCP 客户端和 iOS App 使用独立的客户端身份。客户端身份不能�
 
 授权记录至少包含：
 
-\`\`\`text
+```text
 client_id
 device_ids
 scopes
 expires_at
-\`\`\`
+```
 
-Relay 先检查客户端是否能访问指定设备和操作范围。Mac Agent 再检查 Relay 的签名、请求范围和本地策略。高风险操作必须拥有独立 scope，并可要求 Mac 本地确认。
+Relay 先检查客户端是否能访问指定设备和操作范围。Mac Agent 通过 TLS 连接收到命令后，再依据本机 `ClientGrantStore` 与 `LocalPolicyStore` 二次校验 `grantId`、命令白名单和本机策略。高风险操作必须拥有独立 scope，并可要求 Mac 本地确认。
 
 不提供通用远程 Shell 或远程测试执行。
 
@@ -146,7 +145,7 @@ Relay 先检查客户端是否能访问指定设备和操作范围。Mac Agent �
 
 UIKit 只负责界面和生命周期。网络、配对和路由放入独立的客户端核心模块：
 
-\`\`\`text
+```text
 CicadaClientCore
 ├── DeviceDirectory
 ├── PairingManager
@@ -156,7 +155,7 @@ CicadaClientCore
 ├── RelayTransport
 ├── AuthorizationStore
 └── KeychainStore
-\`\`\`
+```
 
 这样设备状态、网络切换和授权逻辑不会散落在 ViewController 中。
 
@@ -183,13 +182,13 @@ CicadaClientCore
 
 只在已配对端点中选择网络路径：
 
-\`\`\`text
+```text
 已配对的局域网
     ↓
 已配对的 VPN
     ↓
 用户自部署 Relay
-\`\`\`
+```
 
 选择器需要健康探测、设备公钥验证、粘性路径和切换抑制。高风险操作进行中时，不因短暂网络波动切换到未经验证的路径。
 

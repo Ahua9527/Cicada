@@ -32,8 +32,7 @@ final class PrivacyShieldWindowController {
         model.onEngageChanged = { [weak self] engaged in
             guard let self else { return }
             if engaged {
-                let hasFreshWeather = model.environment.weather.map { Date() < $0.expires } ?? false
-                if model.environment.scene == .clock || (model.environment.scene == .live && !hasFreshWeather) {
+                if model.environment.scene == .clock || model.environment.scene == .live {
                     self.weatherController?.beginIfAlreadyAuthorized()
                 }
                 self.presentAllScreens(model: model)
@@ -48,11 +47,20 @@ final class PrivacyShieldWindowController {
             await self?.authenticateOwnerOutcome() == .authenticated
         }
         model.onEscalateToSystemLock = { [weak self] in
-            self?.boundModel?.disengage()
             if SentryConfigurationManager.shared.hasTriggerEnabled {
                 _ = SentinelController.shared.start()
             }
+            // 先触发系统锁屏，待 loginwindow 锁屏帷幕真正覆盖后再撤除隐私幕帘，严禁闪现未保护桌面。
             Self.triggerImmediateScreenLock()
+            Task { @MainActor [weak self] in
+                for _ in 0 ..< 12 {
+                    try? await Task.sleep(nanoseconds: 40_000_000)
+                    if DeviceCheck.isMacLocked() == true {
+                        break
+                    }
+                }
+                self?.boundModel?.disengage()
+            }
         }
     }
 

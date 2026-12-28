@@ -76,6 +76,7 @@ the request headers:
 | Header | Value |
 |---|---|
 | `x-device-id` | `MAC_` followed by 32 hexadecimal characters |
+| `x-device-name` | Optional URL-encoded or UTF-8 human-readable Mac host name |
 | `x-agent-identity-public-key` | Ed25519 public key: the raw 32 bytes in standard base64 |
 | `x-agent-registration-timestamp` | Unix time in milliseconds; Relay accepts ±90 seconds |
 | `x-agent-registration-nonce` | Random string; each value is accepted once per device |
@@ -112,8 +113,10 @@ the only place the code appears; Relay stores only its SHA-256 hash. A code is v
 minutes, works once, and is not tied to a device ID in advance. Trim surrounding whitespace before
 signing and sending it, because HTTP strips it from header values.
 
-A rejected registration answers the upgrade with HTTP 429 and
-`{"success":false,"error":"...","code":"..."}`:
+A rejected registration answers the upgrade with a semantic HTTP status (`400` invalid headers,
+`426` missing WebSocket upgrade, `401` missing/expired enrollment code or signature, `403` invalid
+code/signature/identity mismatch, `409` already-used enrollment code, `503` registry unavailable)
+and `{"ok":false,"success":false,"error":"...","code":"..."}`:
 
 | Code | Meaning |
 |---|---|
@@ -173,26 +176,42 @@ Content-Type: application/json
 ```
 
 ```json
-{"device_id":"MAC_...","command":"ping","request_id":"optional"}
+{
+  "device_id": "MAC_...",
+  "command": "work_session_start",
+  "action": "work_session_start",
+  "params": { "lease_minutes": 120 },
+  "arguments": { "lease_minutes": 120 },
+  "scope": "work_session",
+  "client_id": "ios",
+  "request_id": "optional",
+  "deadline": 1704067215000
+}
 ```
 
 Response:
 
 ```json
-{"ok":true,"request_id":"req-1","command":"ping","success":true,"message":"pong","timestamp":1704067200001}
+{"ok":true,"request_id":"req-1","command":"ping","success":true,"message":"pong","latency_ms":14,"timestamp":1704067200001}
 ```
 
 Failure codes include `invalid_token`, `grant_expired`, `grant_revoked`,
 `command_not_allowed`, `agent_unavailable`, `request_deadline_exceeded`, and `command_timeout`.
 
+Streamable HTTP MCP clients use `POST /mcp` with `Authorization: Bearer cicada_tk_<token>`
+(`initialize`, `ping`, `tools/list`, `tools/call` across the 6 capability tools: `device.list`,
+`device.status`, `work_session.start`, `work_session.stop`, `privacy_shield.enable`,
+`privacy_shield.disable`).
+
 ## Authoritative Files
 
 1. `src/types/relay-transport.types.ts`
-2. `src/protocol/commands.ts`
-3. `src/types/command.types.ts`
-4. `src/validators/command.validator.ts`
-5. `apps/agent/swift/Sources/CicadaCore/Models.swift`
-6. `apps/agent/swift/Sources/CicadaCore/ClientGrant.swift`
+2. `src/types/control.types.ts`
+3. `src/protocol/commands.ts`
+4. `src/types/command.types.ts`
+5. `src/validators/command.validator.ts`
+6. `apps/agent/swift/Sources/CicadaCore/Models.swift`
+7. `apps/agent/swift/Sources/CicadaCore/ClientGrant.swift`
 
 ## Validation
 

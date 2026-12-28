@@ -30,6 +30,7 @@ public final class DeviceDetailViewController: UIViewController {
     private var isShowingAlarmBanner = false
     private var statusSyncTask: Task<Void, Never>?
     private var mutationEpoch: UInt64 = 0
+    private var domainEpochs: [String: UInt64] = [:]
 
     public init(deviceId: String, client: CicadaControlClient, pairingManager: PairingManager? = nil) {
         self.deviceId = deviceId
@@ -282,6 +283,7 @@ public final class DeviceDetailViewController: UIViewController {
             let previousMode = self.client.directory.device(for: self.deviceId)?.protectionMode ?? .awake
             self.triggerCommand(
                 "lock",
+                domain: "protection",
                 isHighRisk: true,
                 onSuccess: { [weak self] in
                     guard let self else { return }
@@ -394,7 +396,7 @@ public final class DeviceDetailViewController: UIViewController {
             self.client.directory.update(deviceId: self.deviceId) { $0.sentryAlarming = false }
             self.unlockAlarmButton.isHidden = true
             self.isShowingAlarmBanner = false
-            self.triggerCommand("sentry_unlock", isHighRisk: true, rollback: { [weak self] in
+            self.triggerCommand("sentry_unlock", domain: "sentry", isHighRisk: true, rollback: { [weak self] in
                 guard let self else { return }
                 self.client.directory.update(deviceId: self.deviceId) { $0.sentryAlarming = previousAlarming }
                 self.unlockAlarmButton.isHidden = !previousAlarming
@@ -406,21 +408,26 @@ public final class DeviceDetailViewController: UIViewController {
 
     private func lidGuardChanged(on: Bool) {
         mutationEpoch &+= 1
-        let commandEpoch = mutationEpoch
+        let nextEpoch = (domainEpochs["lid"] ?? 0) &+ 1
+        domainEpochs["lid"] = nextEpoch
         statusSyncTask?.cancel()
         let device = client.directory.device(for: deviceId)
-        let leaseMinutes = max(15, device?.leaseMinutes ?? 120)
-        client.directory.update(deviceId: deviceId) { $0.lidCloseGuardEnabled = on }
+        let previousLeaseMinutes = device?.leaseMinutes ?? 0
+        let targetLeaseMinutes = max(15, previousLeaseMinutes > 0 ? previousLeaseMinutes : 120)
+        client.directory.update(deviceId: deviceId) {
+            $0.lidCloseGuardEnabled = on
+            $0.leaseMinutes = on ? targetLeaseMinutes : 0
+        }
         let req = ControlCommandRequest(
             deviceId: deviceId,
             command: on ? "work_session_start" : "work_session_stop",
-            params: on ? ["lease_minutes": String(leaseMinutes)] : ["disable_privacy_shield": "false"]
+            params: on ? ["lease_minutes": String(targetLeaseMinutes)] : ["disable_privacy_shield": "false"]
         )
         Task { [weak self] in
             guard let self else { return }
             let result = await self.client.execute(req)
             await MainActor.run {
-                let isLatest = (self.mutationEpoch == commandEpoch)
+                let isLatest = (self.domainEpochs["lid"] == nextEpoch)
                 switch result {
                 case let .success(output):
                     if output.response.ok {
@@ -433,14 +440,20 @@ public final class DeviceDetailViewController: UIViewController {
                         }
                     } else {
                         if isLatest {
-                            self.client.directory.update(deviceId: self.deviceId) { $0.lidCloseGuardEnabled = !on }
+                            self.client.directory.update(deviceId: self.deviceId) {
+                                $0.lidCloseGuardEnabled = !on
+                                $0.leaseMinutes = previousLeaseMinutes
+                            }
                             self.lidGuardSwitch.setOn(!on, animated: true)
                         }
                         self.showBanner(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
                     }
                 case let .failure(error):
                     if isLatest {
-                        self.client.directory.update(deviceId: self.deviceId) { $0.lidCloseGuardEnabled = !on }
+                        self.client.directory.update(deviceId: self.deviceId) {
+                            $0.lidCloseGuardEnabled = !on
+                            $0.leaseMinutes = previousLeaseMinutes
+                        }
                         self.lidGuardSwitch.setOn(!on, animated: true)
                     }
                     self.showBanner(error.localizedChineseDescription, isError: true)
@@ -477,6 +490,7 @@ public final class DeviceDetailViewController: UIViewController {
                 self.isShowingAlarmBanner = false
                 self.triggerCommand(
                     "sentry_stop",
+                    domain: "sentry",
                     isHighRisk: true,
                     onComplete: { [weak self] in
                         self?.isSentryTransitionInFlight = false
@@ -575,12 +589,18 @@ public final class DeviceDetailViewController: UIViewController {
         guard index >= 0, index < themes.count else { return }
         let previous = client.directory.device(for: deviceId)?.shieldTheme ?? .sheerSilk
         let previousMode = client.directory.device(for: deviceId)?.protectionMode ?? .awake
+        if previousMode == .systemLock {
+            let prevIdx = themes.firstIndex(of: previous) ?? 0
+            shieldThemeSegment.setSelectedIndex(prevIdx, animated: true)
+            showBanner("电脑处于系统锁屏状态，需先在电脑端解锁后再切换幕帘", isError: false)
+            return
+        }
         let theme = themes[index]
         client.directory.update(deviceId: deviceId) {
             $0.shieldTheme = theme
             $0.protectionMode = .privacyShield
         }
-        triggerCommand("privacy_shield_enable", params: ["theme": theme.rawValue], rollback: { [weak self] in
+        triggerCommand("privacy_shield_enable", params: ["theme": theme.rawValue], domain: "protection", rollback: { [weak self] in
             guard let self else { return }
             self.client.directory.update(deviceId: self.deviceId) {
                 $0.shieldTheme = previous
@@ -614,20 +634,22 @@ public final class DeviceDetailViewController: UIViewController {
     private func triggerCommand(
         _ command: String,
         params: [String: String] = [:],
+        domain: String = "default",
         isHighRisk: Bool = false,
         onSuccess: (() -> Void)? = nil,
         onComplete: (() -> Void)? = nil,
         rollback: (() -> Void)? = nil
     ) {
         mutationEpoch &+= 1
-        let commandEpoch = mutationEpoch
+        let nextEpoch = (domainEpochs[domain] ?? 0) &+ 1
+        domainEpochs[domain] = nextEpoch
         statusSyncTask?.cancel()
         let req = ControlCommandRequest(deviceId: deviceId, command: command, params: params)
         Task { [weak self] in
             guard let self else { return }
             let result = await self.client.execute(req, isHighRisk: isHighRisk)
             await MainActor.run {
-                let isLatest = (self.mutationEpoch == commandEpoch)
+                let isLatest = (self.domainEpochs[domain] == nextEpoch)
                 onComplete?()
                 switch result {
                 case let .success(output):
@@ -669,6 +691,8 @@ public final class PairingRadarSheetViewController: UIViewController {
     private let pairingClient: LocalHTTPPairingClient
     private let prefilledURI: String?
     private let onPaired: () -> Void
+    private let onDismissed: (() -> Void)?
+    private var didFireDismissCallback = false
 
     private var selectedDiscoveredDevice: BonjourDiscoveredDevice?
     private let otpCard = UIView()
@@ -698,7 +722,8 @@ public final class PairingRadarSheetViewController: UIViewController {
         pairingManager: PairingManager,
         pairingClient: LocalHTTPPairingClient? = nil,
         prefilledURI: String? = nil,
-        onPaired: @escaping () -> Void
+        onPaired: @escaping () -> Void,
+        onDismissed: (() -> Void)? = nil
     ) {
         self.pairingManager = pairingManager
         self.pairingClient = pairingClient ?? LocalHTTPPairingClient(
@@ -707,6 +732,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         )
         self.prefilledURI = prefilledURI
         self.onPaired = onPaired
+        self.onDismissed = onDismissed
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -944,13 +970,18 @@ public final class PairingRadarSheetViewController: UIViewController {
         ])
     }
 
-    public override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
-        if isBeingDismissed || navigationController?.isBeingDismissed == true {
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        let dismissed = isBeingDismissed || navigationController?.isBeingDismissed == true || parent == nil
+        if dismissed {
             cancelInFlightPairing()
+            browser?.stop()
+            browser = nil
+            if !didFireDismissCallback {
+                didFireDismissCallback = true
+                onDismissed?()
+            }
         }
-        browser?.stop()
-        browser = nil
     }
 
     private func reloadDiscoveredList() {
@@ -965,7 +996,8 @@ public final class PairingRadarSheetViewController: UIViewController {
             vbox.translatesAutoresizingMaskIntoConstraints = false
             card.addSubview(vbox)
 
-            if browseState == .permissionDenied {
+            switch browseState {
+            case .permissionDenied:
                 let title = UILabel()
                 title.text = "未开启「本地网络」权限"
                 title.font = GalleryTypography.cardTitle
@@ -978,14 +1010,35 @@ public final class PairingRadarSheetViewController: UIViewController {
                 hint.textColor = GalleryPalette.inkSecondary
                 hint.numberOfLines = 0
 
-                let openSettingsBtn = GalleryStyle.makePrimaryJadeButton(title: "前往系统设置", symbol: "gearshape", height: 42) {
+                let openSettingsBtn = GalleryStyle.makePrimaryJadeButton(title: "前往系统设置", symbol: "gearshape", height: 44) {
                     guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
                     UIApplication.shared.open(url)
                 }
                 vbox.addArrangedSubview(title)
                 vbox.addArrangedSubview(hint)
                 vbox.addArrangedSubview(openSettingsBtn)
-            } else {
+
+            case let .failed(reason):
+                let title = UILabel()
+                title.text = "局域网搜索暂时中断"
+                title.font = GalleryTypography.cardTitle
+                title.textColor = GalleryPalette.amber
+                title.numberOfLines = 0
+
+                let hint = UILabel()
+                hint.text = "未能完成局域网扫描（\(reason)）。请检查 Wi-Fi 连接后重试，或直接扫码连接。"
+                hint.font = GalleryTypography.caption
+                hint.textColor = GalleryPalette.inkSecondary
+                hint.numberOfLines = 0
+
+                let retryBtn = GalleryStyle.makePrimaryJadeButton(title: "重新搜索", symbol: "arrow.clockwise", height: 44) { [weak self] in
+                    self?.restartBonjourBrowser()
+                }
+                vbox.addArrangedSubview(title)
+                vbox.addArrangedSubview(hint)
+                vbox.addArrangedSubview(retryBtn)
+
+            case .idle, .scanning:
                 let spinner = UIActivityIndicatorView(style: .medium)
                 spinner.color = GalleryPalette.jadeMid
                 spinner.startAnimating()
@@ -1171,6 +1224,9 @@ public final class PairingRadarSheetViewController: UIViewController {
                 self.statusLabel.textColor = GalleryPalette.jadeText
                 self.otpCard.isHidden = true
                 self.reloadDiscoveredList()
+                // 先停止雷达页自身 Bonjour 浏览器，再通知主界面刷新，避免双 NWBrowser 竞态。
+                self.browser?.stop()
+                self.browser = nil
                 self.onPaired()
                 try? await Task.sleep(nanoseconds: 550_000_000)
                 if !Task.isCancelled {

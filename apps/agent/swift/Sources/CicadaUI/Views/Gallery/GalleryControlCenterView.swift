@@ -67,6 +67,7 @@ struct GalleryControlCenterView: View {
     @State private var settingsSection: UnifiedSettingsSection = .connection
     @State private var showLockConfirmSheet = false
     @State private var isPreparingSleepGuard = false
+    @State private var isDraggingLeaseSlider = false
     @State private var copiedPairCode = false
     @State private var copiedDaemonCmd = false
     @State private var pendingGrantShieldScope = true
@@ -231,6 +232,9 @@ struct GalleryControlCenterView: View {
                 refreshCameraState()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshCameraState()
+        }
         .onChange(of: config.draft.relayURL) { _ in
             if !relayURLFocused {
                 syncRelayURLDraftFromConfig()
@@ -250,7 +254,7 @@ struct GalleryControlCenterView: View {
                 if !relayURLFocused && !enrollmentCodeFocused && !barkURLFocused && activeTab != .settings {
                     appModel.config.load()
                 }
-                appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
+                await appModel.localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
                 if appModel.localInstrument.isLocalDaemonReady {
                     appModel.localInstrument.ensurePairingChallenge()
                 }
@@ -377,7 +381,13 @@ struct GalleryControlCenterView: View {
                                 .foregroundStyle(inkSecondary)
                         }
                         Spacer()
-                        Text(currentAwayMode == .systemLock ? "LOCK" : appModel.localInstrument.formattedDisplayLeaseDuration)
+                        Text(
+                            currentAwayMode == .systemLock
+                                ? "LOCK"
+                                : (isDraggingLeaseSlider
+                                    ? appModel.localInstrument.formattedLeaseDuration
+                                    : appModel.localInstrument.formattedDisplayLeaseDuration)
+                        )
                             .font(CicadaTypography.displayMetric)
                             .monospacedDigit()
                             .tracking(-1.2)
@@ -390,10 +400,15 @@ struct GalleryControlCenterView: View {
                         isDangerMode: currentAwayMode == .systemLock,
                         rightLabel: "4h",
                         height: 46,
+                        onEditingChanged: { dragging in
+                            isDraggingLeaseSlider = dragging
+                        },
                         onCommit: { _ in
                             appModel.localInstrument.commitWorkSessionLease()
                         }
                     )
+                    .disabled(currentAwayMode == .systemLock)
+                    .opacity(currentAwayMode == .systemLock ? 0.58 : 1.0)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1948,7 +1963,7 @@ struct GalleryControlCenterView: View {
                 case .enabled:
                     for _ in 0 ..< 8 {
                         try? await Task.sleep(nanoseconds: 200_000_000)
-                        appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
+                        await appModel.localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
                         if appModel.localInstrument.isLocalDaemonReady { break }
                     }
                 case .requiresApproval:

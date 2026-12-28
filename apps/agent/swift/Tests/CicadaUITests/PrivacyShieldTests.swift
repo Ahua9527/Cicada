@@ -242,15 +242,18 @@ final class PrivacyShieldTests: XCTestCase {
         let client = UdsDaemonControlClient(socketPath: socketPath, timeoutMs: 1000)
         let model = LocalInstrumentModel(daemonClient: client)
 
+        let expectedStartToast = MacHardwareProfile.current.isDesktop ? "已开启保持常亮防休眠保护" : "已开启防合盖防休眠保护"
+        let expectedStopToast = MacHardwareProfile.current.isDesktop ? "已关闭防休眠保护，恢复系统休眠" : "已关闭防合盖保护，恢复系统休眠"
+
         let started = await model.setLidSleepPreventionAsync(enabled: true)
         XCTAssertTrue(started)
         XCTAssertFalse(model.isTogglingLidSleepPrevention)
-        XCTAssertEqual(model.toastMessage, "已开启防合盖防休眠保护")
+        XCTAssertEqual(model.toastMessage, expectedStartToast)
 
         let stopped = await model.setLidSleepPreventionAsync(enabled: false)
         XCTAssertTrue(stopped)
         XCTAssertFalse(model.isTogglingLidSleepPrevention)
-        XCTAssertEqual(model.toastMessage, "已关闭防合盖保护，恢复系统休眠")
+        XCTAssertEqual(model.toastMessage, expectedStopToast)
 
         let captured = actionLock.withLock { receivedActions }
         XCTAssertEqual(captured, [.powerAssertionStart, .powerAssertionStop])
@@ -292,7 +295,8 @@ final class PrivacyShieldTests: XCTestCase {
         let model = LocalInstrumentModel(daemonClient: UdsDaemonControlClient(socketPath: socketPath, timeoutMs: 1000))
         let laptopOutcome = await model.toggleLidSleepPreventionAsync(enabled: true, requireSleepHold: true)
         XCTAssertEqual(laptopOutcome, .sleepHoldUnavailable("No such file or directory"))
-        XCTAssertTrue(model.nativePowerAssertionActive)
+        // 笔记本要求合盖防休眠但 SleepHold 未就绪时应回滚原生断言，避免控制中心与菜单栏状态矛盾。
+        XCTAssertFalse(model.nativePowerAssertionActive)
 
         let desktopOutcome = await model.toggleLidSleepPreventionAsync(enabled: true, requireSleepHold: false)
         XCTAssertEqual(desktopOutcome, .activated)

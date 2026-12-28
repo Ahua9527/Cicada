@@ -1,6 +1,23 @@
 import Foundation
 
 public enum Logger {
+    private static let fileLock = NSLock()
+    private static var logFilePath: String?
+    private static var maxLogFileBytes: Int = 2 * 1024 * 1024
+
+    /// 启用守护进程有界文件日志落盘（解决 DMG / SMAppService 启动时 stdout/stderr 重定向到 /dev/null 导致无诊断日志的问题）。
+    public static func enableFileLogging(at path: String, maxBytes: Int = 2 * 1024 * 1024) {
+        fileLock.lock()
+        logFilePath = path
+        maxLogFileBytes = max(64 * 1024, maxBytes)
+        fileLock.unlock()
+    }
+
+    public static func disableFileLogging() {
+        fileLock.lock()
+        logFilePath = nil
+        fileLock.unlock()
+    }
     private static let sensitiveKeyFragments: [String] = [
         "authorization",
         "api_key",
@@ -44,11 +61,44 @@ public enum Logger {
     }
 
     public static func error(_ scope: String, _ message: String, data: [String: String] = [:]) {
-        fputs(formatLine(level: "ERROR", scope: scope, message: message, data: data) + "\n", stderr)
+        let line = formatLine(level: "ERROR", scope: scope, message: message, data: data)
+        fputs(line + "\n", stderr)
+        appendToLogFileIfEnabled(line)
     }
 
     private static func printLine(level: String, scope: String, message: String, data: [String: String]) {
-        print(formatLine(level: level, scope: scope, message: message, data: data))
+        let line = formatLine(level: level, scope: scope, message: message, data: data)
+        print(line)
+        appendToLogFileIfEnabled(line)
+    }
+
+    private static func appendToLogFileIfEnabled(_ line: String) {
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        guard let path = logFilePath else { return }
+        let fm = FileManager.default
+        let dir = (path as NSString).deletingLastPathComponent
+        if !fm.fileExists(atPath: dir) {
+            try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        }
+        if let attrs = try? fm.attributesOfItem(atPath: path),
+           let size = attrs[.size] as? NSNumber,
+           size.intValue >= maxLogFileBytes
+        {
+            let backupPath = path + ".1"
+            try? fm.removeItem(atPath: backupPath)
+            try? fm.moveItem(atPath: path, toPath: backupPath)
+        }
+        let payload = Data((line + "\n").utf8)
+        if !fm.fileExists(atPath: path) {
+            fm.createFile(atPath: path, contents: payload, attributes: [.posixPermissions: 0o600])
+            return
+        }
+        if let handle = FileHandle(forWritingAtPath: path) {
+            defer { try? handle.close() }
+            handle.seekToEndOfFile()
+            try? handle.write(contentsOf: payload)
+        }
     }
 
     public static func redactValue(_ value: String) -> String {

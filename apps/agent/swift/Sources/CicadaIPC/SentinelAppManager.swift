@@ -127,16 +127,56 @@ public final class SentinelAppManager {
 
     public func start() throws {
         cleanupLegacyNotifier()
-        _ = runner.run("/bin/launchctl", args: ["load", paths.sentinelPlistPath], timeoutMs: 5_000)
-        if !startAgentWithRetry() {
-            throw CicadaError.command("Sentinel start 失败")
+        if fm.fileExists(atPath: paths.sentinelPlistPath) {
+            _ = runner.run("/bin/launchctl", args: ["load", paths.sentinelPlistPath], timeoutMs: 5_000)
+            if !startAgentWithRetry() {
+                throw CicadaError.command("Sentinel start 失败")
+            }
+            return
         }
+        if fm.fileExists(atPath: executablePath(appPath: paths.sentinelAppPath)) {
+            _ = runner.run("/usr/bin/open", args: ["-g", "-a", paths.sentinelAppPath], timeoutMs: 5_000)
+            for _ in 0 ..< max(waitForNotifierAttempts, 20) {
+                usleep(waitIntervalMicros)
+                if isSocketReady(paths.sentinelSocketPath) || isSocketReady(paths.notifierSocketPath) {
+                    return
+                }
+            }
+            return
+        }
+        throw CicadaError.command("Sentinel start 失败：未找到 Cicada.app")
     }
 
     public func stop() {
         _ = runner.run("/bin/launchctl", args: ["stop", paths.sentinelLabel], timeoutMs: 5_000)
-        waitForSentinelSocketsToClose()
         _ = runner.run("/bin/launchctl", args: ["stop", paths.legacyNotifierLabel], timeoutMs: 5_000)
+        if isSocketReady(paths.sentinelSocketPath) || isSocketReady(paths.notifierSocketPath) {
+            terminateDirectAppInstancesIfRunning()
+        }
+        waitForSentinelSocketsToClose()
+    }
+
+    private func terminateDirectAppInstancesIfRunning() {
+        let targetPath = executablePath(appPath: paths.sentinelAppPath)
+        let targetSuffix = "/\(RuntimePaths.sentinelAppName)/Contents/MacOS/Cicada"
+        var pidCount = proc_listallpids(nil, 0)
+        guard pidCount > 0 else { return }
+        var pids = [pid_t](repeating: 0, count: Int(pidCount) + 64)
+        let bytes = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+        guard bytes > 0 else { return }
+        pidCount = bytes / Int32(MemoryLayout<pid_t>.stride)
+        let me = getpid()
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        for i in 0 ..< Int(pidCount) {
+            let pid = pids[i]
+            guard pid > 1, pid != me else { continue }
+            let len = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+            guard len > 0 else { continue }
+            let path = String(cString: pathBuffer)
+            if path == targetPath || path.hasSuffix(targetSuffix) {
+                _ = kill(pid, SIGTERM)
+            }
+        }
     }
 
     public func restart() throws {
@@ -219,18 +259,21 @@ public final class SentinelAppManager {
     }
 
     public func status() -> SentinelAppStatus {
-        let installed = fm.fileExists(atPath: paths.sentinelPlistPath)
-            && fm.fileExists(atPath: executablePath(appPath: paths.sentinelAppPath))
+        let appExists = fm.fileExists(atPath: executablePath(appPath: paths.sentinelAppPath))
+        let plistExists = fm.fileExists(atPath: paths.sentinelPlistPath)
         let listResult = runner.run("/bin/launchctl", args: ["list"], timeoutMs: 5_000)
         let listed = listResult.code == 0
             && (listResult.stdout.contains(paths.sentinelLabel)
                 || listResult.stdout.contains("application.com.ahua.cicada."))
         let notifierSocketReady = isSocketReady(paths.notifierSocketPath)
         let sentinelSocketReady = isSocketReady(paths.sentinelSocketPath)
+        let running = listed && notifierSocketReady && sentinelSocketReady
+        // 兼容直接安装运行的 DMG Cicada.app（无需旧版 LaunchAgent plist）。
+        let installed = appExists || (plistExists && appExists) || running
 
         return SentinelAppStatus(
             installed: installed,
-            running: listed && notifierSocketReady && sentinelSocketReady,
+            running: running,
             plistPath: paths.sentinelPlistPath,
             appPath: paths.sentinelAppPath,
             socketPath: paths.notifierSocketPath,

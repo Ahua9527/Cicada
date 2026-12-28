@@ -286,6 +286,8 @@ public final class MacOSCommandGateway {
             autoLockOnExpiry: autoLock
         ) { [weak self] shouldLock in
             guard let self else { return }
+            // 若到期瞬间已开启新会话，绝不误释放新会话的防休眠或误锁屏。
+            guard self.workSessionManager.currentSnapshot() == nil else { return }
             let keepPowerHold = self.holdLock.withLock { !self.activePowerHoldOwners.isEmpty }
             if !keepPowerHold {
                 _ = self.stopNoSleepHold()
@@ -408,14 +410,41 @@ public final class MacOSCommandGateway {
         _ action: SentinelControlAction,
         theme: String? = nil
     ) -> CommandExecutionResult {
+        // 停止/查询/解锁/撤幕帘仅在 Cicada.app 已运行时生效，绝不反手冷启动桌面应用。
+        let shouldAutoStart: Bool = (action == .start || action == .privacyShieldEnable)
+        let client = shouldAutoStart ? sentinelControlClient : passiveSentinelClient
         do {
-            let response = try sentinelControlClient.request(SentinelControlRequest(action: action, theme: theme))
+            let response = try client.request(SentinelControlRequest(action: action, theme: theme))
             return CommandExecutionResult(
                 success: response.ok,
                 message: response.message,
                 data: response.status.map(Self.sentinelStatusData)
             )
         } catch {
+            if !shouldAutoStart {
+                switch action {
+                case .stop:
+                    return CommandExecutionResult(success: true, message: "离席守护未在运行")
+                case .status:
+                    return CommandExecutionResult(
+                        success: true,
+                        message: "离席守护未在运行",
+                        data: [
+                            "state": "idle",
+                            "activity_hint": "",
+                            "recording_enabled": "false",
+                            "sleep_hold_active": "false",
+                            "sleep_hold_session_id": "",
+                        ]
+                    )
+                case .unlock:
+                    return CommandExecutionResult(success: true, message: "当前无运行中的离席告警")
+                case .privacyShieldDisable:
+                    return CommandExecutionResult(success: true, message: "隐私幕帘未开启")
+                case .start, .privacyShieldEnable:
+                    break
+                }
+            }
             return CommandExecutionResult(
                 success: false,
                 message: "Sentinel 不可用: \(String(describing: error))"

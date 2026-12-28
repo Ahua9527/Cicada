@@ -464,4 +464,70 @@ describe('MCP Gateway Integration Tests', () => {
     );
     expect(badEncoding.status).toBe(400);
   });
+
+  it('rejects unknown MCP arguments, preserves OPTIONS /mcp under CORS, and accepts JSON-RPC responses with 202', async () => {
+    const env = {
+      ...makeEnv(async () => Response.json({ ok: true })),
+      ENABLE_CORS: 'true',
+      ALLOWED_ORIGINS: 'http://localhost:6274',
+    };
+    const corsApp = new CicadaRelayApp(env);
+
+    // OPTIONS /mcp under ENABLE_CORS=true still returns 204 with Allow, MCP-Protocol-Version, and CORS headers.
+    const corsOpt = await corsApp.handle(
+      new Request('http://localhost/mcp', {
+        method: 'OPTIONS',
+        headers: { Origin: 'http://localhost:6274', 'Access-Control-Request-Method': 'POST' },
+      }),
+      env,
+      mockCtx
+    );
+    expect(corsOpt.status).toBe(204);
+    expect(corsOpt.headers.get('Allow')).toContain('POST');
+    expect(corsOpt.headers.get('MCP-Protocol-Version')).toBe('2025-03-26');
+    expect(corsOpt.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:6274');
+
+    // Misspelled/extra argument key must be rejected with -32602 (never silently ignored).
+    const badArg = await postMcp(
+      env,
+      {
+        jsonrpc: '2.0',
+        id: 50,
+        method: 'tools/call',
+        params: {
+          name: 'work_session.start',
+          arguments: { device_id: validDeviceA, duration_minutes: 60 },
+        },
+      },
+      validToken
+    );
+    expect(badArg.status).toBe(200);
+    expect(await badArg.json()).toMatchObject({
+      jsonrpc: '2.0',
+      id: 50,
+      error: { code: -32602, data: { code: 'unexpected_argument' } },
+    });
+
+    // Non-object arguments rejected with -32602.
+    const arrayArg = await postMcp(
+      env,
+      {
+        jsonrpc: '2.0',
+        id: 51,
+        method: 'tools/call',
+        params: { name: 'device.list', arguments: ['bad'] },
+      },
+      validToken
+    );
+    expect(arrayArg.status).toBe(200);
+    expect(await arrayArg.json()).toMatchObject({
+      jsonrpc: '2.0',
+      id: 51,
+      error: { code: -32602, data: { code: 'invalid_arguments' } },
+    });
+
+    // Client JSON-RPC response without method returns 202 Accepted per MCP Streamable HTTP.
+    const clientResp = await postMcp(env, { jsonrpc: '2.0', id: 52, result: {} });
+    expect(clientResp.status).toBe(202);
+  });
 });

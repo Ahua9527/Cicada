@@ -961,6 +961,7 @@ public struct CicadaLiquidCapsuleSlider: View {
     public var isDangerMode: Bool
     public var rightLabel: String
     public var height: CGFloat
+    public var onEditingChanged: ((Bool) -> Void)?
     public var onCommit: ((Double) -> Void)?
 
     @State private var isDragging = false
@@ -974,6 +975,7 @@ public struct CicadaLiquidCapsuleSlider: View {
         isDangerMode: Bool = false,
         rightLabel: String = "4h",
         height: CGFloat = 46,
+        onEditingChanged: ((Bool) -> Void)? = nil,
         onCommit: ((Double) -> Void)? = nil
     ) {
         self._fraction = fraction
@@ -981,6 +983,7 @@ public struct CicadaLiquidCapsuleSlider: View {
         self.isDangerMode = isDangerMode
         self.rightLabel = rightLabel
         self.height = height
+        self.onEditingChanged = onEditingChanged
         self.onCommit = onCommit
     }
 
@@ -1108,7 +1111,10 @@ public struct CicadaLiquidCapsuleSlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        isDragging = true
+                        if !isDragging {
+                            isDragging = true
+                            onEditingChanged?(true)
+                        }
                         let usable = max(1, w - minFillW)
                         let raw = (value.location.x - minFillW * 0.5) / usable
                         let clampedFrac = min(max(raw, 0), 1)
@@ -1122,6 +1128,7 @@ public struct CicadaLiquidCapsuleSlider: View {
                     }
                     .onEnded { _ in
                         isDragging = false
+                        onEditingChanged?(false)
                         CicadaHaptics.confirm()
                         onCommit?(fraction)
                     }

@@ -983,6 +983,7 @@ describe('SessionManagerDO real entry points', () => {
 
       expect(response.status).toBe(403);
       expect(await response.json()).toEqual({
+        ok: false,
         success: false,
         error: 'Agent identity key does not match first-seen binding.',
         code: 'agent_identity_mismatch',

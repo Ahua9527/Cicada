@@ -71,7 +71,8 @@ export function requestSizeLimitMiddleware(options: { maxSize?: number } = {}): 
             response: Response.json(
               {
                 ok: false,
-                error: '请求体过大',
+                code: 'payload_too_large',
+                error: 'Request body too large',
                 details: {
                   maxSize,
                   receivedSize: size,
@@ -114,7 +115,8 @@ export function requestSizeLimitMiddleware(options: { maxSize?: number } = {}): 
                   response: Response.json(
                     {
                       ok: false,
-                      error: '请求体过大',
+                      code: 'payload_too_large',
+                      error: 'Request body too large',
                       details: {
                         maxSize,
                         receivedSize: total,

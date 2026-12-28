@@ -1,6 +1,6 @@
 import type { ApiResponse, JsonValue } from '../types/common.types';
-import { ErrorCode } from './error-code.enum';
-import { ErrorSeverity } from './error-severity.enum';
+import { ErrorCode } from './error-code.enum.js';
+import { ErrorSeverity } from './error-severity.enum.js';
 
 export interface CicadaErrorOptions {
   statusCode?: number;

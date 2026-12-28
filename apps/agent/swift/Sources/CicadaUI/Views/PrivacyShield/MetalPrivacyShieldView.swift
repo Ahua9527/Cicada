@@ -860,7 +860,8 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         // 无实况天气数据时，擦雾雨窗依然保留温润的水雾与自然滑落水珠；有实况天气时完全跟随真实降雨/降雪/湿度。
         let hasLiveWeather = environment.currentWeather(at: Date()) != nil
         let effectiveWetness = hasLiveWeather ? sky.wetness : max(sky.wetness, activeTheme == .rainFog ? 0.68 : 0)
-        let effectiveSnow = hasLiveWeather ? sky.snowfall : (activeTheme == .rainFog ? sky.snowFactor * 0.55 : 0)
+        // 无实况天气数据时不凭夜间冷色系数合成假雪花，仅在真实降雪天气渲染雪花粒子。
+        let effectiveSnow = hasLiveWeather ? sky.snowfall : 0
 
         var u = ShieldUniforms(
             resolution: size, time: elapsedTime, wind: sky.wind, lightPos: sky.lightPos, dayFactor: sky.dayFactor,

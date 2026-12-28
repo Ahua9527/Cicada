@@ -1,5 +1,5 @@
 import type { SessionInfo } from '../types/session.types';
-import { BaseValidator } from './base.validator';
+import { BaseValidator } from './base.validator.js';
 
 export class SessionValidator extends BaseValidator<SessionInfo> {
   validate(payload: SessionInfo): boolean {

@@ -164,19 +164,29 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
         }
 
         let hadOpenableWindow = NSApp.windows.contains { $0.canBecomeKey || $0.isVisible }
-        mainWindowOpener?()
-
         guard mainWindowOpener != nil || hadOpenableWindow || !NSApp.windows.isEmpty else {
             return result(ok: false, code: "window_unavailable", message: "Sentry window unavailable")
         }
 
+        // 先切回 .regular 再触发 WindowGroup opener，确保新创建窗口直接获焦置前而不落到其他应用后方。
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        // 仅对主控制中心窗口置前,避免菜单栏 Extra/警戒窗口等被意外抬升。
-        // (原实现按 `identifier == "main"` 匹配——SwiftUI 不会把 WindowGroup id 写到
-        // NSWindow.identifier,从未生效;改用特征谓词。)
-        for window in NSApp.windows where Self.isControlCenterWindow(window) {
-            window.makeKeyAndOrderFront(nil)
+        mainWindowOpener?()
+
+        let bringFront: @MainActor () -> Void = {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows where Self.isControlCenterWindow(window) {
+                if window.isMiniaturized {
+                    window.deminiaturize(nil)
+                }
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        bringFront()
+        if !NSApp.windows.contains(where: { Self.isControlCenterWindow($0) && $0.isVisible }) {
+            Task { @MainActor in
+                bringFront()
+            }
         }
         return result(ok: true, code: nil, message: "Sentry window opened")
     }
