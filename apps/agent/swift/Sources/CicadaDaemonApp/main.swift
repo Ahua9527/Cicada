@@ -36,6 +36,7 @@ final class DaemonRuntime {
 
     func start() -> Int32 {
         signal(SIGPIPE, SIG_IGN)
+        Logger.enableFileLogging(at: RuntimePaths.daemonLogPath)
         guard acquireInstanceLock() else {
             Logger.info("Daemon", "cicada-agent already running (lock held), exiting duplicate instance")
             return 0
@@ -327,9 +328,15 @@ final class DaemonRuntime {
                     )
                 case .workSessionStart:
                     let minutes = request.leaseMinutes ?? self.policyStore.load().defaultLeaseMinutes
+                    var execParams: [String: Any] = ["lease_minutes": minutes]
+                    if let extra = request.params {
+                        for (k, v) in extra {
+                            execParams[k] = v
+                        }
+                    }
                     let result = self.commandGateway?.execute(
                         command: RemoteCommand.workSessionStart.rawValue,
-                        params: ["lease_minutes": minutes]
+                        params: execParams
                     ) ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     let remaining = self.commandGateway?.workSessionManager.currentSnapshot()?.remainingSeconds
                     return DaemonControlResponse(
@@ -340,9 +347,15 @@ final class DaemonRuntime {
                         workSessionRemainingSeconds: remaining
                     )
                 case .workSessionStop:
+                    var execParams: [String: Any] = ["disable_privacy_shield": false]
+                    if let extra = request.params {
+                        for (k, v) in extra {
+                            execParams[k] = v
+                        }
+                    }
                     let result = self.commandGateway?.execute(
                         command: RemoteCommand.workSessionStop.rawValue,
-                        params: ["disable_privacy_shield": false]
+                        params: execParams
                     ) ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     return DaemonControlResponse(
                         ok: result.success,
@@ -352,18 +365,24 @@ final class DaemonRuntime {
                         workSessionRemainingSeconds: 0
                     )
                 case .workSessionStatus:
-                    let remaining = self.commandGateway?.workSessionManager.currentSnapshot()?.remainingSeconds ?? 0
+                    let snapshot = self.commandGateway?.workSessionManager.currentSnapshot()
+                    let remaining = snapshot?.remainingSeconds ?? 0
                     let cap = self.commandGateway?.nativeCapabilitySnapshot()
                     let noSleepActive = (cap?.noSleepAssertionActive == true) || (cap?.sleepHoldActive == true)
+                    var statusData: [String: String] = [
+                        "no_sleep_active": noSleepActive ? "true" : "false",
+                        "sleep_hold_active": (cap?.sleepHoldActive == true) ? "true" : "false",
+                    ]
+                    if let snapshot {
+                        statusData["work_session_id"] = snapshot.sessionId
+                        statusData["lease_minutes"] = String(snapshot.leaseMinutes)
+                    }
                     return DaemonControlResponse(
                         ok: true,
                         commandResult: CommandExecutionResult(
                             success: true,
                             message: "ok",
-                            data: [
-                                "no_sleep_active": noSleepActive ? "true" : "false",
-                                "sleep_hold_active": (cap?.sleepHoldActive == true) ? "true" : "false",
-                            ]
+                            data: statusData
                         ),
                         workSessionRemainingSeconds: remaining
                     )

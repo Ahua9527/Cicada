@@ -106,6 +106,9 @@ export class SessionManagerDO {
   private saveInFlight = false;
   private saveDirty = false;
   private registryLoaded = false;
+  private registryLoadPromise: Promise<void> | null = null;
+  private pendingAbsencePersisted = false;
+  private suppressedCloseSockets = new WeakSet<WebSocket>();
 
   constructor(
     private state: DurableObjectState,
@@ -153,14 +156,21 @@ export class SessionManagerDO {
     if (this.registryLoaded) {
       return;
     }
-    try {
+    if (this.registryLoadPromise) {
+      return this.registryLoadPromise;
+    }
+    const loadTask = (async () => {
       const registryData = await this.state.storage.get<DeviceRegistryRecord[]>(
         SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY
       );
       if (registryData) {
         registryData.forEach(record => {
-          if (record?.deviceId) {
-            this.registryDevices.set(record.deviceId, record);
+          if (typeof record?.deviceId === 'string' && record.deviceId.trim()) {
+            const normalizedId = normalizeDeviceId(record.deviceId);
+            this.registryDevices.set(normalizedId, {
+              ...record,
+              deviceId: normalizedId,
+            });
           }
         });
       }
@@ -172,8 +182,17 @@ export class SessionManagerDO {
         this.enrollmentCodes = enrollmentCodes;
       }
       this.registryLoaded = true;
+    })();
+    this.registryLoadPromise = loadTask;
+    try {
+      await loadTask;
     } catch (error) {
       this.logStructured('error', 'Failed to load registry data', { error });
+      throw error;
+    } finally {
+      if (this.registryLoadPromise === loadTask) {
+        this.registryLoadPromise = null;
+      }
     }
   }
 
@@ -263,21 +282,37 @@ export class SessionManagerDO {
   }
 
   private clearAgentAbsenceTimer(): void {
+    const hadPending =
+      this.agentAbsenceTimer !== null ||
+      this.agentAbsentSince !== null ||
+      this.pendingAbsencePersisted;
     if (this.agentAbsenceTimer) {
       clearTimeout(this.agentAbsenceTimer);
       this.agentAbsenceTimer = null;
     }
     this.agentAbsentSince = null;
-    void this.state.storage.delete('pending_agent_offline');
-    if (typeof this.state.storage.deleteAlarm === 'function') {
-      void this.state.storage.deleteAlarm();
+    if (!hadPending) {
+      return;
     }
+    this.pendingAbsencePersisted = false;
+    const cleanup = async () => {
+      try {
+        await this.state.storage.delete('pending_agent_offline');
+        if (typeof this.state.storage.deleteAlarm === 'function') {
+          await this.state.storage.deleteAlarm();
+        }
+      } catch (error) {
+        this.logStructured('warn', 'Failed to clear pending agent absence alarm', { error });
+      }
+    };
+    this.state.waitUntil(cleanup());
   }
 
   private scheduleAgentAbsenceTimeout(deviceId: string, sessionId: string): void {
     this.clearAgentAbsenceTimer();
     const now = Date.now();
     this.agentAbsentSince = now;
+    this.pendingAbsencePersisted = true;
     // 同时持久化离线待办并注册 DO Alarm，防止 Cloudflare 回收空闲 DO 或重新部署后永久残留「幽灵在线」状态。
     const persistAlarm = async () => {
       await this.state.storage.put('pending_agent_offline', {
@@ -397,6 +432,10 @@ export class SessionManagerDO {
   }
 
   private handleRelaySocketClosed(ws: WebSocket): void {
+    if (this.suppressedCloseSockets.has(ws)) {
+      this.suppressedCloseSockets.delete(ws);
+      return;
+    }
     const active = this.resolveActiveAgentSocket();
     if (active && active !== ws) {
       return;
@@ -454,6 +493,11 @@ export class SessionManagerDO {
 
     const existing = this.resolveActiveAgentSocket();
     if (existing && existing !== ws) {
+      this.suppressedCloseSockets.add(existing);
+      this.rejectPendingControlCommands(
+        ErrorCode.AGENT_UNAVAILABLE,
+        'Previous agent connection was replaced.'
+      );
       try {
         existing.close(RELAY_CLOSE_CODES.AGENT_REPLACED, 'Previous agent connection replaced');
       } catch {
@@ -895,7 +939,10 @@ export class SessionManagerDO {
       );
     }
     const clientRequestId = typeof payload.requestId === 'string' ? payload.requestId : '';
-    const targetDeviceId = typeof payload.deviceId === 'string' ? payload.deviceId : '';
+    const targetDeviceId =
+      typeof payload.deviceId === 'string' && payload.deviceId.trim()
+        ? normalizeDeviceId(payload.deviceId)
+        : '';
     const command = typeof payload.command === 'string' ? payload.command : '';
     const grantId = typeof payload.grantId === 'string' ? payload.grantId : '';
     const deadline =
@@ -1024,7 +1071,10 @@ export class SessionManagerDO {
       lastSeen?: number;
     };
 
-    const rawDeviceId = payload.deviceId ? normalizeDeviceId(payload.deviceId) : undefined;
+    const rawDeviceId =
+      typeof payload.deviceId === 'string' && payload.deviceId.trim()
+        ? normalizeDeviceId(payload.deviceId)
+        : undefined;
     if (!rawDeviceId || !payload.sessionId || !payload.agentIdentityPublicKey) {
       return this.jsonResponse(
         {
@@ -1240,8 +1290,11 @@ export class SessionManagerDO {
       return methodNotAllowed(['POST']);
     }
 
-    const payload = (await request.json()) as { deviceId?: string; sessionId?: string };
-    const normalizedOfflineId = payload.deviceId ? normalizeDeviceId(payload.deviceId) : '';
+    const payload = (await request.json()) as { deviceId?: unknown; sessionId?: string };
+    const normalizedOfflineId =
+      typeof payload.deviceId === 'string' && payload.deviceId.trim()
+        ? normalizeDeviceId(payload.deviceId)
+        : '';
     if (!normalizedOfflineId) {
       return this.jsonResponse({ ok: false, error: 'Missing deviceId' }, { status: 400 });
     }
@@ -1265,17 +1318,18 @@ export class SessionManagerDO {
     }
 
     const payload = (await request.json()) as {
-      deviceId?: string;
+      deviceId?: unknown;
       sessionId?: string;
       state?: 'active' | 'revoked';
       grant?: Partial<ClientGrantRecord>;
       lastSeen?: number;
     };
 
-    if (payload.deviceId) {
-      payload.deviceId = normalizeDeviceId(payload.deviceId);
-    }
-    if (!payload.deviceId || !payload.sessionId || !payload.grant?.grantId) {
+    const normalizedGrantDeviceId =
+      typeof payload.deviceId === 'string' && payload.deviceId.trim()
+        ? normalizeDeviceId(payload.deviceId)
+        : '';
+    if (!normalizedGrantDeviceId || !payload.sessionId || !payload.grant?.grantId) {
       return this.jsonResponse(
         {
           ok: false,
@@ -1285,9 +1339,10 @@ export class SessionManagerDO {
         { status: 400 }
       );
     }
+    payload.deviceId = normalizedGrantDeviceId;
 
     const now = Date.now();
-    const record = this.registryDevices.get(payload.deviceId);
+    const record = this.registryDevices.get(normalizedGrantDeviceId);
     if (!record?.connected || record.liveSessionId !== payload.sessionId) {
       return this.jsonResponse(
         {
@@ -1313,7 +1368,7 @@ export class SessionManagerDO {
           ? { ...grant, revokedAt, updatedAt: now }
           : grant
       );
-      this.registryDevices.set(payload.deviceId, {
+      this.registryDevices.set(normalizedGrantDeviceId, {
         ...record,
         clientGrants: updated,
         lastPing: now,
@@ -1328,7 +1383,7 @@ export class SessionManagerDO {
       });
     }
 
-    const grant = normalizeClientGrant(payload.deviceId, payload.grant, now);
+    const grant = normalizeClientGrant(normalizedGrantDeviceId, payload.grant, now);
     if (!grant) {
       return this.jsonResponse(
         {
@@ -1343,7 +1398,7 @@ export class SessionManagerDO {
     const nextGrants = grants
       .filter(existing => existing.grantId !== grant.grantId)
       .concat(grant);
-    this.registryDevices.set(payload.deviceId, {
+    this.registryDevices.set(normalizedGrantDeviceId, {
       ...record,
       clientGrants: nextGrants,
       lastPing: now,
@@ -1723,6 +1778,7 @@ export class SessionManagerDO {
 
     let disconnected = false;
     if (active) {
+      this.suppressedCloseSockets.add(active);
       try {
         active.close(RELAY_CLOSE_CODES.AGENT_REPLACED, reason);
         disconnected = true;
@@ -1959,6 +2015,7 @@ export class SessionManagerDO {
         }
         return this.jsonResponse(
           {
+            ok: false,
             success: false,
             error: result.error ?? 'Failed to add session',
             code: result.code,
@@ -2069,6 +2126,20 @@ export class SessionManagerDO {
       });
     } catch (error) {
       this.logServerError('SessionManagerDO fetch error', requestId, url.pathname, error);
+      if (url.pathname.startsWith('/registry/') || url.pathname === '/v1/control/command') {
+        return this.jsonResponse(
+          {
+            ok: false,
+            code: 'registry_unavailable',
+            error: 'Session registry storage is temporarily unavailable.',
+            request_id: requestId,
+          },
+          {
+            status: 503,
+            headers: { [PUBLIC_CONTROL_ERROR_HEADER]: '1' },
+          }
+        );
+      }
       return createPublicServerErrorResponse(requestId);
     }
   }

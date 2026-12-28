@@ -502,7 +502,8 @@ describe('Middleware', () => {
       expect(result.response.headers.get('X-RateLimit-Remaining')).toBe('0');
       await expect(result.response.json()).resolves.toMatchObject({
         ok: false,
-        error: '请求频率超限',
+        code: 'rate_limit_exceeded',
+        error: 'Rate limit exceeded',
         details: { limit: 1, windowMs: 10_000, resetIn: 10 },
       });
     });

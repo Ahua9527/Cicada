@@ -108,30 +108,37 @@ public final class RelayDaemonService: NSObject {
         super.init()
     }
 
+    private var currentConfig: CicadaConfig {
+        stateLock.withLock { config }
+    }
+
     public var publicKeyFingerprint: String? {
-        if let identity {
-            return identity.publicKeyFingerprint
+        let (cachedIdentity, cfg) = stateLock.withLock { (identity, config) }
+        if let cachedIdentity {
+            return cachedIdentity.publicKeyFingerprint
         }
-        return (try? identityStore.loadOrCreate(identityId: config.deviceId))?.publicKeyFingerprint
+        return (try? identityStore.loadOrCreate(identityId: cfg.deviceId))?.publicKeyFingerprint
     }
 
     public var mode: String {
-        (config.autoConnect && !config.isPlaceholderRelayURL) ? "connected" : "idle"
+        let cfg = currentConfig
+        return (cfg.autoConnect && !cfg.isPlaceholderRelayURL) ? "connected" : "idle"
     }
 
     public func start() {
-        stateLock.withLock {
+        let cfg: CicadaConfig = stateLock.withLock {
             isStopping = false
+            return config
         }
         startNetworkMonitorIfNeeded()
-        if config.autoConnect && !config.isPlaceholderRelayURL {
+        if cfg.autoConnect && !cfg.isPlaceholderRelayURL {
             connect()
             return
         }
 
         transition(
             to: .idle,
-            reason: config.isPlaceholderRelayURL ? "placeholder_relay_url" : "auto_connect_disabled"
+            reason: cfg.isPlaceholderRelayURL ? "placeholder_relay_url" : "auto_connect_disabled"
         )
     }
 
@@ -263,8 +270,9 @@ public final class RelayDaemonService: NSObject {
         replaceExistingMatchingClient: Bool = false,
         existingToken: String? = nil
     ) throws -> ClientGrantCreateResult {
+        let deviceId = currentConfig.deviceId
         let result = try clientGrantStore.create(
-            deviceId: config.deviceId,
+            deviceId: deviceId,
             name: name,
             clientId: clientId,
             commands: commands,
@@ -351,8 +359,37 @@ public final class RelayDaemonService: NSObject {
             return
         }
 
+        // 仅在 didOpenWithProtocol 握手成功后再挂起 receive 循环，避免 HTTP 401/403/409 拒绝握手时
+        // receive(.failure) 抢先触发 handleDisconnected 并吞掉 didCompleteWithError 中的状态码与清理逻辑。
         newTask.resume()
-        startReceiveLoop(for: newTask)
+    }
+
+    private func recordHandshakeHTTPRejectionIfPresent(for wsTask: URLSessionWebSocketTask) -> Int? {
+        guard let httpResponse = wsTask.response as? HTTPURLResponse, httpResponse.statusCode >= 400 else {
+            return nil
+        }
+        let status = httpResponse.statusCode
+        let message: String
+        switch status {
+        case 401:
+            message = "Relay 需要有效的一次性注册码（HTTP 401），请在「设置 → 连接」填入新注册码后重连"
+        case 403:
+            message = "Relay 拒绝注册码或设备身份不匹配（HTTP 403），请核对注册码或先在 Relay 重置设备绑定"
+        case 409:
+            message = "一次性注册码已被使用（HTTP 409），请签发新注册码后重试"
+        default:
+            message = "Relay 握手被拒绝（HTTP \(status)）"
+        }
+        stateLock.withLock {
+            self.lastHttpStatus = status
+            self.lastError = message
+            if status == 401 || status == 403 || status == 409 {
+                // 清除已失效/被拒的注册码，避免退避重连时反复重放触发安全告警。
+                self.pendingEnrollmentCode = nil
+            }
+        }
+        Logger.warn("RelayDaemon", "websocket handshake rejected", data: ["httpStatus": String(status)])
+        return status
     }
 
     private func startReceiveLoop(for activeTask: URLSessionWebSocketTask) {
@@ -369,6 +406,10 @@ public final class RelayDaemonService: NSObject {
                     self?.handleMessage(message)
                 }
             case let .failure(error):
+                if let status = self.recordHandshakeHTTPRejectionIfPresent(for: activeTask) {
+                    self.handleDisconnected(reason: "http_\(status)", forTask: activeTask)
+                    return
+                }
                 Logger.warn("RelayDaemon", "websocket receive failed", data: ["error": error.localizedDescription])
                 self.handleDisconnected(reason: "receive_failed", forTask: activeTask)
             }
@@ -421,8 +462,10 @@ public final class RelayDaemonService: NSObject {
 
     private func processControlCommand(_ raw: String) -> Bool {
         guard let incoming = RelayMessageCodec.controlCommand(raw) else { return false }
+        let deviceId = currentConfig.deviceId
         let authorization = clientGrantStore.authorize(
             grantId: incoming.grantId,
+            deviceId: deviceId,
             command: incoming.command
         )
         guard authorization.allowed else {
@@ -465,7 +508,7 @@ public final class RelayDaemonService: NSObject {
         let result = params.isEmpty
             ? commandGateway.execute(command: command)
             : commandGateway.execute(command: command, params: params)
-        if config.showNotifications {
+        if currentConfig.showNotifications {
             let level: NotificationLevel = result.success ? .success : .error
             let title = NotificationTitles.command(command)
             _ = notifier.notifyQuick(
@@ -522,38 +565,43 @@ public final class RelayDaemonService: NSObject {
         try? line.write(toFile: RuntimePaths.daemonLogPath, atomically: true, encoding: .utf8)
     }
 
-    private func handleConnected() {
-        stateLock.withLock {
+    private func handleConnected(forTask openedTask: URLSessionWebSocketTask? = nil) {
+        let cfg: CicadaConfig = stateLock.withLock {
             reconnectAttempts = 0
             pendingEnrollmentCode = nil
             lastHttpStatus = nil
             lastError = nil
             lastPongAt = Date()
             awaitingPongSince = nil
+            return config
+        }
+        if let openedTask {
+            startReceiveLoop(for: openedTask)
         }
         startPingLoop()
         startHealthLoop()
         transition(to: .connected, reason: "connected")
         publishActiveClientGrants()
-        Logger.info("RelayDaemon", "connected", data: ["deviceId": config.deviceId])
-        if config.showNotifications {
+        Logger.info("RelayDaemon", "connected", data: ["deviceId": cfg.deviceId])
+        if cfg.showNotifications {
             _ = notifier.notifyQuick(
                 source: "daemon",
                 level: .success,
                 title: "Cicada 已连接",
-                message: config.deviceId,
+                message: cfg.deviceId,
                 durationMs: 2500
             )
         }
     }
 
     private func publishActiveClientGrants() {
+        let deviceId = currentConfig.deviceId
         guard let allGrants = try? clientGrantStore.list() else {
             return
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let revocationSyncWindowMs: Int64 = 30 * 24 * 60 * 60 * 1000
-        for grant in allGrants {
+        for grant in allGrants where grant.deviceId == deviceId {
             if let revokedAt = grant.revokedAt {
                 // 同步离线期间撤销的授权，防止 Relay 继续接受已撤销令牌。
                 if nowMs - revokedAt <= revocationSyncWindowMs {
@@ -623,7 +671,7 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func startPingLoop() {
-        let intervalSeconds = max(1, config.heartbeatInterval / 1000)
+        let intervalSeconds = max(1, currentConfig.heartbeatInterval / 1000)
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
         // 连接后立即发首个 ping 验证往返，之后按 heartbeatInterval 周期发送。
         timer.schedule(deadline: .now(), repeating: .seconds(intervalSeconds))
@@ -638,7 +686,7 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func startHealthLoop() {
-        let intervalSeconds = max(1, config.connectionTimeout / 1000)
+        let intervalSeconds = max(1, currentConfig.connectionTimeout / 1000)
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
         timer.schedule(deadline: .now() + .seconds(intervalSeconds), repeating: .seconds(intervalSeconds))
         timer.setEventHandler { [weak self] in
@@ -652,7 +700,11 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func sendPing() {
-        stateLock.withLock { awaitingPongSince = Date() }
+        stateLock.withLock {
+            if awaitingPongSince == nil {
+                awaitingPongSince = Date()
+            }
+        }
         sendRelayText(RelayMessageCodec.staticHeartbeatPing)
     }
 
@@ -784,7 +836,7 @@ extension RelayDaemonService: URLSessionWebSocketDelegate {
     ) {
         let isCurrent = stateLock.withLock { self.task === webSocketTask }
         guard isCurrent else { return }
-        handleConnected()
+        handleConnected(forTask: webSocketTask)
     }
 
     public func urlSession(
@@ -812,28 +864,7 @@ extension RelayDaemonService: URLSessionWebSocketDelegate {
         let isCurrent = stateLock.withLock { self.task === wsTask }
         guard isCurrent else { return }
 
-        if let httpResponse = task.response as? HTTPURLResponse, httpResponse.statusCode >= 400 {
-            let status = httpResponse.statusCode
-            let message: String
-            switch status {
-            case 401:
-                message = "Relay 需要有效的一次性注册码（HTTP 401），请在「设置 → 连接」填入新注册码后重连"
-            case 403:
-                message = "Relay 拒绝注册码或设备身份不匹配（HTTP 403），请核对注册码或先在 Relay 重置设备绑定"
-            case 409:
-                message = "一次性注册码已被使用（HTTP 409），请签发新注册码后重试"
-            default:
-                message = "Relay 握手被拒绝（HTTP \(status)）"
-            }
-            stateLock.withLock {
-                self.lastHttpStatus = status
-                self.lastError = message
-                if status == 401 || status == 403 || status == 409 {
-                    // 清除已失效/被拒的注册码，避免退避重连时反复重放触发安全告警。
-                    self.pendingEnrollmentCode = nil
-                }
-            }
-            Logger.warn("RelayDaemon", "websocket handshake rejected", data: ["httpStatus": String(status)])
+        if let status = recordHandshakeHTTPRejectionIfPresent(for: wsTask) {
             handleDisconnected(reason: "http_\(status)", forTask: wsTask)
             return
         }

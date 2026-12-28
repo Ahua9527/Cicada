@@ -47,17 +47,18 @@ export function createDefaultPipeline(options: DefaultPipelineOptions = {}): Mid
   pipeline.use(requestIdMiddleware());
   pipeline.use(loggingMiddleware());
   pipeline.use(securityHeadersMiddleware());
-  pipeline.use(requestSizeLimitMiddleware({ maxSize: maxRequestSize }));
 
-  // CORS中间件
+  // CORS 置于限流与请求体限制之前，确保 429/413 响应同样携带 CORS 头。
   if (enableCORS) {
     pipeline.use(corsMiddleware(corsOptions));
   }
 
-  // 限流中间件（限流键只使用可信来源，见 rate-limit.middleware）
+  // 限流置于请求体大小限制之前，避免超限包绕过限流或已限流 IP 触发 10KB 流缓冲。
   if (enableRateLimit) {
     pipeline.use(rateLimitMiddleware(rateLimitOptions));
   }
+
+  pipeline.use(requestSizeLimitMiddleware({ maxSize: maxRequestSize }));
 
   return pipeline;
 }

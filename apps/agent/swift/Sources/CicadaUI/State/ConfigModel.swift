@@ -48,12 +48,14 @@ public final class ConfigModel: ObservableObject {
         self.sentry = sentryStore.load()
     }
 
-    /// 加载双轨配置。
+    /// 加载双轨配置（若用户刚修改离席守护开关且防抖写盘尚未完成，保留内存最新状态避免被 2s 轮询覆盖）。
     public func load() {
         isLoading = true
         defer { isLoading = false }
         draft = (try? store.load()) ?? .defaultConfig()
-        sentry = sentryStore.load()
+        if saveSentryTask == nil && sentrySaveState != .saving {
+            sentry = sentryStore.load()
+        }
     }
 
     /// 保存连接层配置。
@@ -108,6 +110,9 @@ public final class ConfigModel: ObservableObject {
             try? await Task.sleep(nanoseconds: self?.saveSentryDebounce ?? 0)
             guard !Task.isCancelled, let self else { return }
             await self.persistSentry()
+            if !Task.isCancelled {
+                self.saveSentryTask = nil
+            }
         }
     }
 

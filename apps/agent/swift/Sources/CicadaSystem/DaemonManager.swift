@@ -63,10 +63,36 @@ public final class DaemonManager {
         }
     }
 
-    // plist 设了 KeepAlive，`launchctl stop` 只杀进程，launchd 会马上拉起；要卸载任务才真正停下。
-    // plist 仍留在 LaunchAgents，start() 会重新 load，下次登录也会照常自启。
+    // 停止后台守护：若存在传统 LaunchAgent plist 则 unload；同时兼容 DMG（SMAppService.agent）安装，
+    // 通过 daemon.sock.lock 中记录的 PID 发送 SIGTERM 平滑退出（SMAppService KeepAlive.Crashed=true 不会重拉正常退出码 0）。
     public func stop() {
-        _ = runner.run("/bin/launchctl", args: ["unload", RuntimePaths.daemonPlistPath], timeoutMs: 5_000)
+        if fm.fileExists(atPath: RuntimePaths.daemonPlistPath) {
+            _ = runner.run("/bin/launchctl", args: ["unload", RuntimePaths.daemonPlistPath], timeoutMs: 5_000)
+        }
+        terminateLockedDaemonIfRunning()
+    }
+
+    private func terminateLockedDaemonIfRunning() {
+        let lockPath = RuntimePaths.daemonSocketPath + ".lock"
+        guard let pidText = try? String(contentsOfFile: lockPath, encoding: .utf8),
+              let pid = pid_t(pidText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              pid > 1,
+              pid != getpid(),
+              kill(pid, 0) == 0
+        else { return }
+
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+        let runningPath = pathLen > 0 ? String(cString: pathBuffer) : ""
+        guard runningPath.hasSuffix("/cicada-agent") || runningPath.contains("cicada-agent") else {
+            return
+        }
+
+        _ = kill(pid, SIGTERM)
+        for _ in 0 ..< 20 {
+            if kill(pid, 0) != 0 { break }
+            usleep(100_000)
+        }
     }
 
     public func restart() throws {
@@ -155,7 +181,10 @@ public final class DaemonManager {
           <key>RunAtLoad</key>
           <true/>
           <key>KeepAlive</key>
-          <true/>
+          <dict>
+            <key>Crashed</key>
+            <true/>
+          </dict>
           <key>WorkingDirectory</key>
           <string>\(RuntimePaths.cicadaHome)</string>
           <key>StandardOutPath</key>

@@ -117,8 +117,9 @@ final class Sentry: NSObject, ObservableObject {
         guard status != .idle, status != .stopping else { return }
         status = .stopping
 
-        stopMonitorRuntime(detachRuntimeForStop()) { [weak self] in
-            self?.finishStop()
+        // 强持有 self 直至 finishStop() 完成，防止无屏/合盖 Mac（windowController == nil）在异步停机前释放 Sentry 导致泄漏防休眠锁与 100% 音量。
+        stopMonitorRuntime(detachRuntimeForStop()) {
+            self.finishStop()
         }
     }
 
@@ -164,8 +165,8 @@ final class Sentry: NSObject, ObservableObject {
             self.audioPlayer = audioPlayer
             audioPlayer.numberOfLoops = -1 // 无限循环
             audioPlayer.volume = 0.1 // 开始时 10% 音量
-            if AlarmEngine.hasBuiltInSpeaker() {
-                audioPlayer.currentDevice = "BuiltInSpeakerDevice"
+            if AlarmEngine.hasBuiltInSpeaker(), let speakerUID = AlarmEngine.builtInSpeakerUID() {
+                audioPlayer.currentDevice = speakerUID
             }
             audioPlayer.play()
 

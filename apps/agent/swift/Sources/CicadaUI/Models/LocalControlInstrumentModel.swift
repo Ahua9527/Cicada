@@ -565,6 +565,16 @@ public final class LocalInstrumentModel: ObservableObject {
                 }
                 return try daemonClient.powerAssertionStop()
             }.value
+            if enabled && resp.ok && requireSleepHold && resp.commandResult?.data?["sleep_hold_state"] == "unavailable" {
+                // 笔记本要求合盖防休眠但 SleepHold 未就绪时回滚已激活的原生断言，避免主界面显示关闭而菜单栏显示常亮的矛盾。
+                _ = await Task.detached(priority: .userInitiated) {
+                    try? daemonClient.powerAssertionStop()
+                }.value
+                nativePowerAssertionActive = false
+                let detail = resp.commandResult?.data?["sleep_hold_error"] ?? "唤醒服务未运行"
+                toastMessage = "请先允许后台服务后再开启防合盖"
+                return .sleepHoldUnavailable(detail)
+            }
             if !enabled && resp.ok {
                 activeLeaseRemainingSeconds = 0
             }
@@ -590,26 +600,33 @@ public final class LocalInstrumentModel: ObservableObject {
         enabled: Bool,
         requireSleepHold: Bool
     ) -> LidSleepToggleOutcome {
+        let isDesktop = MacHardwareProfile.current.isDesktop
         guard resp.ok else {
-            let msg = resp.error ?? "切换防合盖失败"
+            let msg = resp.error ?? (isDesktop ? "切换防休眠失败" : "切换防合盖失败")
             toastMessage = msg
             return .failed(msg)
         }
 
         if enabled {
-            nativePowerAssertionActive = true
             let sleepHoldState = resp.commandResult?.data?["sleep_hold_state"]
             if requireSleepHold && sleepHoldState == "unavailable" {
+                nativePowerAssertionActive = false
                 let detail = resp.commandResult?.data?["sleep_hold_error"] ?? "唤醒服务未运行"
                 toastMessage = "请先允许后台服务后再开启防合盖"
                 return .sleepHoldUnavailable(detail)
             }
-            toastMessage = "已开启防合盖防休眠保护"
+            nativePowerAssertionActive = true
+            toastMessage = isDesktop ? "已开启保持常亮防休眠保护" : "已开启防合盖防休眠保护"
             return .activated
         }
 
-        nativePowerAssertionActive = false
-        toastMessage = "已关闭防合盖保护，恢复系统休眠"
+        let stillActive = resp.commandResult?.data?["no_sleep_state"] == "active"
+        nativePowerAssertionActive = stillActive
+        if stillActive {
+            toastMessage = "已释放手动防休眠，其他保护仍运行中"
+        } else {
+            toastMessage = isDesktop ? "已关闭防休眠保护，恢复系统休眠" : "已关闭防合盖保护，恢复系统休眠"
+        }
         return .deactivated
     }
 

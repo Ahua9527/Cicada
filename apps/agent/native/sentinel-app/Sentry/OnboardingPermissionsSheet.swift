@@ -133,7 +133,7 @@ struct OnboardingPermissionsSheet: View {
     }
 
     private var isSleepHoldReady: Bool {
-        sleepHoldSMStatus == .enabled || isSleepHoldSocketReady
+        isSleepHoldSocketReady
     }
 
     private var hasCompletedCoreSetup: Bool {
@@ -484,12 +484,16 @@ struct OnboardingPermissionsSheet: View {
                             height: 28
                         ) { enabled in
                             Task {
-                                let ok = await localInstrument.setLidSleepPreventionAsync(enabled: enabled)
-                                if !ok {
+                                let outcome = await localInstrument.toggleLidSleepPreventionAsync(
+                                    enabled: enabled,
+                                    requireSleepHold: !hardware.isDesktop
+                                )
+                                switch outcome {
+                                case .activated, .deactivated:
+                                    actionFeedback = localInstrument.toastMessage
+                                case .sleepHoldUnavailable, .daemonUnavailable, .failed:
                                     sleepToggleEnabled = !enabled
                                     actionFeedback = localInstrument.toastMessage ?? "请先返回上一步开启后台服务后再试"
-                                } else {
-                                    actionFeedback = localInstrument.toastMessage
                                 }
                             }
                         }
@@ -942,9 +946,11 @@ struct OnboardingPermissionsSheet: View {
         if step == .welcome {
             appModel.config.load()
         }
-        sleepToggleEnabled = appModel.isSleepHoldActive || localInstrument.nativePowerAssertionActive
+        if !localInstrument.isTogglingLidSleepPrevention {
+            sleepToggleEnabled = appModel.isSleepHoldActive || localInstrument.nativePowerAssertionActive
+        }
         sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
-        localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
+        await localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
         if localInstrument.isLocalDaemonReady {
             localInstrument.ensurePairingChallenge()
         }

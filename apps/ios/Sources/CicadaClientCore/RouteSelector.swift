@@ -70,7 +70,7 @@ public final class RouteSelector: @unchecked Sendable {
     private let lock = NSLock()
     private var stickyRoutes: [String: SelectedRoute] = [:]
     private var cachedRoutes: [String: CachedRouteEntry] = [:]
-    private var highRiskLocks: Set<String> = []
+    private var highRiskLockCounts: [String: Int] = [:]
     private let cacheTTL: TimeInterval
     private let prober: RouteProber
     private var pathMonitor: NWPathMonitor?
@@ -123,7 +123,7 @@ public final class RouteSelector: @unchecked Sendable {
 
     public func beginHighRiskAction(deviceId: String) {
         lock.lock()
-        highRiskLocks.insert(deviceId)
+        highRiskLockCounts[deviceId, default: 0] += 1
         if let current = stickyRoutes[deviceId] {
             stickyRoutes[deviceId] = SelectedRoute(
                 channel: current.channel,
@@ -144,13 +144,19 @@ public final class RouteSelector: @unchecked Sendable {
 
     public func endHighRiskAction(deviceId: String) {
         lock.lock()
-        highRiskLocks.remove(deviceId)
+        let remaining = max(0, (highRiskLockCounts[deviceId] ?? 0) - 1)
+        if remaining == 0 {
+            highRiskLockCounts.removeValue(forKey: deviceId)
+        } else {
+            highRiskLockCounts[deviceId] = remaining
+        }
+        let stillLocked = remaining > 0
         if let current = stickyRoutes[deviceId] {
             stickyRoutes[deviceId] = SelectedRoute(
                 channel: current.channel,
                 endpoint: current.endpoint,
                 latencyMs: current.latencyMs,
-                lockedForHighRisk: false
+                lockedForHighRisk: stillLocked
             )
         }
         lock.unlock()
@@ -161,7 +167,7 @@ public final class RouteSelector: @unchecked Sendable {
         let candidateSet = Set(candidates.map { "\($0.channel.rawValue)|\($0.endpoint.absoluteString)" })
 
         let (isLocked, currentSticky, cachedEntry) = lock.withLock {
-            (highRiskLocks.contains(device.deviceId), stickyRoutes[device.deviceId], cachedRoutes[device.deviceId])
+            ((highRiskLockCounts[device.deviceId] ?? 0) > 0, stickyRoutes[device.deviceId], cachedRoutes[device.deviceId])
         }
 
         if isLocked, !forceReprobe, let currentSticky,
@@ -294,6 +300,7 @@ public final class RouteSelector: @unchecked Sendable {
 public enum HTTPHealthRouteProber {
     public static func makeProber(
         http: any HTTPPerforming = URLSessionHTTPPerformer(),
+        requireSignedHealth: Bool = true,
         relayExpectedFingerprint: @escaping @Sendable (URL) -> String = { _ in "" }
     ) -> RouteProber {
         return { candidate in
@@ -327,7 +334,7 @@ public enum HTTPHealthRouteProber {
                     if let expectedId = candidate.deviceId, observedDeviceId != expectedId {
                         return RouteProbeResult(candidate: candidate, reachable: false, latencyMs: 9999, observedFingerprint: "")
                     }
-                    // 若服务端返回了 Ed25519 签名挑战响应，强制完成密码学验签与公钥哈希一致校验（彻底防局域网仿冒）。
+                    // 默认强制验证 Ed25519 签名挑战响应与公钥哈希一致（彻底防局域网未签名仿冒）。
                     if let sigB64 = obj["signature"] as? String,
                        let pubB64 = obj["public_key"] as? String,
                        let tsMs = (obj["timestamp_ms"] as? NSNumber)?.int64Value
@@ -335,7 +342,7 @@ public enum HTTPHealthRouteProber {
                         let respNonce = obj["nonce"] as? String ?? ""
                         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                         guard respNonce == nonce,
-                              abs(nowMs - tsMs) <= 90_000,
+                              abs(nowMs - tsMs) <= 60_000,
                               Self.verifyEd25519HealthSignature(
                                   deviceId: observedDeviceId,
                                   nonce: nonce,
@@ -347,6 +354,8 @@ public enum HTTPHealthRouteProber {
                         else {
                             return RouteProbeResult(candidate: candidate, reachable: false, latencyMs: 9999, observedFingerprint: "")
                         }
+                    } else if requireSignedHealth {
+                        return RouteProbeResult(candidate: candidate, reachable: false, latencyMs: 9999, observedFingerprint: "")
                     }
                     let rtt = max(1, Int((Date().timeIntervalSince(started) * 1000.0).rounded()))
                     return RouteProbeResult(candidate: candidate, reachable: true, latencyMs: rtt, observedFingerprint: observedFp)

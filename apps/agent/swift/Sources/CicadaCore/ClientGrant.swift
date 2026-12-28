@@ -194,10 +194,18 @@ public final class ClientGrantStore {
         }
     }
 
-    public func authorize(grantId: String, command: String, now: Date = Date()) -> ClientGrantAuthorization {
+    public func authorize(
+        grantId: String,
+        deviceId: String? = nil,
+        command: String,
+        now: Date = Date()
+    ) -> ClientGrantAuthorization {
         guard let grants = try? list(),
               let grant = grants.first(where: { $0.grantId == grantId }) else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Client grant is unknown.")
+        }
+        if let deviceId, grant.deviceId != deviceId {
+            return ClientGrantAuthorization(allowed: false, code: "device_mismatch", error: "Client grant is not authorized for this device.")
         }
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         if grant.revokedAt != nil {
@@ -227,13 +235,18 @@ public final class ClientGrantStore {
         guard let grants = try? list() else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Capability token is unknown.")
         }
-        guard let grant = grants.first(where: { Self.constantTimeEqual($0.tokenHash, targetHash) }) else {
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let matchingGrants = grants.filter { Self.constantTimeEqual($0.tokenHash, targetHash) }
+        guard !matchingGrants.isEmpty else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Capability token is unknown.")
         }
+        // 优先命中同设备且仍有效的授权，避免使用 --token 重新签发时被历史已撤销条目遮蔽。
+        let grant = matchingGrants.first(where: { $0.deviceId == deviceId && $0.revokedAt == nil && nowMs < $0.expiresAt })
+            ?? matchingGrants.last(where: { $0.deviceId == deviceId })
+            ?? matchingGrants.last!
         guard grant.deviceId == deviceId else {
             return ClientGrantAuthorization(allowed: false, code: "device_mismatch", error: "Capability token is not authorized for this device.")
         }
-        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         if grant.revokedAt != nil {
             return ClientGrantAuthorization(allowed: false, code: "grant_revoked", error: "Client grant has been revoked.")
         }

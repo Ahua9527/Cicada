@@ -114,6 +114,24 @@ enum AlarmEngine {
         return defaultDevice() ?? kAudioObjectUnknown
     }
 
+    static func builtInSpeakerUID() -> String? {
+        let deviceID = defaultSpeakerDevice()
+        guard deviceID != kAudioObjectUnknown else { return nil }
+        var uid: CFString = "" as CFString
+        var size = UInt32(MemoryLayout<CFString>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = withUnsafeMutablePointer(to: &uid) { ptr in
+            AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, ptr)
+        }
+        guard status == noErr else { return nil }
+        let value = uid as String
+        return value.isEmpty ? nil : value
+    }
+
     static func readSystemVolume() -> Float? {
         var volume: Float32 = -1
         var size = UInt32(MemoryLayout.size(ofValue: volume))

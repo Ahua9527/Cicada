@@ -1,13 +1,12 @@
+import type { CommandResult } from './types/command.types.js';
+
 function randomBytesCompat(length: number): Uint8Array {
   const bytes = new Uint8Array(length);
   if (typeof globalThis.crypto?.getRandomValues === 'function') {
     globalThis.crypto.getRandomValues(bytes);
     return bytes;
   }
-  for (let i = 0; i < length; i++) {
-    bytes[i] = Math.floor(Math.random() * 256);
-  }
-  return bytes;
+  throw new Error('Secure Web Crypto CSPRNG (crypto.getRandomValues) is required.');
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -33,16 +32,16 @@ export function generateRandomString(length: number): string {
 /**
  * 恒定时间字符串比较（防时序侧信道，M9）
  *
- * 逐字符异或并 OR 累积，最终结果为 0 才相等。长度差异会提前返回，
- * 因为 tokenHash 等摘要的长度本身不是敏感信息。
+ * 不因长度差异提前返回（避免泄露变长管理令牌长度），遍历 max(a.length, b.length)
+ * 并将长度异或并入累积结果，最终结果为 0 才相等。
  */
 export function constantTimeStringEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) {
-    return false;
-  }
-  let result = 0;
-  for (let i = 0; i < a.length; i++) {
-    result |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  const maxLen = Math.max(a.length, b.length);
+  let result = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0;
+    const cb = i < b.length ? b.charCodeAt(i) : 0;
+    result |= ca ^ cb;
   }
   return result === 0;
 }
@@ -198,4 +197,3 @@ export function createCommandResult<T = unknown>(
 
   return result;
 }
-import type { CommandResult } from './types/command.types';

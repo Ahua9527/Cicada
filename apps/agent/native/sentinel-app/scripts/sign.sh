@@ -32,20 +32,48 @@ fi
 echo "[sign] identity: $IDENTITY"
 echo "[sign] app: $APP_PATH"
 
-# 由内到外：先框架动态库，再 helpers，最后主程序（Hardened Runtime + entitlements）。
+SIGN_FLAGS=(--force --options runtime --sign "$IDENTITY")
+if [[ "$IDENTITY" == Developer\ ID* ]]; then
+  SIGN_FLAGS+=(--timestamp)
+fi
+
+# 若未嵌入 provisioning profile，去除受限 entitlement（com.apple.developer.weatherkit），避免 AMFI 启动即 SIGKILL。
+EFFECTIVE_ENTITLEMENTS="$APP_ENTITLEMENTS"
+TEMP_ENTITLEMENTS=""
+cleanup_entitlements() {
+  if [ -n "$TEMP_ENTITLEMENTS" ] && [ -f "$TEMP_ENTITLEMENTS" ]; then
+    rm -f "$TEMP_ENTITLEMENTS"
+  fi
+}
+trap cleanup_entitlements EXIT
+
+if [ ! -f "$APP_PATH/Contents/embedded.provisionprofile" ] && grep -q "com.apple.developer.weatherkit" "$APP_ENTITLEMENTS"; then
+  echo "[sign] warning: no embedded.provisionprofile found; stripping com.apple.developer.weatherkit for launchable local signing"
+  TEMP_ENTITLEMENTS="$(mktemp -t cicada-entitlements.XXXXXX.plist)"
+  cp "$APP_ENTITLEMENTS" "$TEMP_ENTITLEMENTS"
+  /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.weatherkit" "$TEMP_ENTITLEMENTS" >/dev/null 2>&1 || true
+  EFFECTIVE_ENTITLEMENTS="$TEMP_ENTITLEMENTS"
+fi
+
+# 由内到外：先动态库，再 .framework bundle，再 helpers，最后主程序（Hardened Runtime + entitlements）。
 if [ -d "$APP_PATH/Contents/Frameworks" ]; then
-  find "$APP_PATH/Contents/Frameworks" -type f \( -name "*.dylib" -o -name "*.framework" \) | while read -r ITEM; do
-    codesign --force --options runtime --sign "$IDENTITY" "$ITEM"
-  done
+  while IFS= read -r DYLIB; do
+    codesign "${SIGN_FLAGS[@]}" "$DYLIB"
+  done < <(find "$APP_PATH/Contents/Frameworks" -type f -name "*.dylib" | sort)
+
+  while IFS= read -r FRAMEWORK; do
+    codesign "${SIGN_FLAGS[@]}" "$FRAMEWORK"
+  done < <(find "$APP_PATH/Contents/Frameworks" -type d -name "*.framework" | sort -r)
 fi
 
 if [ -d "$APP_PATH/Contents/Helpers" ]; then
   for HELPER in "$APP_PATH/Contents/Helpers"/*; do
-    codesign --force --options runtime --sign "$IDENTITY" "$HELPER"
+    [ -f "$HELPER" ] || continue
+    codesign "${SIGN_FLAGS[@]}" "$HELPER"
   done
 fi
 
-codesign --force --options runtime --sign "$IDENTITY" --entitlements "$APP_ENTITLEMENTS" "$APP_PATH"
+codesign "${SIGN_FLAGS[@]}" --entitlements "$EFFECTIVE_ENTITLEMENTS" "$APP_PATH"
 
 codesign --verify --deep --strict "$APP_PATH"
 echo "✅ 签名完成并通过 --deep --strict 校验"

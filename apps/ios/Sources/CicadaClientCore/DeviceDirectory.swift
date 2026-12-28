@@ -187,6 +187,7 @@ public final class DeviceDirectory: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let ioLock = NSLock()
     private let storageURL: URL?
     private var records: [String: MacDeviceRecord] = [:]
     private var orderedIds: [String] = []
@@ -244,6 +245,8 @@ public final class DeviceDirectory: @unchecked Sendable {
     }
 
     public func upsert(_ device: MacDeviceRecord) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         lock.lock()
         if records[device.deviceId] == nil {
             orderedIds.append(device.deviceId)
@@ -258,6 +261,8 @@ public final class DeviceDirectory: @unchecked Sendable {
     }
 
     public func remove(deviceId: String) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         lock.lock()
         records.removeValue(forKey: deviceId)
         orderedIds.removeAll { $0 == deviceId }
@@ -271,6 +276,8 @@ public final class DeviceDirectory: @unchecked Sendable {
 
     @discardableResult
     public func select(deviceId: String) -> Bool {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         lock.lock()
         guard records[deviceId] != nil else {
             lock.unlock()
@@ -284,6 +291,8 @@ public final class DeviceDirectory: @unchecked Sendable {
     }
 
     public func update(deviceId: String, _ mutate: (inout MacDeviceRecord) -> Void) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         lock.lock()
         guard var current = records[deviceId] else {
             lock.unlock()

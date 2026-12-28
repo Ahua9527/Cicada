@@ -312,17 +312,31 @@ export async function handleMcpJsonRpcRequest(
     return jsonRpcError(null, -32600, 'Invalid Request: expected JSON-RPC object.', 400);
   }
 
-  const rpc = raw as JsonRpcRequest;
+  const rpc = raw as JsonRpcRequest & { result?: unknown; error?: unknown };
   const id = typeof rpc.id === 'string' || typeof rpc.id === 'number' ? rpc.id : null;
-  if (rpc.jsonrpc !== '2.0' || typeof rpc.method !== 'string') {
+  if (rpc.jsonrpc !== '2.0') {
+    return jsonRpcError(id, -32600, 'Invalid Request: jsonrpc="2.0" is required.', 400);
+  }
+
+  // Streamable HTTP MCP 2025-03-26: client JSON-RPC responses (result/error without method)
+  // and notifications (without id) are acknowledged with 202 Accepted.
+  if (typeof rpc.method !== 'string') {
+    if ('result' in rpc || 'error' in rpc) {
+      return new Response(null, {
+        status: 202,
+        headers: { 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION },
+      });
+    }
     return jsonRpcError(id, -32600, 'Invalid Request: jsonrpc="2.0" and string method are required.', 400);
   }
 
-  if (rpc.method.startsWith('notifications/')) {
-    return new Response(null, {
-      status: 202,
-      headers: { 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION },
-    });
+  if (rpc.method.startsWith('notifications/') || rpc.id === undefined) {
+    if (rpc.method.startsWith('notifications/')) {
+      return new Response(null, {
+        status: 202,
+        headers: { 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION },
+      });
+    }
   }
 
   switch (rpc.method) {
@@ -397,9 +411,28 @@ async function handleToolsCall(
     );
   }
 
+  if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
+    return jsonRpcError(
+      id,
+      -32602,
+      'Invalid params: arguments must be a JSON object when provided.',
+      200,
+      { code: 'invalid_arguments' }
+    );
+  }
   const args = isPlainObject(params.arguments) ? params.arguments : {};
 
   if (toolName === 'device.list') {
+    const extraKeys = Object.keys(args);
+    if (extraKeys.length > 0) {
+      return jsonRpcError(
+        id,
+        -32602,
+        `Invalid params: device.list does not accept arguments (unexpected: ${extraKeys.join(', ')}).`,
+        200,
+        { code: 'unexpected_argument' }
+      );
+    }
     const listed = await bridge.listAuthorizedDevices(authHeader);
     if (!listed.ok) {
       if (listed.status === 401 || listed.status === 403) {
@@ -462,6 +495,17 @@ async function handleToolsCall(
     dispatchResult.body.ok === true &&
     dispatchResult.body.success !== false;
   if (!ok) {
+    const errCode =
+      typeof dispatchResult.body.code === 'string' ? dispatchResult.body.code : 'dispatch_failed';
+    const errMsg =
+      typeof dispatchResult.body.error === 'string'
+        ? dispatchResult.body.error
+        : typeof dispatchResult.body.message === 'string'
+          ? dispatchResult.body.message
+          : 'Device command failed.';
+    if (dispatchResult.status === 503 && errCode === 'registry_unavailable') {
+      return jsonRpcError(id, -32002, errMsg, 503, { code: errCode });
+    }
     return jsonRpcResult(
       id,
       mcpToolResult(
@@ -470,13 +514,8 @@ async function handleToolsCall(
           device_id: deviceId,
           tool: toolName,
           command,
-          code: typeof dispatchResult.body.code === 'string' ? dispatchResult.body.code : 'dispatch_failed',
-          error:
-            typeof dispatchResult.body.error === 'string'
-              ? dispatchResult.body.error
-              : typeof dispatchResult.body.message === 'string'
-                ? dispatchResult.body.message
-                : 'Device command failed.',
+          code: errCode,
+          error: errMsg,
         },
         true
       )
@@ -500,12 +539,29 @@ async function handleToolsCall(
   );
 }
 
+const ALLOWED_TOOL_ARGUMENT_KEYS: Record<Exclude<McpToolName, 'device.list'>, readonly string[]> = {
+  'device.status': ['device_id'],
+  'privacy_shield.disable': ['device_id'],
+  'work_session.start': ['device_id', 'lease_minutes', 'privacy_shield', 'theme'],
+  'work_session.stop': ['device_id', 'disable_privacy_shield'],
+  'privacy_shield.enable': ['device_id', 'theme'],
+};
+
 function validateToolArguments(
   toolName: Exclude<McpToolName, 'device.list'>,
   args: Record<string, unknown>
 ):
   | { ok: true; commandParams?: Record<string, unknown> }
   | { ok: false; code: string; error: string } {
+  const allowedKeys = ALLOWED_TOOL_ARGUMENT_KEYS[toolName];
+  const unexpectedKeys = Object.keys(args).filter(key => !allowedKeys.includes(key));
+  if (unexpectedKeys.length > 0) {
+    return {
+      ok: false,
+      code: 'unexpected_argument',
+      error: `Unexpected argument(s) for ${toolName}: ${unexpectedKeys.join(', ')}. Allowed: ${allowedKeys.join(', ')}.`,
+    };
+  }
   switch (toolName) {
     case 'device.status':
     case 'privacy_shield.disable':

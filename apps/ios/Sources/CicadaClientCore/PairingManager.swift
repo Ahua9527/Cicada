@@ -138,6 +138,7 @@ public enum PairingError: Error, Equatable {
     case invalidPairingURI
     case lanRequiredForFirstPairing
     case wrongPairingCode
+    case rateLimited
     case networkUnreachable
     case fingerprintMismatch
     case confirmationRejected
@@ -152,6 +153,8 @@ public enum PairingError: Error, Equatable {
             return "首次配对需与电脑在同一 Wi-Fi，请确认网络后重新扫码"
         case .wrongPairingCode:
             return "配对码错误或已过期，请核对电脑端最新 6 位数字"
+        case .rateLimited:
+            return "尝试次数过多，请等待电脑端重新生成配对码后再试"
         case .networkUnreachable:
             return "无法连接到电脑，请确认手机与电脑在同一 Wi-Fi 且后台服务已开启"
         case .fingerprintMismatch:
@@ -243,8 +246,7 @@ public final class PairingManager: @unchecked Sendable {
         case let .success(outcome):
             let grant = outcome.grant
             guard grant.deviceId == pass.deviceId,
-                  grant.publicKeyFingerprint.lowercased().hasPrefix(pass.publicKeyFingerprint.lowercased())
-                    || pass.publicKeyFingerprint.lowercased().hasPrefix(grant.publicKeyFingerprint.lowercased())
+                  RouteSelector.fingerprintMatches(expected: pass.publicKeyFingerprint, observed: grant.publicKeyFingerprint)
             else {
                 return .failure(.fingerprintMismatch)
             }
@@ -358,6 +360,9 @@ public struct LocalHTTPPairingClient: Sendable {
         do {
             let (data, response) = try await http.perform(submitReq)
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if response.statusCode == 429 || (obj?["code"] as? String) == "pairing_rate_limited" {
+                return .failure(.rateLimited)
+            }
             if response.statusCode == 403 || (obj?["code"] as? String) == "pairing_code_invalid" {
                 return .failure(.wrongPairingCode)
             }
@@ -410,6 +415,9 @@ public struct LocalHTTPPairingClient: Sendable {
                    let grantId = obj["grant_id"] as? String,
                    let observedFp = obj["public_key_fingerprint"] as? String
                 {
+                    guard RouteSelector.fingerprintMatches(expected: pass.publicKeyFingerprint, observed: observedFp) else {
+                        return .failure(.fingerprintMismatch)
+                    }
                     let resolvedToken: String?
                     if let encryptedB64 = obj["encrypted_token"] as? String,
                        let serverEphB64 = obj["server_ephemeral_public_key"] as? String

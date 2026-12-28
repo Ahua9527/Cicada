@@ -75,7 +75,7 @@ export class CicadaRelayApp {
       pipeline.use(
         corsMiddleware({
           allowedOrigins,
-          allowedMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+          allowedMethods: ['GET', 'POST', 'OPTIONS'],
           allowedHeaders: [
             'Content-Type',
             'Authorization',
@@ -96,10 +96,8 @@ export class CicadaRelayApp {
       );
     }
 
-    // Request body size limit
-    pipeline.use(requestSizeLimitMiddleware({ maxSize: 10 * 1024 }));
-
-    // Rate limiting（限流键只使用可信来源，见 rate-limit.middleware）
+    // Rate limiting before body size buffering so oversized requests count against rate limits
+    // and already rate-limited IPs never force 10KB request buffering.
     if (enableRateLimit) {
       pipeline.use(
         rateLimitMiddleware({
@@ -108,6 +106,9 @@ export class CicadaRelayApp {
         })
       );
     }
+
+    // Request body size limit
+    pipeline.use(requestSizeLimitMiddleware({ maxSize: 10 * 1024 }));
 
     // Router middleware
     pipeline.use(this.router.createMiddleware());

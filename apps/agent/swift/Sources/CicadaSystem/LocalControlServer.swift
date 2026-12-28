@@ -93,12 +93,14 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             return .failure(.message("配对码格式无效"))
         }
 
-        let outcome: Result<PendingPairingRequest, LocalPairingError> = lock.withLock {
-            // 清理过期请求，防止内存无界增长。
+        let outcome: Result<(request: PendingPairingRequest, isNew: Bool), LocalPairingError> = lock.withLock {
+            // 清理过期请求，防止内存无界增长（绝不驱逐正在审批中的 .approving 请求）。
             requests = requests.filter { _, record in
                 switch record.state {
-                case .pending, .approving:
+                case .pending:
                     return record.request.expiresAtMs > nowMs
+                case .approving:
+                    return true
                 case .approved(_, let token, _):
                     return token != nil && record.request.expiresAtMs + 60_000 > nowMs
                 case .rejected:
@@ -119,8 +121,10 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 return .failure(.message("配对码无效或已过期"))
             }
 
-            // 同一 clientId 重复提交时复用现有待审批请求，避免通知轰炸。
-            if let existing = requests.values.first(where: { record in
+            let approvalDeadline = max(active.expiresAtMs, nowMs + 90_000)
+
+            // 同一 clientId 重复提交时复用现有待审批请求并刷新 X25519 临时公钥与配对码，避免重扫后无法解密令牌且不重复弹出通知。
+            if let existingEntry = requests.first(where: { _, record in
                 if case .pending = record.state,
                    record.request.clientId == clientId,
                    record.request.expiresAtMs > nowMs
@@ -129,7 +133,17 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 }
                 return false
             }) {
-                return .success(existing.request)
+                let updatedReq = PendingPairingRequest(
+                    requestId: existingEntry.value.request.requestId,
+                    clientId: clientId,
+                    clientName: clientName.isEmpty ? existingEntry.value.request.clientName : clientName,
+                    clientFingerprint: clientFingerprint.isEmpty ? existingEntry.value.request.clientFingerprint : clientFingerprint,
+                    clientEphemeralPublicKey: clientEphemeralPublicKey ?? existingEntry.value.request.clientEphemeralPublicKey,
+                    createdAtMs: existingEntry.value.request.createdAtMs,
+                    expiresAtMs: approvalDeadline
+                )
+                requests[existingEntry.key] = RequestRecord(request: updatedReq, normalizedCode: normalizedInput, state: .pending)
+                return .success((updatedReq, false))
             }
 
             let pendingCount = requests.values.filter { record in
@@ -140,7 +154,6 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 return .failure(.rateLimited("当前待确认连接请求过多，请先在电脑端处理后再试"))
             }
 
-            let approvalDeadline = max(active.expiresAtMs, nowMs + 90_000)
             let req = PendingPairingRequest(
                 requestId: "pair_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10).lowercased())",
                 clientId: clientId,
@@ -151,13 +164,15 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 expiresAtMs: approvalDeadline
             )
             requests[req.requestId] = RequestRecord(request: req, normalizedCode: normalizedInput, state: .pending)
-            return .success(req)
+            return .success((req, true))
         }
 
         switch outcome {
-        case let .success(pending):
-            onPendingRequest?(pending)
-            return .success(pending)
+        case let .success(entry):
+            if entry.isNew {
+                onPendingRequest?(entry.request)
+            }
+            return .success(entry.request)
         case let .failure(error):
             return .failure(error)
         }
@@ -727,14 +742,6 @@ public final class LocalControlServer: @unchecked Sendable {
                     "error": "LAN request timestamp is outside the ±60s window.",
                 ])
             }
-            guard recordUniqueNonce(nonce, nowMs: nowMs) else {
-                return LocalControlHTTPResponse.json(401, object: [
-                    "ok": false,
-                    "command": command,
-                    "code": "signature_replayed",
-                    "error": "LAN request nonce was already used.",
-                ])
-            }
             let bodyHashHex = SHA256.hash(data: request.body).map { String(format: "%02x", $0) }.joined()
             let signingMessage = "POST\n\(request.path)\n\(tsMs)\n\(nonce)\n\(bodyHashHex)"
             auth = grantStore.authorizeHMAC(
@@ -744,6 +751,17 @@ public final class LocalControlServer: @unchecked Sendable {
                 signingMessage: signingMessage,
                 signatureBase64: sig
             )
+            // 先完成 HMAC 验签再登记防重放 nonce，避免未授权流量灌爆内存表。
+            if auth.allowed {
+                guard recordUniqueNonce(nonce, nowMs: nowMs) else {
+                    return LocalControlHTTPResponse.json(401, object: [
+                        "ok": false,
+                        "command": command,
+                        "code": "signature_replayed",
+                        "error": "LAN request nonce was already used.",
+                    ])
+                }
+            }
         } else {
             let authHeader = request.headers["authorization"] ?? ""
             guard authHeader.hasPrefix("Bearer ") else {
@@ -801,6 +819,12 @@ public final class LocalControlServer: @unchecked Sendable {
             }
             if let existing = seenNonces[nonce], existing >= cutoff {
                 return false
+            }
+            if seenNonces.count >= 4096 {
+                seenNonces = seenNonces.filter { $0.value >= cutoff }
+                if seenNonces.count >= 4096, let oldestKey = seenNonces.min(by: { $0.value < $1.value })?.key {
+                    seenNonces.removeValue(forKey: oldestKey)
+                }
             }
             seenNonces[nonce] = nowMs
             return true

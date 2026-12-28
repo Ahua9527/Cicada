@@ -105,6 +105,7 @@ public enum ControlTransportError: Error, Equatable {
     case noAvailableRoute
     case agentUnavailable
     case commandTimeout
+    case clockSkew
     case networkFailure(String)
     case invalidResponse
 
@@ -123,10 +124,9 @@ public enum ControlTransportError: Error, Equatable {
             return "电脑当前离线，请唤醒后再试"
         case .commandTimeout:
             return "电脑响应超时，请确认电脑在线后重试"
-        case .networkFailure(let detail):
-            if detail.contains("时钟") {
-                return detail
-            }
+        case .clockSkew:
+            return "手机与电脑时钟偏差过大，请校准系统时间后重试"
+        case .networkFailure:
             return "网络连接异常，请稍后重试"
         case .invalidResponse:
             return "电脑返回数据异常，请重试"
@@ -250,7 +250,7 @@ public struct HTTPControlTransport: ControlTransporting {
                 if let decodedErr = try? JSONDecoder().decode(ControlCommandResponse.self, from: data),
                    decodedErr.code == "signature_expired"
                 {
-                    return .failure(.networkFailure("手机与电脑时钟偏差过大，请校准系统时间后重试"))
+                    return .failure(.clockSkew)
                 }
                 return .failure(.unauthorizedDevice)
             }
@@ -381,10 +381,12 @@ public final class CicadaControlClient: @unchecked Sendable {
         // 若当前缓存或高风险锁定通道突发网络不可达/超时（或 Relay 报离线但局域网可达），失效旧通道并尝试切换一次备用可达通道。
         let shouldAttemptFailover: Bool
         switch result {
-        case .failure(.networkFailure), .failure(.commandTimeout):
+        case .failure(.networkFailure), .failure(.commandTimeout), .failure(.invalidResponse):
             shouldAttemptFailover = true
         case .failure(.agentUnavailable):
             shouldAttemptFailover = (route.channel == .relay && (device.lanEndpoint != nil || device.vpnEndpoint != nil))
+        case .failure(.clockSkew):
+            shouldAttemptFailover = false
         default:
             shouldAttemptFailover = false
         }
@@ -407,7 +409,7 @@ public final class CicadaControlClient: @unchecked Sendable {
         }
         switch result {
         case let .success(response):
-            if response.ok {
+            if response.ok && !Task.isCancelled {
                 directory.update(deviceId: device.deviceId) { record in
                     record.isOnline = true
                     record.authorizationExpired = false
@@ -461,7 +463,7 @@ public final class CicadaControlClient: @unchecked Sendable {
                         record.latencyMs = nil
                     }
                 }
-            case .invalidResponse:
+            case .clockSkew, .invalidResponse:
                 break
             }
             return .failure(error)

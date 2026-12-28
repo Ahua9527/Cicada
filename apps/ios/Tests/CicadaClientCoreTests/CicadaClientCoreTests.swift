@@ -237,12 +237,22 @@ final class CicadaClientCoreTests: XCTestCase {
             )
         )
 
-        // 2. HTTPHealthRouteProber 通过 `/v1/local/health` 校验真实指纹
+        // 2. HTTPHealthRouteProber 通过 `/v1/local/health` 强制验证 Ed25519 签名与公钥指纹
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubB64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+        let signedFp = SHA256.hash(data: signingKey.publicKey.rawRepresentation)
+            .map { String(format: "%02x", $0) }
+            .joined()
         let http = StubHTTPPerformer { request in
             let url = try XCTUnwrap(request.url)
             if url.path.hasSuffix("/v1/local/health") {
+                let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+                let nonce = comps?.queryItems?.first(where: { $0.name == "nonce" })?.value ?? ""
+                let tsMs = Int64(Date().timeIntervalSince1970 * 1000)
+                let challenge = "cicada-local-health-v1|\(self.deviceA)|\(nonce)|\(tsMs)"
+                let sig = try signingKey.signature(for: Data(challenge.utf8)).base64EncodedString()
                 let data = """
-                {"ok":true,"device_id":"\(self.deviceA)","public_key_fingerprint":"\(self.fpA)","auth_required":true}
+                {"ok":true,"device_id":"\(self.deviceA)","public_key_fingerprint":"\(signedFp)","auth_required":true,"public_key":"\(pubB64)","nonce":"\(nonce)","timestamp_ms":\(tsMs),"signature":"\(sig)"}
                 """.data(using: .utf8)!
                 return (data, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
             }
@@ -253,19 +263,38 @@ final class CicadaClientCoreTests: XCTestCase {
         let selector = RouteSelector(
             prober: HTTPHealthRouteProber.makeProber(
                 http: http,
-                relayExpectedFingerprint: { _ in self.fpA }
+                relayExpectedFingerprint: { _ in signedFp }
             )
         )
         let device = MacDeviceRecord(
             deviceId: deviceA,
             displayName: "Studio Mac",
             formFactor: .macStudio,
-            publicKeyFingerprint: fpA,
+            publicKeyFingerprint: signedFp,
             lanEndpoint: lanURL,
             relayEndpoint: relayURL
         )
         let selected = await selector.selectRoute(for: device)
         XCTAssertEqual(selected?.channel, .lan)
+
+        // 3. 未签名 `/v1/local/health` 响应默认必须被拒绝，防局域网仿冒
+        let unsignedHttp = StubHTTPPerformer { request in
+            let url = try XCTUnwrap(request.url)
+            let data = """
+            {"ok":true,"device_id":"\(self.deviceA)","public_key_fingerprint":"\(signedFp)","auth_required":true}
+            """.data(using: .utf8)!
+            return (data, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let lanOnlyDevice = MacDeviceRecord(
+            deviceId: deviceA,
+            displayName: "Studio Mac",
+            formFactor: .macStudio,
+            publicKeyFingerprint: signedFp,
+            lanEndpoint: lanURL
+        )
+        let spoofSelector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: unsignedHttp))
+        let rejectedRoute = await spoofSelector.selectRoute(for: lanOnlyDevice)
+        XCTAssertNil(rejectedRoute)
     }
 
     func testLocalHTTPPairingClientTwoStepConfirmationHandshake() async throws {
@@ -385,7 +414,7 @@ final class CicadaClientCoreTests: XCTestCase {
                 expiresAt: Date().addingTimeInterval(3600)
             )
         )
-        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http))
+        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http, requireSignedHealth: false))
         let client = CicadaControlClient(
             directory: dir2,
             authorizationStore: store,
@@ -458,7 +487,7 @@ final class CicadaClientCoreTests: XCTestCase {
                 expiresAt: Date().addingTimeInterval(3600)
             )
         )
-        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http))
+        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http, requireSignedHealth: false))
         let client = CicadaControlClient(directory: directory, authorizationStore: store, routeSelector: selector, http: http)
 
         let out = try await client.execute(ControlCommandRequest(deviceId: deviceA, command: "status")).get()
@@ -507,7 +536,7 @@ final class CicadaClientCoreTests: XCTestCase {
                 expiresAt: Date().addingTimeInterval(3600)
             )
         )
-        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http))
+        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http, requireSignedHealth: false))
         let client = CicadaControlClient(directory: directory, authorizationStore: store, routeSelector: selector, http: http)
 
         let res = await client.execute(ControlCommandRequest(deviceId: deviceA, command: "status"))
@@ -597,7 +626,7 @@ final class CicadaClientCoreTests: XCTestCase {
                 expiresAt: Date().addingTimeInterval(3600)
             )
         )
-        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http))
+        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http, requireSignedHealth: false))
         let client = CicadaControlClient(directory: directory, authorizationStore: store, routeSelector: selector, http: http)
 
         let res = await client.execute(ControlCommandRequest(deviceId: deviceA, command: "sentry_stop"))
@@ -663,7 +692,7 @@ final class CicadaClientCoreTests: XCTestCase {
                 expiresAt: Date().addingTimeInterval(3600)
             )
         )
-        let selector = RouteSelector(cacheTTL: 60, prober: HTTPHealthRouteProber.makeProber(http: http))
+        let selector = RouteSelector(cacheTTL: 60, prober: HTTPHealthRouteProber.makeProber(http: http, requireSignedHealth: false))
         let client = CicadaControlClient(directory: directory, authorizationStore: store, routeSelector: selector, http: http)
 
         // First status succeeds on LAN and primes the sticky/cached route.
@@ -722,7 +751,7 @@ final class CicadaClientCoreTests: XCTestCase {
         )
         XCTAssertTrue(pairing.isAuthorized(deviceId: deviceA))
 
-        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http))
+        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http, requireSignedHealth: false))
         let client = CicadaControlClient(directory: emptyDirectory, authorizationStore: store, routeSelector: selector, http: http)
         _ = try await client.execute(ControlCommandRequest(deviceId: deviceA, command: "status")).get()
         XCTAssertEqual(emptyDirectory.device(for: deviceA)?.leaseMinutes, 5)
@@ -747,5 +776,89 @@ final class CicadaClientCoreTests: XCTestCase {
             BonjourDeviceBrowser.makeEndpointURL(host: "2409:8a00::1", port: 18787)?.absoluteString,
             "http://[2409:8a00::1]:18787"
         )
+    }
+
+    func testPairingRejectsEmptyGrantFingerprintAndMapsRateLimit429() async throws {
+        let lanURL = try XCTUnwrap(URL(string: "http://192.168.1.30:18787"))
+        let directory = DeviceDirectory()
+        let store = AuthorizationStore(keychain: InMemoryKeychainStore())
+        let pairing = PairingManager(directory: directory, authorizationStore: store)
+        let pass = PairingPassPayload(
+            deviceId: deviceA,
+            displayName: "Studio Mac",
+            formFactor: .macStudio,
+            publicKeyFingerprint: fpA,
+            pairingCode: "482910",
+            lanEndpoint: lanURL
+        )
+
+        let emptyFpResult = await pairing.completePairing(pass: pass) { _ in
+            .success(
+                DeviceAuthorizationGrant(
+                    grantId: "g-empty",
+                    deviceId: self.deviceA,
+                    publicKeyFingerprint: "",
+                    bearerToken: "cicada_tk_empty_fp",
+                    scopes: ClientScope.allCases,
+                    expiresAt: Date().addingTimeInterval(3600)
+                )
+            )
+        }
+        XCTAssertEqual(emptyFpResult, .failure(.fingerprintMismatch))
+
+        let rateLimitHTTP = StubHTTPPerformer { request in
+            let url = try XCTUnwrap(request.url)
+            let body = #"{"ok":false,"code":"pairing_rate_limited","error":"too many attempts"}"#.data(using: .utf8)!
+            return (body, HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: nil)!)
+        }
+        let client = LocalHTTPPairingClient(http: rateLimitHTTP, maxPollAttempts: 1, pollIntervalNanoseconds: 0)
+        let rateResult = await client.confirm(pass: pass)
+        XCTAssertEqual(rateResult, .failure(.rateLimited))
+    }
+
+    func testHighRiskActionRefCountAndClockSkewDoesNotMarkOffline() async throws {
+        let lanURL = try XCTUnwrap(URL(string: "http://192.168.1.40:18787"))
+        let device = MacDeviceRecord(
+            deviceId: deviceA,
+            displayName: "Studio Mac",
+            formFactor: .macStudio,
+            publicKeyFingerprint: fpA,
+            lanEndpoint: lanURL,
+            isOnline: true
+        )
+        let selector = RouteSelector { candidate in
+            RouteProbeResult(candidate: candidate, reachable: true, latencyMs: 5, observedFingerprint: self.fpA)
+        }
+        _ = await selector.selectRoute(for: device)
+        selector.beginHighRiskAction(deviceId: deviceA)
+        selector.beginHighRiskAction(deviceId: deviceA)
+        selector.endHighRiskAction(deviceId: deviceA)
+        let stillLocked = await selector.selectRoute(for: device)
+        XCTAssertEqual(stillLocked?.lockedForHighRisk, true)
+        selector.endHighRiskAction(deviceId: deviceA)
+        let unlocked = await selector.selectRoute(for: device)
+        XCTAssertEqual(unlocked?.lockedForHighRisk, false)
+
+        let directory = DeviceDirectory(initialDevices: [device])
+        let store = AuthorizationStore(keychain: InMemoryKeychainStore())
+        try store.save(
+            DeviceAuthorizationGrant(
+                grantId: "g-skew",
+                deviceId: deviceA,
+                publicKeyFingerprint: fpA,
+                bearerToken: "cicada_tk_skew",
+                scopes: ClientScope.allCases,
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+        )
+        let skewHTTP = StubHTTPPerformer { request in
+            let url = try XCTUnwrap(request.url)
+            let body = #"{"ok":false,"code":"signature_expired","error":"clock skew"}"#.data(using: .utf8)!
+            return (body, HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!)
+        }
+        let control = CicadaControlClient(directory: directory, authorizationStore: store, routeSelector: selector, http: skewHTTP)
+        let res = await control.execute(ControlCommandRequest(deviceId: deviceA, command: "status"))
+        XCTAssertEqual(res, .failure(.clockSkew))
+        XCTAssertEqual(directory.device(for: deviceA)?.isOnline, true)
     }
 }

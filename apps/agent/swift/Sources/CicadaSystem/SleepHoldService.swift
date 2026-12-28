@@ -189,27 +189,39 @@ public final class SleepHoldServiceManager: SleepHoldManaging {
         try runSudo(["/usr/sbin/chown", "root:wheel", RuntimePaths.sleepHoldPlistPath])
         try runSudo(["/bin/chmod", "644", RuntimePaths.sleepHoldPlistPath])
 
-        _ = runner.run("/usr/bin/sudo", args: ["/bin/launchctl", "unload", RuntimePaths.sleepHoldPlistPath], timeoutMs: 5_000)
+        _ = runner.run("/usr/bin/sudo", args: ["/bin/launchctl", "unload", RuntimePaths.sleepHoldPlistPath], timeoutMs: 30_000)
         try runSudo(["/bin/launchctl", "load", RuntimePaths.sleepHoldPlistPath])
+
+        var ready = false
+        for _ in 0 ..< 15 {
+            if (try? client.ping().ok) == true {
+                ready = true
+                break
+            }
+            usleep(200_000)
+        }
+        if !ready {
+            throw CicadaError.command("SleepHold service 已装载但未响应 ping，请检查权限或是否有 SMAppService 实例占用")
+        }
     }
 
     public func uninstall() {
-        _ = runner.run("/usr/bin/sudo", args: ["/bin/launchctl", "unload", RuntimePaths.sleepHoldPlistPath], timeoutMs: 5_000)
-        _ = runner.run("/usr/bin/sudo", args: ["/bin/rm", "-f", RuntimePaths.sleepHoldPlistPath], timeoutMs: 5_000)
+        _ = runner.run("/usr/bin/sudo", args: ["/bin/launchctl", "unload", RuntimePaths.sleepHoldPlistPath], timeoutMs: 30_000)
+        _ = runner.run("/usr/bin/sudo", args: ["/bin/rm", "-f", RuntimePaths.sleepHoldPlistPath, RuntimePaths.systemSleepHoldSocketPath], timeoutMs: 30_000)
         _ = unlink(RuntimePaths.sleepHoldSocketPath)
     }
 
     public func status() -> SleepHoldServiceStatus {
         let response = try? client.status()
         let running = response?.ok == true
+        let resolvedBinary = RuntimePaths.resolveSleepHoldSourceBinaryPath(fileExists: { fm.fileExists(atPath: $0) })
         let installed = running
-            || fm.fileExists(atPath: RuntimePaths.systemSleepHoldSocketPath)
-            || (fm.fileExists(atPath: RuntimePaths.sleepHoldPlistPath) && fm.fileExists(atPath: RuntimePaths.sleepHoldBinaryPath))
+            || (fm.fileExists(atPath: RuntimePaths.sleepHoldPlistPath) && fm.fileExists(atPath: resolvedBinary))
         return SleepHoldServiceStatus(
             installed: installed,
             running: running,
             plistPath: RuntimePaths.sleepHoldPlistPath,
-            binaryPath: RuntimePaths.sleepHoldBinaryPath,
+            binaryPath: resolvedBinary,
             socketPath: RuntimePaths.resolvedSleepHoldSocketPath(fileManager: fm),
             powerStatus: response?.status ?? .unknown,
             activeSessions: response?.activeSessions ?? 0
@@ -234,7 +246,7 @@ public final class SleepHoldServiceManager: SleepHoldManaging {
 
     /// 生成 launchd plist。socket/日志路径与属主取 `context`（发起安装的登录用户），
     /// 不能用 RuntimePaths 静态值——sudo 运行时它们解析到 /var/root。
-    private func sleepHoldPlist(context: SleepHoldInstallContext) -> String {
+    private func sleepHoldPlist(context: SleepHoldInstallContext, binaryPath: String) -> String {
         let uid = context.uid
         let gid = context.gid
         return """
@@ -246,7 +258,7 @@ public final class SleepHoldServiceManager: SleepHoldManaging {
           <string>\(RuntimePaths.sleepHoldLabel)</string>
           <key>ProgramArguments</key>
           <array>
-            <string>\(RuntimePaths.sleepHoldBinaryPath)</string>
+            <string>\(binaryPath)</string>
             <string>--socket</string>
             <string>\(context.socketPath)</string>
             <string>--uid</string>
@@ -286,13 +298,13 @@ public final class SleepHoldServiceManager: SleepHoldManaging {
             chown(context.runDir, context.uid, context.gid)
         }
 
-        let binaryPath = RuntimePaths.sleepHoldBinaryPath
+        let binaryPath = RuntimePaths.resolveSleepHoldSourceBinaryPath(fileExists: { fm.fileExists(atPath: $0) })
         guard fm.fileExists(atPath: binaryPath) else {
-            throw CicadaError.io("SleepHold helper 不存在: \(binaryPath)。请先将 Cicada.app 安装到 /Applications")
+            throw CicadaError.io("SleepHold helper 不存在: \(binaryPath)。请先将 Cicada.app 安装到 /Applications 或先执行构建")
         }
 
         let plistPath = context.runDir + "/com.cicada.sleephold.plist"
-        try sleepHoldPlist(context: context).write(toFile: plistPath, atomically: true, encoding: .utf8)
+        try sleepHoldPlist(context: context, binaryPath: binaryPath).write(toFile: plistPath, atomically: true, encoding: .utf8)
         if getuid() == 0 {
             chown(plistPath, context.uid, context.gid)
         }

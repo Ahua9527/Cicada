@@ -59,6 +59,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private var statusSyncTask: Task<Void, Never>?
     private var alarmPollTimer: Timer?
     private var mutationEpoch: UInt64 = 0
+    private var domainEpochs: [String: UInt64] = [:]
 
     public init(client: CicadaControlClient, pairingManager: PairingManager) {
         self.client = client
@@ -465,6 +466,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             self.reloadFromDirectory()
             self.dispatchCommand(
                 "sentry_unlock",
+                domain: "alarm",
                 isHighRisk: true,
                 onSuccess: { [weak self] in
                     self?.client.directory.update(deviceId: device.deviceId) { $0.sentryAlarming = false }
@@ -583,14 +585,16 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             let previousMode = device.protectionMode
             self.dispatchCommand(
                 "lock",
+                domain: "protection",
                 isHighRisk: true,
                 onSuccess: { [weak self] in
-                    self?.slideToLockView.setPending(false)
                     self?.showingLockConfirmation = false
                     self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .systemLock }
                 },
-                rollback: { [weak self] in
+                onComplete: { [weak self] in
                     self?.slideToLockView.setPending(false)
+                },
+                rollback: { [weak self] in
                     self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = previousMode }
                 }
             )
@@ -883,9 +887,10 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         tile.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             if self.client.directory.activeDevice?.deviceId == device.deviceId {
-                self.openActiveDeviceDetail()
+                self.heroTapped()
             } else {
                 self.showingLockConfirmation = false
+                self.slideToLockView.reset(animated: false)
                 self.client.directory.select(deviceId: device.deviceId)
                 self.reloadFromDirectory()
                 self.syncActiveDeviceStatusSilently()
@@ -903,7 +908,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             $0.leaseMinutes = minutes
             $0.lidCloseGuardEnabled = true
         }
-        dispatchCommand("work_session_start", params: ["lease_minutes": String(minutes)]) { [weak self] in
+        dispatchCommand("work_session_start", params: ["lease_minutes": String(minutes)], domain: "lease") { [weak self] in
             self?.client.directory.update(deviceId: device.deviceId) {
                 $0.leaseMinutes = previousMinutes
                 $0.lidCloseGuardEnabled = previousLidGuard
@@ -928,7 +933,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             }
             if actualMode == .privacyShield {
                 client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .awake }
-                dispatchCommand("privacy_shield_disable") { [weak self] in
+                dispatchCommand("privacy_shield_disable", domain: "protection") { [weak self] in
                     self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = actualMode }
                 }
             } else if actualMode == .systemLock {
@@ -950,7 +955,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 return
             }
             client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .privacyShield }
-            dispatchCommand("privacy_shield_enable", params: ["theme": device.shieldTheme.rawValue], rollback: { [weak self] in
+            dispatchCommand("privacy_shield_enable", params: ["theme": device.shieldTheme.rawValue], domain: "protection", rollback: { [weak self] in
                 self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = actualMode }
             })
         case .systemLock:
@@ -966,33 +971,41 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private func dispatchCommand(
         _ command: String,
         params: [String: String] = [:],
+        domain: String = "default",
         isHighRisk: Bool = false,
         onSuccess: (() -> Void)? = nil,
+        onComplete: (() -> Void)? = nil,
         rollback: (() -> Void)? = nil
     ) {
-        guard let device = client.directory.activeDevice else { return }
+        guard let device = client.directory.activeDevice else {
+            onComplete?()
+            return
+        }
         mutationEpoch &+= 1
-        let commandEpoch = mutationEpoch
-        statusSyncTask?.cancel()
         let targetDeviceId = device.deviceId
+        let domainKey = "\(targetDeviceId)|\(domain)"
+        let nextDomainEpoch = (domainEpochs[domainKey] ?? 0) &+ 1
+        domainEpochs[domainKey] = nextDomainEpoch
+        statusSyncTask?.cancel()
         let request = ControlCommandRequest(deviceId: targetDeviceId, command: command, params: params)
         Task { [weak self] in
             guard let self else { return }
             let result = await self.client.execute(request, isHighRisk: isHighRisk)
             await MainActor.run {
+                onComplete?()
                 let isStillActive = (self.client.directory.activeDevice?.deviceId == targetDeviceId)
-                let isLatestMutation = (self.mutationEpoch == commandEpoch)
+                let isLatestInDomain = (self.domainEpochs[domainKey] == nextDomainEpoch)
                 switch result {
                 case let .success(output):
                     if output.response.ok {
-                        if isLatestMutation {
+                        if isLatestInDomain {
                             onSuccess?()
                         }
                         if isStillActive, let msg = output.response.message, !msg.isEmpty {
                             self.showToast(msg, isError: false)
                         }
                     } else {
-                        if isLatestMutation {
+                        if isLatestInDomain {
                             rollback?()
                         }
                         if isStillActive {
@@ -1000,7 +1013,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                         }
                     }
                 case let .failure(error):
-                    if isLatestMutation {
+                    if isLatestInDomain {
                         rollback?()
                     }
                     if isStillActive {
@@ -1078,13 +1091,20 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         bonjourBrowser = nil
         let sheet = PairingRadarSheetViewController(
             pairingManager: pairingManager,
-            prefilledURI: prefilledURI
-        ) { [weak self] in
-            self?.client.routeSelector.invalidateAllRoutes()
-            self?.startBonjourEndpointRefresher()
-            self?.reloadFromDirectory()
-            self?.syncActiveDeviceStatusSilently()
-        }
+            prefilledURI: prefilledURI,
+            onPaired: { [weak self] in
+                self?.client.routeSelector.invalidateAllRoutes()
+                self?.reloadFromDirectory()
+                self?.syncActiveDeviceStatusSilently()
+            },
+            onDismissed: { [weak self] in
+                guard let self else { return }
+                if self.bonjourBrowser == nil {
+                    self.startBonjourEndpointRefresher()
+                }
+                self.reloadFromDirectory()
+            }
+        )
         presentDetentSheet(sheet)
     }
 

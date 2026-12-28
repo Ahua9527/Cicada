@@ -37,6 +37,7 @@ public struct DaemonControlRequest: Codable {
     public let enrollmentCode: String?
     public let existingToken: String?
     public let holder: String?
+    public let params: [String: String]?
 
     public init(
         action: DaemonControlAction,
@@ -50,7 +51,8 @@ public struct DaemonControlRequest: Codable {
         leaseMinutes: Int? = nil,
         enrollmentCode: String? = nil,
         existingToken: String? = nil,
-        holder: String? = nil
+        holder: String? = nil,
+        params: [String: String]? = nil
     ) {
         self.action = action
         self.name = name
@@ -64,6 +66,7 @@ public struct DaemonControlRequest: Codable {
         self.enrollmentCode = enrollmentCode
         self.existingToken = existingToken
         self.holder = holder
+        self.params = params
     }
 }
 
@@ -184,7 +187,7 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
     }
 
     public func sentryStart() throws -> DaemonControlResponse {
-        try request(DaemonControlRequest(action: .sentryStart))
+        try request(DaemonControlRequest(action: .sentryStart), timeoutOverrideMs: max(timeoutMs, 10_000))
     }
 
     public func sentryStop() throws -> DaemonControlResponse {
@@ -224,11 +227,19 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
     }
 
     public func workSessionStart(leaseMinutes: Int) throws -> DaemonControlResponse {
-        try request(DaemonControlRequest(action: .workSessionStart, leaseMinutes: leaseMinutes))
+        try workSessionStart(leaseMinutes: leaseMinutes, params: nil)
+    }
+
+    public func workSessionStart(leaseMinutes: Int, params: [String: String]?) throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .workSessionStart, leaseMinutes: leaseMinutes, params: params))
     }
 
     public func workSessionStop() throws -> DaemonControlResponse {
-        try request(DaemonControlRequest(action: .workSessionStop))
+        try workSessionStop(params: nil)
+    }
+
+    public func workSessionStop(params: [String: String]?) throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .workSessionStop, params: params))
     }
 
     public func workSessionStatus() throws -> DaemonControlResponse {
@@ -241,7 +252,7 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
         return try request(DaemonControlRequest(action: .relayConfigReload, enrollmentCode: code))
     }
 
-    public func request(_ request: DaemonControlRequest) throws -> DaemonControlResponse {
+    public func request(_ request: DaemonControlRequest, timeoutOverrideMs: Int? = nil) throws -> DaemonControlResponse {
         var payload = try JSONEncoder().encode(request)
         payload.append(0x0A)
 
@@ -251,9 +262,10 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
         }
         defer { close(fd) }
 
+        let effectiveTimeoutMs = timeoutOverrideMs ?? timeoutMs
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var timeout = timeval(tv_sec: Int(timeoutMs / 1000), tv_usec: Int32(timeoutMs % 1000 * 1000))
+        var timeout = timeval(tv_sec: Int(effectiveTimeoutMs / 1000), tv_usec: Int32(effectiveTimeoutMs % 1000 * 1000))
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
@@ -305,6 +317,7 @@ public final class UdsDaemonControlServer {
     private let socketPath: String
     private let queue = DispatchQueue(label: "com.cicada.agent.daemon-control")
     private let clientQueue = DispatchQueue(label: "com.cicada.agent.daemon-control.client", attributes: .concurrent)
+    private let stateLock = NSLock()
     private var fd: Int32 = -1
     private var running = false
 
@@ -340,25 +353,34 @@ public final class UdsDaemonControlServer {
         }
 
         _ = chmod(socketPath, 0o600)
-        fd = socketFd
-        running = true
+        stateLock.withLock {
+            fd = socketFd
+            running = true
+        }
         queue.async { [weak self] in
             self?.acceptLoop(handler: handler)
         }
     }
 
     public func stop() {
-        running = false
-        if fd >= 0 {
-            close(fd)
+        let activeFd: Int32 = stateLock.withLock {
+            running = false
+            let current = fd
             fd = -1
+            return current
+        }
+        if activeFd >= 0 {
+            _ = shutdown(activeFd, SHUT_RDWR)
+            close(activeFd)
         }
         _ = unlink(socketPath)
     }
 
     private func acceptLoop(handler: @escaping (DaemonControlRequest) -> DaemonControlResponse) {
-        while running {
-            let clientFd = accept(fd, nil, nil)
+        while true {
+            let (isRunning, listenFd) = stateLock.withLock { (running, fd) }
+            guard isRunning, listenFd >= 0 else { break }
+            let clientFd = accept(listenFd, nil, nil)
             if clientFd < 0 {
                 continue
             }
@@ -399,8 +421,20 @@ public final class UdsDaemonControlServer {
             return
         }
         data.append(0x0A)
-        data.withUnsafeBytes {
-            _ = send(clientFd, $0.baseAddress, data.count, 0)
+        // 循环 send 写完整个响应，防止 grant_list 超过 AF_UNIX 8KB 写缓冲时被截断。
+        data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var totalSent = 0
+            while totalSent < data.count {
+                let written = send(clientFd, base.advanced(by: totalSent), data.count - totalSent, 0)
+                if written > 0 {
+                    totalSent += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
         }
     }
 }

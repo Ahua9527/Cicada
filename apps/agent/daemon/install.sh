@@ -6,9 +6,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 resolve_cicada_bin() {
   for candidate in \
-    "$HOME/.cicada/bin/cicada" \
     "/Applications/Cicada.app/Contents/Helpers/cicada" \
-    "$ROOT_DIR/swift/.build/release/cicada"; do
+    "$ROOT_DIR/swift/.build/release/cicada" \
+    "$HOME/.cicada/bin/cicada"; do
     if [ -x "$candidate" ]; then
       echo "$candidate"
       return 0
