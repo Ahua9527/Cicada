@@ -177,12 +177,25 @@ final class SentinelIPCServer {
                     response = controller.unlockAlarm()
                 case .privacyShieldEnable:
                     let theme = request.theme.flatMap(PrivacyShieldTheme.init(rawValue:))
-                    AppModel.shared.privacyShield.engage(theme: theme)
+                    let shield = AppModel.shared.privacyShield
+                    shield.engage(theme: theme)
                     let current = controller.statusResponse()
+                    let ready = shield.inputMode == .remote
+                    let message: String
+                    switch shield.inputMode {
+                    case .remote:
+                        message = "隐私幕帘已开启（\(shield.activeTheme.displayName)），本机键鼠已暂停"
+                    case .localOnly(let reason):
+                        message = reason
+                    case .authenticating:
+                        message = "本机正在验证身份，远程操作已暂停"
+                    case .inactive, .suspended:
+                        message = "当前屏幕或登录会话不可用，远程幕帘未就绪"
+                    }
                     response = SentinelCommandResult(
-                        ok: true,
-                        code: nil,
-                        message: "隐私幕帘已开启（\(AppModel.shared.privacyShield.activeTheme.displayName)）",
+                        ok: ready,
+                        code: ready ? nil : "privacy_shield_unavailable",
+                        message: message,
                         status: current.status
                     )
                 case .privacyShieldDisable:

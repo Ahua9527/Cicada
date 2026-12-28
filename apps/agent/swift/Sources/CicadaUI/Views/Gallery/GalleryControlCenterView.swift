@@ -345,10 +345,22 @@ struct GalleryControlCenterView: View {
                 VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s4) {
                     HStack(alignment: .lastTextBaseline) {
                         VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
-                            Text(heroTitle)
-                                .font(CicadaTypography.heroTitle)
-                                .tracking(-0.5)
-                                .foregroundStyle(inkPrimary)
+                            if currentAwayMode == .privacyShield && privacyShield.inputMode == .remote {
+                                Menu {
+                                    Picker("幕帘材质", selection: $privacyShield.activeTheme) {
+                                        ForEach(PrivacyShieldTheme.allCases) { theme in
+                                            Text(theme.displayName).tag(theme)
+                                        }
+                                    }
+                                } label: {
+                                    heroHeading
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .help("切换本机幕帘材质")
+                            } else {
+                                heroHeading
+                            }
                             Text(heroSubtitle)
                                 .font(CicadaTypography.body)
                                 .foregroundStyle(inkSecondary)
@@ -476,7 +488,7 @@ struct GalleryControlCenterView: View {
                             Task { await privacyShield.requestUnlock() }
                         }
                     case .privacyShield:
-                        appModel.privacyShield.engage()
+                        if !privacyShield.isEngaged { privacyShield.toggle() }
                     case .systemLock:
                         showLockConfirmSheet = true
                     }
@@ -1868,6 +1880,13 @@ struct GalleryControlCenterView: View {
         }
     }
 
+    private var heroHeading: some View {
+        Text(heroTitle)
+            .font(CicadaTypography.heroTitle)
+            .tracking(-0.5)
+            .foregroundStyle(inkPrimary)
+    }
+
     private var heroTitle: String {
         switch currentAwayMode {
         case .awake: return "保持常亮"
@@ -1880,7 +1899,7 @@ struct GalleryControlCenterView: View {
         let hostName = Host.current().localizedName ?? hardware.displayName
         switch currentAwayMode {
         case .awake: return "\(hostName) · 到时恢复休眠"
-        case .privacyShield: return "\(hostName) · 屏幕防窥保护中"
+        case .privacyShield: return "\(hostName) · \(privacyShield.inputMode.statusText)"
         case .systemLock: return "\(hostName) · 离席守护已开启"
         }
     }

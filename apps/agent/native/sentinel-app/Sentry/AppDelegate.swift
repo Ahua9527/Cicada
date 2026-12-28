@@ -63,7 +63,10 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         PrivacyShieldWindowController.shared.bind(to: AppModel.shared.privacyShield)
         // ⭐ P4.2 迁移：1s 状态机驱动接线，从旧 ContentView.onAppear 迁到 AppDelegate，
         // 一次性接线、全程生效（与 3s 轮询是两条独立链路：1s 驱动 lock 状态机，3s 拉 IPC 快照）。
-        ViewModel.shared.setTimerCallback { SentinelController.shared.handleTimerTick() }
+        ViewModel.shared.setTimerCallback {
+            PrivacyShieldWindowController.shared.checkSession()
+            SentinelController.shared.handleTimerTick()
+        }
         if !isRunningTests {
             MenuBarStatusItemController.shared.setVisible(showMenuBarIcon)
             // 先拉起本机 IPC 服务再启动轮询，避免首次轮询撞上 socket 尚未监听的启动竞态。

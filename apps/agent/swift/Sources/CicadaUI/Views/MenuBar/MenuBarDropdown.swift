@@ -159,7 +159,7 @@ public struct MenuBarDropdown: View {
             return appModel.sentinels.diagnostic?.message ?? "发现异常活动"
         case .idle:
             if appModel.privacyShield.isEngaged {
-                return "屏幕防窥中"
+                return appModel.privacyShield.inputMode.statusText
             }
             if appModel.localInstrument.isRelayConnected {
                 if let rtt = appModel.localInstrument.relayRttMs {

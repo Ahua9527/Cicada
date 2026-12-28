@@ -21,8 +21,8 @@ public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sen
 
     public var shortSubtitle: String {
         switch self {
-        case .sheerSilk: return "柔光遮挡，左右拖动可临时看桌面"
-        case .flutedGlass: return "竖纹模糊，按住屏幕可局部看桌面"
+        case .sheerSilk: return "柔光遮挡，左右拖动可拉开白纱"
+        case .flutedGlass: return "竖纹折光，按住屏幕可看清窗景"
         case .rainFog: return "水雾遮挡，滑动擦开后会自动复原"
         }
     }
@@ -193,10 +193,35 @@ public struct FogWipePoint: Identifiable, Equatable, Sendable {
     }
 }
 
+/// 幕帘可见并不代表本机输入已被过滤。只有宿主确认过滤器生效后才允许远端操作。
+public enum PrivacyShieldInputMode: Equatable {
+    case inactive
+    case remote
+    case localOnly(String)
+    case authenticating
+    case suspended
+
+    public var allowsLocalControls: Bool {
+        if case .localOnly = self { return true }
+        return false
+    }
+
+    var statusText: String {
+        switch self {
+        case .inactive: return "正在开启幕帘"
+        case .remote: return "本机键鼠已暂停"
+        case .localOnly: return "仅本机遮挡"
+        case .authenticating: return "正在验证身份"
+        case .suspended: return "远程操作已暂停"
+        }
+    }
+}
+
 /// Privacy Shield 全局状态模型（由 AppModel 持有，服务控制仪、菜单栏与全屏幕帘窗口）。
 @MainActor
 public final class PrivacyShieldModel: ObservableObject {
-    @Published public var isEngaged: Bool = false
+    @Published public private(set) var isEngaged: Bool = false
+    @Published public var inputMode: PrivacyShieldInputMode = .inactive
     @Published public var activeTheme: PrivacyShieldTheme = .sheerSilk
     @Published public var isThemeHubOpen: Bool = false
 
@@ -228,6 +253,8 @@ public final class PrivacyShieldModel: ObservableObject {
         clearWipes()
     }
 
+    /// 仅本机按钮可以引导用户前往权限设置。远程命令直接调用 engage。
+    public var onPrepareLocalEngagement: (() -> Bool)?
     /// 宿主挂载钩子：开启/关闭全屏无边框窗口。
     public var onEngageChanged: ((Bool) -> Void)?
     /// 宿主挂载钩子：Touch ID / 系统认证（返回 true 即解除幕帘）。
@@ -236,6 +263,7 @@ public final class PrivacyShieldModel: ObservableObject {
     public var onEscalateToSystemLock: (() -> Void)?
 
     private var healTask: Task<Void, Never>?
+    private var unlockID: UUID?
     private let autoHealNanoseconds: UInt64
 
     public init(autoHealNanoseconds: UInt64 = 4_200_000_000, maxFailedUnlocksBeforeEscalation: Int = 3) {
@@ -248,6 +276,10 @@ public final class PrivacyShieldModel: ObservableObject {
         if let theme {
             activeTheme = theme
         }
+        if isEngaged {
+            onEngageChanged?(true)
+            return
+        }
         authErrorMessage = nil
         failedUnlockAttempts = 0
         isThemeHubOpen = false
@@ -257,6 +289,8 @@ public final class PrivacyShieldModel: ObservableObject {
 
     /// 解除 Privacy Shield。
     public func disengage() {
+        cancelUnlock()
+        inputMode = .inactive
         if environment.scene == .live { selectScene(.clock) }
         healTask?.cancel()
         healTask = nil
@@ -271,7 +305,7 @@ public final class PrivacyShieldModel: ObservableObject {
     public func toggle() {
         if isEngaged {
             Task { await requestUnlock() }
-        } else {
+        } else if onPrepareLocalEngagement?() != false {
             engage()
         }
     }
@@ -296,17 +330,27 @@ public final class PrivacyShieldModel: ObservableObject {
 
     /// 通过宿主 Touch ID / 密码鉴权后解除幕帘；连续失败达阈值时自动升级真实系统锁屏。
     public func requestUnlock() async {
+        guard isEngaged, unlockID == nil, inputMode != .suspended else { return }
         authErrorMessage = nil
         guard let authenticate = onAuthenticateUnlock else {
             authErrorMessage = "无法验证身份，请直接锁屏"
             return
         }
+        let id = UUID()
+        unlockID = id
         let ok = await authenticate()
+        guard unlockID == id, isEngaged else { return }
+        unlockID = nil
         if ok {
             completeAuthenticatedUnlock()
         } else {
             recordFailedUnlockAttempt()
         }
+    }
+
+    /// 关闭、切换登录会话或取消系统验证后，不再接受旧回调。
+    public func cancelUnlock() {
+        unlockID = nil
     }
 
     /// 记录一次指尖擦雾点并重置自动复雾计时器。

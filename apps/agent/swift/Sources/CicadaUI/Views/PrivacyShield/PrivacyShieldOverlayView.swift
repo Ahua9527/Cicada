@@ -3,30 +3,7 @@ import LocalAuthentication
 import LocalAuthenticationEmbeddedUI
 import SwiftUI
 
-/// 原生 macOS 窗口背后光学模糊材质桥接（`NSVisualEffectView.BlendingMode.behindWindow`），
-/// 让底层真实桌面与运行中的窗口透过半透明幕帘产生光学模糊，同时保持 WindowServer 持续活跃。
-struct BehindWindowBlurView: NSViewRepresentable {
-    var material: NSVisualEffectView.Material
-    var appearance: NSAppearance.Name?
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.blendingMode = .behindWindow
-        view.state = .active
-        view.material = material
-        if let appearance {
-            view.appearance = NSAppearance(named: appearance)
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.appearance = appearance.flatMap { NSAppearance(named: $0) }
-    }
-}
-
-/// 全屏透明光学隐私幕帘：底层直接透出真实窗口，天光与天气全自动随定位/时钟演进。
+/// 实体屏始终以不透明窗景打底，所有材质和交互只作用于幕帘自身。
 public struct PrivacyShieldOverlayView: View {
     @ObservedObject public var model: PrivacyShieldModel
     public let enablePassiveTouchID: Bool
@@ -51,8 +28,10 @@ public struct PrivacyShieldOverlayView: View {
             ZStack {
                 PrivacyShieldSurface(model: model, isDark: isDark, peekFraction: $peekFraction, loupeNormPoint: $loupeNormPoint,
                                      recondenseNonce: recondenseNonce, bottomInset: 88)
+                    .allowsHitTesting(model.inputMode.allowsLocalControls)
                 if let weather = model.environment.currentWeather(at: timeline.date) {
                     WeatherCredit(weather: weather, shield: model, isDark: isDark)
+                        .allowsHitTesting(model.inputMode.allowsLocalControls)
                         .padding(DesignMetrics.Spacing.s6)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 }
@@ -93,6 +72,16 @@ public struct PrivacyShieldOverlayView: View {
                             .shadow(color: .black.opacity(isDark ? 0.34 : 0.08), radius: 12, y: 4)
                         }
 
+                        if case let .localOnly(reason) = model.inputMode {
+                            Text(reason)
+                                .font(CicadaTypography.bodyStrong)
+                                .foregroundStyle(isDark ? Color.white : Color.black)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(glassBackground(isDark: isDark))
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
                         if let err = model.authErrorMessage {
                             Text(err)
                                 .font(CicadaTypography.caption)
@@ -109,95 +98,116 @@ public struct PrivacyShieldOverlayView: View {
                     .allowsHitTesting(false)
                 }
 
-                // ========== LAYER 3：底部居中 Touch ID 无感直解胶囊（保留 LAAuthenticationView 被动传感常驻） ==========
-                let showUnlockPill = !model.isThemeHubOpen && peekFraction < 0.08 && loupeNormPoint == nil
-                VStack {
-                    Spacer()
-                    Button {
-                        guard !isUnlocking else { return }
-                        isUnlocking = true
-                        Task {
-                            await model.requestUnlock()
-                            isUnlocking = false
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            if enablePassiveTouchID {
-                                EmbeddedPassiveTouchIDView(
-                                    isEnabled: model.isEngaged,
-                                    isPaused: isUnlocking,
-                                    onArmedChanged: { armed in
-                                        passiveTouchIDArmed = armed
-                                    },
-                                    onAuthenticated: {
-                                        model.completeAuthenticatedUnlock()
-                                    },
-                                    onFailedAttempt: {
-                                        model.recordFailedUnlockAttempt(reason: "指纹未匹配")
-                                    },
-                                    onBiometryLockedOut: {
-                                        passiveTouchIDArmed = false
-                                        model.authErrorMessage = "指纹已锁定，轻点此处输入密码"
-                                    }
-                                )
-                                .frame(width: passiveTouchIDArmed ? 24 : 0, height: 24)
-                                .opacity(passiveTouchIDArmed ? 1 : 0)
-                            }
-                            if !passiveTouchIDArmed {
-                                Image(systemName: "touchid")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                            }
-                            Text(unlockCapsuleText)
-                                .font(.system(size: 13, weight: .medium))
-                        }
-                        .foregroundStyle(isDark ? .white : Color(white: 0.06))
-                        .padding(.horizontal, 20)
-                        .frame(height: 46)
-                        .background(glassBackground(isDark: isDark))
-                        .clipShape(Capsule())
-                        .overlay(glassBorder(isDark: isDark, shape: Capsule()))
-                        .shadow(color: .black.opacity(isDark ? 0.45 : 0.14), radius: 22, y: 10)
-                    }
-                    .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
+                if model.inputMode.allowsLocalControls {
+                    localControls(isDark: isDark)
+                } else if model.inputMode == .remote || model.inputMode == .authenticating {
+                    Label(
+                        model.inputMode == .remote ? "本机键鼠已暂停 · 按 Esc 验证身份" : "正在验证机主身份…",
+                        systemImage: model.inputMode == .remote ? "lock.fill" : "touchid"
+                    )
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(isDark ? Color.white : Color.black)
+                    .padding(.horizontal, 20)
+                    .frame(height: 46)
+                    .background(glassBackground(isDark: isDark))
+                    .clipShape(Capsule())
+                    .overlay(glassBorder(isDark: isDark, shape: Capsule()))
                     .padding(.bottom, 30)
-                }
-                .opacity(showUnlockPill ? 1 : 0)
-                .allowsHitTesting(showUnlockPill)
-                .animation(.easeOut(duration: 0.18), value: showUnlockPill)
-
-                // ========== LAYER 4：内置 Cut-Crystal 液态玻璃「主题中心」 ==========
-                if model.isThemeHubOpen {
-                    Color.black.opacity(0.001)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                                model.isThemeHubOpen = false
-                            }
-                        }
-
-                    VStack {
-                        Spacer()
-                        PrivacyShieldThemeHubView(model: model, isDark: isDark)
-                            .padding(.bottom, 76)
-                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
-                    }
-                }
-
-                // ========== LAYER 5：左右下角极简纯图标液态玻璃圆钮（零文字，无 4 框框） ==========
-                VStack {
-                    Spacer()
-                    HStack {
-                        bottomLeftThemeOrb(isDark: isDark)
-                        Spacer()
-                        bottomRightActionOrbs(isDark: isDark)
-                    }
-                    .padding(.horizontal, 26)
-                    .padding(.bottom, 22)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
+        }
+    }
+
+    @ViewBuilder
+    private func localControls(isDark: Bool) -> some View {
+        // ========== LAYER 3：底部居中 Touch ID 无感直解胶囊（保留 LAAuthenticationView 被动传感常驻） ==========
+        let showUnlockPill = !model.isThemeHubOpen && peekFraction < 0.08 && loupeNormPoint == nil
+        VStack {
+            Spacer()
+            Button {
+                guard !isUnlocking else { return }
+                isUnlocking = true
+                Task {
+                    await model.requestUnlock()
+                    isUnlocking = false
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    if enablePassiveTouchID {
+                        EmbeddedPassiveTouchIDView(
+                            isEnabled: model.isEngaged,
+                            isPaused: isUnlocking,
+                            onArmedChanged: { armed in
+                                passiveTouchIDArmed = armed
+                            },
+                            onAuthenticated: {
+                                model.completeAuthenticatedUnlock()
+                            },
+                            onFailedAttempt: {
+                                model.recordFailedUnlockAttempt(reason: "指纹未匹配")
+                            },
+                            onBiometryLockedOut: {
+                                passiveTouchIDArmed = false
+                                model.authErrorMessage = "指纹已锁定，轻点此处输入密码"
+                            }
+                        )
+                        .frame(width: passiveTouchIDArmed ? 24 : 0, height: 24)
+                        .opacity(passiveTouchIDArmed ? 1 : 0)
+                    }
+                    if !passiveTouchIDArmed {
+                        Image(systemName: "touchid")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                    }
+                    Text(unlockCapsuleText)
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .foregroundStyle(isDark ? .white : Color(white: 0.06))
+                .padding(.horizontal, 20)
+                .frame(height: 46)
+                .background(glassBackground(isDark: isDark))
+                .clipShape(Capsule())
+                .overlay(glassBorder(isDark: isDark, shape: Capsule()))
+                .shadow(color: .black.opacity(isDark ? 0.45 : 0.14), radius: 22, y: 10)
+            }
+            .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
+            .padding(.bottom, 30)
+        }
+        .opacity(showUnlockPill ? 1 : 0)
+        .allowsHitTesting(showUnlockPill)
+        .animation(.easeOut(duration: 0.18), value: showUnlockPill)
+
+        // ========== LAYER 4：内置 Cut-Crystal 液态玻璃「主题中心」 ==========
+        if model.isThemeHubOpen {
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                        model.isThemeHubOpen = false
+                    }
+                }
+
+            VStack {
+                Spacer()
+                PrivacyShieldThemeHubView(model: model, isDark: isDark)
+                    .padding(.bottom, 76)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+
+        // ========== LAYER 5：左右下角极简纯图标液态玻璃圆钮（零文字，无 4 框框） ==========
+        VStack {
+            Spacer()
+            HStack {
+                bottomLeftThemeOrb(isDark: isDark)
+                Spacer()
+                bottomRightActionOrbs(isDark: isDark)
+            }
+            .padding(.horizontal, 26)
+            .padding(.bottom, 22)
         }
     }
 
@@ -208,7 +218,7 @@ public struct PrivacyShieldOverlayView: View {
         if passiveTouchIDArmed {
             return "轻触指纹解锁，或点此输密码"
         }
-        return model.activeTheme.unlockPrompt
+        return "验证身份以解除幕帘"
     }
 
     // MARK: - Bottom Corner Icon-Only Liquid Glass Orbs (42×42)
@@ -310,7 +320,7 @@ public struct PrivacyShieldOverlayView: View {
         case .flutedGlass:
             return "长虹玻璃 · 屏幕防窥中"
         case .rainFog:
-            return model.wipePoints.isEmpty ? "擦雾雨窗 · 滑动可临时看桌面" : "即将自动恢复水雾"
+            return model.wipePoints.isEmpty ? "擦雾雨窗 · 雨雾微光" : "即将自动恢复水雾"
         }
     }
 
@@ -341,7 +351,7 @@ public struct PrivacyShieldOverlayView: View {
     }
 }
 
-/// 窗口背后光学模糊 + 全自动 Metal 物理覆层（底层直接透出用户真实窗口）。
+/// 不透明底色在 Metal 首帧到达前和暂时不可用时也能遮住桌面。
 struct PrivacyShieldSurface: View {
     @ObservedObject var model: PrivacyShieldModel
     let isDark: Bool
@@ -358,43 +368,12 @@ struct PrivacyShieldSurface: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                // 底层原生 macOS 窗口背后光学模糊（在白纱拉开、长虹 0V 透视镜、雨窗擦开处同步挖空通透，直接露出真实桌面窗口）
-                BehindWindowBlurView(
-                    material: isDark ? .hudWindow : .underWindowBackground,
-                    appearance: isDark ? .darkAqua : .aqua
+                LinearGradient(
+                    colors: isDark
+                        ? [Color(red: 0.10, green: 0.15, blue: 0.24), Color(red: 0.23, green: 0.30, blue: 0.38)]
+                        : [Color(red: 0.75, green: 0.84, blue: 0.94), Color(red: 0.99, green: 0.91, blue: 0.80)],
+                    startPoint: .top, endPoint: .bottom
                 )
-                .mask {
-                    ZStack {
-                        Rectangle().fill(.white)
-                        if model.activeTheme == .sheerSilk && peekFraction > 0.01 {
-                            let gapW = geo.size.width * peekFraction * 0.92
-                            Rectangle()
-                                .fill(.black)
-                                .frame(width: gapW, height: geo.size.height)
-                                .blur(radius: 12)
-                                .blendMode(.destinationOut)
-                        } else if model.activeTheme == .flutedGlass, let pt = loupeNormPoint {
-                            let diameter = geo.size.height * 0.23
-                            Circle()
-                                .fill(.black)
-                                .frame(width: diameter, height: diameter)
-                                .blur(radius: 10)
-                                .position(x: pt.x * geo.size.width, y: pt.y * geo.size.height)
-                                .blendMode(.destinationOut)
-                        } else if model.activeTheme == .rainFog {
-                            ForEach(model.wipePoints) { pt in
-                                Circle()
-                                    .fill(.black)
-                                    .frame(width: pt.radius * 2, height: pt.radius * 2)
-                                    .blur(radius: 18)
-                                    .position(x: pt.x * geo.size.width, y: pt.y * geo.size.height)
-                                    .blendMode(.destinationOut)
-                            }
-                        }
-                    }
-                    .compositingGroup()
-                }
-                .allowsHitTesting(false)
 
                 MetalPrivacyShieldView(
                     activeTheme: model.activeTheme,
@@ -407,10 +386,11 @@ struct PrivacyShieldSurface: View {
                     wipeSegment: wipeSegment,
                     recondenseNonce: recondenseNonce
                 )
+                .frame(width: geo.size.width, height: geo.size.height)
                 .allowsHitTesting(false)
 
                 // 全屏物理交互热区（避开底部 88pt 图标圆钮与 Touch ID 胶囊）
-                if !model.isThemeHubOpen {
+                if model.inputMode.allowsLocalControls && !model.isThemeHubOpen {
                     Color.clear
                         .contentShape(Rectangle())
                         .padding(.bottom, bottomInset)
