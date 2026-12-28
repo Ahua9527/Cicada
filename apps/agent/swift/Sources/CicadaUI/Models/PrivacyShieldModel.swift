@@ -193,6 +193,30 @@ public struct FogWipePoint: Identifiable, Equatable, Sendable {
     }
 }
 
+/// 幕帘可见并不代表本机输入已被过滤。只有宿主确认过滤器生效后才允许远端操作。
+public enum PrivacyShieldInputMode: Equatable, Sendable {
+    case inactive
+    case remote
+    case localOnly(String)
+    case authenticating
+    case suspended
+
+    public var allowsLocalControls: Bool {
+        if case .localOnly = self { return true }
+        return false
+    }
+
+    var statusText: String {
+        switch self {
+        case .inactive: return "正在开启幕帘"
+        case .remote: return "本机键鼠已暂停"
+        case .localOnly: return "仅本机遮挡"
+        case .authenticating: return "正在验证身份"
+        case .suspended: return "远程操作已暂停"
+        }
+    }
+}
+
 /// 隐私幕帘身份验证结果：区分认证成功、用户主动取消与真实认证失败。
 public enum PrivacyShieldAuthOutcome: Equatable, Sendable {
     case authenticated
@@ -203,7 +227,8 @@ public enum PrivacyShieldAuthOutcome: Equatable, Sendable {
 /// Privacy Shield 全局状态模型（由 AppModel 持有，服务控制仪、菜单栏与全屏幕帘窗口）。
 @MainActor
 public final class PrivacyShieldModel: ObservableObject {
-    @Published public var isEngaged: Bool = false
+    @Published public private(set) var isEngaged: Bool = false
+    @Published public var inputMode: PrivacyShieldInputMode = .inactive
     @Published public var activeTheme: PrivacyShieldTheme = .sheerSilk
     @Published public var isThemeHubOpen: Bool = false
 
@@ -237,6 +262,8 @@ public final class PrivacyShieldModel: ObservableObject {
         clearWipes()
     }
 
+    /// 仅本机按钮可以引导用户前往权限设置。远程命令直接调用 engage。
+    public var onPrepareLocalEngagement: (() -> Bool)?
     /// 宿主挂载钩子：开启/关闭全屏无边框窗口。
     public var onEngageChanged: ((Bool) -> Void)?
     /// 宿主挂载钩子：带细粒度结果的 Touch ID / 系统认证（优先于 `onAuthenticateUnlock`，取消不计入失败次数）。
@@ -247,6 +274,7 @@ public final class PrivacyShieldModel: ObservableObject {
     public var onEscalateToSystemLock: (() -> Void)?
 
     private var healTask: Task<Void, Never>?
+    private var unlockID: UUID?
     private let autoHealNanoseconds: UInt64
 
     public init(autoHealNanoseconds: UInt64 = 4_200_000_000, maxFailedUnlocksBeforeEscalation: Int = 3) {
@@ -259,6 +287,10 @@ public final class PrivacyShieldModel: ObservableObject {
         if let theme {
             activeTheme = theme
         }
+        if isEngaged {
+            onEngageChanged?(true)
+            return
+        }
         authErrorMessage = nil
         failedUnlockAttempts = 0
         isThemeHubOpen = false
@@ -268,6 +300,8 @@ public final class PrivacyShieldModel: ObservableObject {
 
     /// 解除 Privacy Shield（停止后台天气轮询但保留未过期的实况缓存，避免每次重新开启重复请求定位与 WeatherKit）。
     public func disengage() {
+        cancelUnlock()
+        inputMode = .inactive
         if environment.scene == .live {
             onStopWeather?()
         }
@@ -284,7 +318,7 @@ public final class PrivacyShieldModel: ObservableObject {
     public func toggle() {
         if isEngaged {
             Task { await requestUnlock() }
-        } else {
+        } else if onPrepareLocalEngagement?() != false {
             engage()
         }
     }
@@ -309,13 +343,22 @@ public final class PrivacyShieldModel: ObservableObject {
 
     /// 通过宿主 Touch ID / 密码鉴权后解除幕帘；主动取消不计入失败次数，仅真实失败达阈值时自动升级真实系统锁屏。
     public func requestUnlock() async {
-        guard !isUnlocking else { return }
+        guard isEngaged, !isUnlocking, unlockID == nil, inputMode != .suspended else { return }
         isUnlocking = true
-        defer { isUnlocking = false }
+        let id = UUID()
+        unlockID = id
+        defer {
+            if unlockID == id {
+                unlockID = nil
+            }
+            isUnlocking = false
+        }
 
         authErrorMessage = nil
         if let authenticateOutcome = onAuthenticateUnlockOutcome {
-            switch await authenticateOutcome() {
+            let outcome = await authenticateOutcome()
+            guard unlockID == id, isEngaged else { return }
+            switch outcome {
             case .authenticated:
                 completeAuthenticatedUnlock()
             case .cancelled:
@@ -330,11 +373,17 @@ public final class PrivacyShieldModel: ObservableObject {
             return
         }
         let ok = await authenticate()
+        guard unlockID == id, isEngaged else { return }
         if ok {
             completeAuthenticatedUnlock()
         } else {
             recordFailedUnlockAttempt()
         }
+    }
+
+    /// 关闭、切换登录会话或取消系统验证后，不再接受旧回调。
+    public func cancelUnlock() {
+        unlockID = nil
     }
 
     /// 记录一次指尖擦雾点并重置自动复雾计时器。

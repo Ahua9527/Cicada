@@ -63,6 +63,21 @@ final class PrivacyShieldTests: XCTestCase {
         XCTAssertNil(model.authErrorMessage)
     }
 
+    func testOldAuthenticationCannotUnlockANewShield() async {
+        let model = PrivacyShieldModel()
+        model.engage()
+        model.onAuthenticateUnlock = {
+            model.disengage()
+            model.engage(theme: .rainFog)
+            return true
+        }
+        await model.requestUnlock()
+        XCTAssertTrue(model.isEngaged)
+        XCTAssertEqual(model.activeTheme, .rainFog)
+        XCTAssertEqual(model.failedUnlockAttempts, 0)
+        model.onAuthenticateUnlock = nil
+    }
+
     func testFailedUnlocksAutoEscalateToSystemLock() async {
         let model = PrivacyShieldModel(maxFailedUnlocksBeforeEscalation: 3)
         var escalated = false
