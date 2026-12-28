@@ -104,8 +104,9 @@ describe('MCP Gateway Integration Tests', () => {
       },
       validToken
     );
-    expect(missingDevice.status).toBe(400);
+    expect(missingDevice.status).toBe(200);
     const missingBody = (await missingDevice.json()) as any;
+    expect(missingBody.error.code).toBe(-32602);
     expect(missingBody.error.data.code).toBe('invalid_device_id');
   });
 
@@ -122,8 +123,9 @@ describe('MCP Gateway Integration Tests', () => {
       },
       validToken
     );
-    expect(unknownTool.status).toBe(400);
+    expect(unknownTool.status).toBe(200);
     const unknownBody = (await unknownTool.json()) as any;
+    expect(unknownBody.error.code).toBe(-32602);
     expect(unknownBody.error.data.code).toBe('tool_not_allowed');
 
     const badTheme = await postMcp(
@@ -139,8 +141,9 @@ describe('MCP Gateway Integration Tests', () => {
       },
       validToken
     );
-    expect(badTheme.status).toBe(400);
+    expect(badTheme.status).toBe(200);
     const badThemeBody = (await badTheme.json()) as any;
+    expect(badThemeBody.error.code).toBe(-32602);
     expect(badThemeBody.error.data.code).toBe('invalid_theme');
   });
 

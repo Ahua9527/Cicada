@@ -36,6 +36,8 @@ public protocol DaemonControlClienting {
     func sentryStatus() throws -> DaemonControlResponse
     func sentryUnlock() throws -> DaemonControlResponse
     func relayConfigReload(enrollmentCode: String?) throws -> DaemonControlResponse
+    func workSessionStart(leaseMinutes: Int?) throws -> DaemonControlResponse
+    func workSessionStop() throws -> DaemonControlResponse
 }
 
 public extension DaemonControlClienting {
@@ -45,6 +47,14 @@ public extension DaemonControlClienting {
 
     func relayConfigReload(enrollmentCode: String?) throws -> DaemonControlResponse {
         DaemonControlResponse(ok: true)
+    }
+
+    func workSessionStart(leaseMinutes: Int?) throws -> DaemonControlResponse {
+        try powerAssertionStart()
+    }
+
+    func workSessionStop() throws -> DaemonControlResponse {
+        try powerAssertionStop()
     }
 }
 
@@ -414,9 +424,13 @@ public final class CicadaCLI {
 
         if command == RemoteCommand.workSessionStart.rawValue || command == RemoteCommand.workSessionStop.rawValue {
             do {
-                let response = command == RemoteCommand.workSessionStart.rawValue
-                    ? try daemonControlClient.powerAssertionStart()
-                    : try daemonControlClient.powerAssertionStop()
+                let response: DaemonControlResponse
+                if command == RemoteCommand.workSessionStart.rawValue {
+                    let leaseMinutes = params["lease_minutes"].flatMap { Int($0) }
+                    response = try daemonControlClient.workSessionStart(leaseMinutes: leaseMinutes)
+                } else {
+                    response = try daemonControlClient.workSessionStop()
+                }
                 let result = response.commandResult ?? CommandExecutionResult(
                     success: response.ok,
                     message: response.error ?? (response.ok ? "daemon 操作成功" : "daemon 操作失败")
@@ -524,6 +538,7 @@ public final class CicadaCLI {
                     return .failure("用法: cicada advanced config set <key> <value>")
                 }
                 try configStore.set(key: args[1], value: args[2])
+                _ = try? daemonControlClient.relayConfigReload(enrollmentCode: nil)
                 return .success("配置已更新: \(args[1])")
             case "validate":
                 _ = try configStore.load()

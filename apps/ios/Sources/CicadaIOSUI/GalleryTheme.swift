@@ -475,10 +475,13 @@ public final class GallerySegmentedControl: UIControl, UIGestureRecognizerDelega
             config.titleLineBreakMode = .byTruncatingTail
             config.background.backgroundColor = .clear
 
-            let button = UIButton(configuration: config)
+            let button = AccessibleSegmentButton(configuration: config)
             button.tag = index
             button.isUserInteractionEnabled = false
             button.accessibilityLabel = item.title
+            button.onActivate = { [weak self] in
+                self?.selectSegmentFromAccessibility(index)
+            }
             button.configurationUpdateHandler = { btn in
                 var updated = btn.configuration ?? UIButton.Configuration.plain()
                 updated.background.backgroundColor = .clear
@@ -583,6 +586,15 @@ public final class GallerySegmentedControl: UIControl, UIGestureRecognizerDelega
         let x = gesture.location(in: self).x
         let index = segmentIndex(forX: x)
         guard index != selectedSegmentIndex else { return }
+        commitSegmentSelection(index)
+    }
+
+    private func selectSegmentFromAccessibility(_ index: Int) {
+        guard index >= 0, index < items.count, index != selectedSegmentIndex else { return }
+        commitSegmentSelection(index)
+    }
+
+    private func commitSegmentSelection(_ index: Int) {
         selectionFeedback.selectionChanged()
         selectedSegmentIndex = index
         // 点选切档时叠加瞬时速度弹性拉伸，落位回弹定焦
@@ -980,6 +992,24 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         false
     }
 
+    private var preDragMinutes: Int?
+
+    public override func accessibilityIncrement() {
+        let next = min(maximumMinutes, minutes + stepMinutes)
+        guard next != minutes else { return }
+        setMinutes(next, animated: true)
+        onValueChanged?(next)
+        onValueCommitted?(next)
+    }
+
+    public override func accessibilityDecrement() {
+        let next = max(minimumMinutes, minutes - stepMinutes)
+        guard next != minutes else { return }
+        setMinutes(next, animated: true)
+        onValueChanged?(next)
+        onValueCommitted?(next)
+    }
+
     @objc private func handleSliderTap(_ gesture: UITapGestureRecognizer) {
         updateForLocationX(gesture.location(in: self).x)
         commitHaptic.impactOccurred()
@@ -989,6 +1019,7 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
     @objc private func handleSliderPan(_ gesture: UIPanGestureRecognizer) {
         switch gesture.state {
         case .began:
+            preDragMinutes = minutes
             haptic.prepare()
             UIView.animate(withDuration: 0.16, delay: 0, usingSpringWithDamping: 0.74, initialSpringVelocity: 0.4) {
                 self.transform = CGAffineTransform(scaleX: 1.008, y: 0.972)
@@ -999,7 +1030,11 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         case .ended, .cancelled, .failed:
             if gesture.state == .ended {
                 updateForLocationX(gesture.location(in: self).x)
+            } else if let original = preDragMinutes, original != minutes {
+                setMinutes(original, animated: true)
+                onValueChanged?(original)
             }
+            preDragMinutes = nil
             UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.68, initialSpringVelocity: 0.5) {
                 self.transform = .identity
             }
@@ -1251,6 +1286,11 @@ public final class CicadaFluidToggleView: UIControl, UIGestureRecognizerDelegate
         return true
     }
 
+    public override func accessibilityActivate() -> Bool {
+        handleTap()
+        return true
+    }
+
     @objc private func handleTap() {
         let next = !isOn
         isOn = next
@@ -1294,6 +1334,15 @@ public final class CicadaFluidToggleView: UIControl, UIGestureRecognizerDelegate
         default:
             break
         }
+    }
+}
+
+private final class AccessibleSegmentButton: UIButton {
+    var onActivate: (() -> Void)?
+
+    override func accessibilityActivate() -> Bool {
+        onActivate?()
+        return true
     }
 }
 

@@ -12,6 +12,8 @@ public final class MacOSCommandGateway {
     private let passiveSentinelClient: any SentinelControlClienting
     private let localPolicyStore: LocalPolicyStore
     public let workSessionManager: WorkSessionManager
+    private let holdLock = NSLock()
+    private var explicitPowerHoldActive = false
 
     public convenience init() {
         self.init(
@@ -110,6 +112,31 @@ public final class MacOSCommandGateway {
         case let .failure(error):
             return CommandExecutionResult(success: false, message: error.message)
         }
+    }
+
+    /// 独立电源防休眠租约（供离席守护 10s 心跳与本机常亮开关使用，绝不覆写或中止用户的限时工作会话）。
+    public func acquirePowerHold() -> CommandExecutionResult {
+        let result = startNoSleepHold()
+        if result.success {
+            holdLock.withLock { explicitPowerHoldActive = true }
+        }
+        return result
+    }
+
+    /// 释放独立电源防休眠租约；若当前仍有用户限时工作会话在运行，保留防休眠直至工作会话结束。
+    public func releasePowerHold() -> CommandExecutionResult {
+        holdLock.withLock { explicitPowerHoldActive = false }
+        if workSessionManager.currentSnapshot() != nil {
+            return CommandExecutionResult(
+                success: true,
+                message: "独立电源断言已释放，工作会话仍在运行中",
+                data: [
+                    "no_sleep_state": powerController.noSleepAssertionActive ? "active" : "not_running",
+                    "sleep_hold_state": sleepHoldLeaseController.isActive ? "active" : "not_running",
+                ]
+            )
+        }
+        return stopNoSleepHold()
     }
 
     private func startNoSleepHold() -> CommandExecutionResult {
@@ -246,7 +273,10 @@ public final class MacOSCommandGateway {
             autoLockOnExpiry: autoLock
         ) { [weak self] shouldLock in
             guard let self else { return }
-            _ = self.stopNoSleepHold()
+            let keepPowerHold = self.holdLock.withLock { self.explicitPowerHoldActive }
+            if !keepPowerHold {
+                _ = self.stopNoSleepHold()
+            }
             let shieldActive = (try? self.passiveSentinelClient.request(SentinelControlRequest(action: .status)))?.status?.privacyShieldActive == true
             // 安全顺序：若隐私幕帘处于开启态或策略开启了到期锁屏，必须先锁屏再撤幕帘，严禁撤幕帘暴露未锁屏桌面。
             if shouldLock || shieldActive {
@@ -287,12 +317,19 @@ public final class MacOSCommandGateway {
     private func stopWorkSession(params: [String: Any]) -> CommandExecutionResult {
         let disableShield = Self.boolParam(params, key: "disable_privacy_shield") ?? true
         workSessionManager.stop()
+        holdLock.withLock { explicitPowerHoldActive = false }
         let stopResult = stopNoSleepHold()
         var data = stopResult.data ?? [:]
         data["lease_remaining_sec"] = "0"
         if disableShield {
-            let shieldResult = disablePrivacyShield()
-            data["privacy_shield"] = shieldResult.success ? "inactive" : "unavailable"
+            // 先用被动客户端检查：若 Cicada.app 未运行或幕帘未开启，绝不静默冷启动桌面应用。
+            let shieldActive = (try? passiveSentinelClient.request(SentinelControlRequest(action: .status)))?.status?.privacyShieldActive == true
+            if shieldActive {
+                let shieldResult = disablePrivacyShield()
+                data["privacy_shield"] = shieldResult.success ? "inactive" : "unavailable"
+            } else {
+                data["privacy_shield"] = "inactive"
+            }
         }
         return CommandExecutionResult(
             success: stopResult.success,

@@ -202,6 +202,7 @@ public final class LocalInstrumentModel: ObservableObject {
         let activePairingCode: String?
         let hasActiveChallenge: Bool
         let activeLeaseRemainingSeconds: Int?
+        let noSleepActive: Bool?
         let daemonReachable: Bool
     }
 
@@ -254,6 +255,7 @@ public final class LocalInstrumentModel: ObservableObject {
             var activeCode: String?
             var hasChallenge = false
             var remainingSec: Int?
+            var noSleepActive: Bool?
             var responded = false
 
             if let daemonClient {
@@ -292,6 +294,9 @@ public final class LocalInstrumentModel: ObservableObject {
                 if let wsResp = try? daemonClient.workSessionStatus(), wsResp.ok {
                     responded = true
                     remainingSec = max(0, wsResp.workSessionRemainingSeconds ?? 0)
+                    if let rawNoSleep = wsResp.commandResult?.data?["no_sleep_active"] {
+                        noSleepActive = (rawNoSleep == "true")
+                    }
                 }
             } else {
                 if let policyStore {
@@ -314,6 +319,7 @@ public final class LocalInstrumentModel: ObservableObject {
                 activePairingCode: activeCode,
                 hasActiveChallenge: responded && hasChallenge,
                 activeLeaseRemainingSeconds: remainingSec,
+                noSleepActive: noSleepActive,
                 daemonReachable: responded
             )
         }.value
@@ -350,9 +356,11 @@ public final class LocalInstrumentModel: ObservableObject {
             hasActiveDaemonChallenge = snapshot.hasActiveChallenge
             if let remaining = snapshot.activeLeaseRemainingSeconds {
                 activeLeaseRemainingSeconds = remaining
-                if remaining > 0 {
-                    nativePowerAssertionActive = true
-                }
+            }
+            if let liveNoSleep = snapshot.noSleepActive {
+                nativePowerAssertionActive = liveNoSleep
+            } else if let remaining = snapshot.activeLeaseRemainingSeconds {
+                nativePowerAssertionActive = remaining > 0
             }
         }
     }
@@ -401,13 +409,22 @@ public final class LocalInstrumentModel: ObservableObject {
         return String(format: "%02d:%02d", totalMinutes / 60, totalMinutes % 60)
     }
 
+    /// 首页主时钟读数：工作会话运行中优先显示真实剩余倒计时，否则显示滑块目标时长。
+    public var formattedDisplayLeaseDuration: String {
+        if activeLeaseRemainingSeconds > 0 {
+            let totalMinutes = max(1, Int(ceil(Double(activeLeaseRemainingSeconds) / 60.0)))
+            return String(format: "%02d:%02d", totalMinutes / 60, totalMinutes % 60)
+        }
+        return formattedLeaseDuration
+    }
+
     /// 持久化默认租约并异步驱动 daemon 启动/刷新带到期释放计时器的工作会话。
     public func commitWorkSessionLease() {
         persistLocalPolicy()
         let minutes = leaseMinutes
         let formatted = formattedLeaseDuration
         guard let daemonClient else {
-            toastMessage = "已设为保持唤醒 \(formatted)"
+            toastMessage = "已保存默认唤醒时长 \(formatted)"
             return
         }
         Task { [weak self] in
@@ -416,11 +433,12 @@ public final class LocalInstrumentModel: ObservableObject {
             }.value
             guard let self else { return }
             if let resp, resp.ok {
+                self.isDaemonReachable = true
                 self.activeLeaseRemainingSeconds = max(0, resp.workSessionRemainingSeconds ?? minutes * 60)
                 self.nativePowerAssertionActive = true
                 self.toastMessage = "将保持唤醒 \(formatted)，到时自动恢复休眠"
             } else {
-                self.toastMessage = "已设为保持唤醒 \(formatted)"
+                self.toastMessage = "后台服务未响应，未能开启定时唤醒（请先开启服务）"
             }
         }
     }
@@ -507,10 +525,20 @@ public final class LocalInstrumentModel: ObservableObject {
         isTogglingLidSleepPrevention = true
         defer { isTogglingLidSleepPrevention = false }
 
+        let hadActiveLease = activeLeaseRemainingSeconds > 0
         do {
             let resp = try await Task.detached(priority: .userInitiated) {
-                enabled ? try daemonClient.powerAssertionStart() : try daemonClient.powerAssertionStop()
+                if enabled {
+                    return try daemonClient.powerAssertionStart()
+                }
+                if hadActiveLease {
+                    _ = try? daemonClient.workSessionStop()
+                }
+                return try daemonClient.powerAssertionStop()
             }.value
+            if !enabled && resp.ok {
+                activeLeaseRemainingSeconds = 0
+            }
             return interpretLidSleepPreventionResponse(resp, enabled: enabled, requireSleepHold: requireSleepHold)
         } catch {
             let msg = "无法连接后台服务，请稍后重试"

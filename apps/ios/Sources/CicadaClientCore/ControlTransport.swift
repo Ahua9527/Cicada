@@ -186,7 +186,16 @@ public struct HTTPControlTransport: ControlTransporting {
         let targetURL = endpoint.appendingPathComponent(trimmedPath)
         var request = URLRequest(url: targetURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = 16
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        // LAN 断连应快速失败切换（避免离开 Wi-Fi 后卡死 16s）；Relay 保留 16s 以对齐 15s deadline。
+        switch channel {
+        case .lan:
+            request.timeoutInterval = 4
+        case .vpn:
+            request.timeoutInterval = 8
+        case .relay:
+            request.timeoutInterval = 16
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         var payload: [String: Any] = [
@@ -357,8 +366,18 @@ public final class CicadaControlClient: @unchecked Sendable {
         }
 
         var result = await transport.send(command, endpoint: route.endpoint, grant: grant)
-        // 若当前缓存或高风险锁定通道突发网络不可达（例如刚离开 Wi-Fi 切蜂窝），失效旧通道并尝试切换一次备用可达通道。
-        if case .failure(.networkFailure) = result {
+        // 若当前缓存或高风险锁定通道突发网络不可达/超时（或 Relay 报离线但局域网可达），失效旧通道并尝试切换一次备用可达通道。
+        let shouldAttemptFailover: Bool
+        switch result {
+        case .failure(.networkFailure), .failure(.commandTimeout):
+            shouldAttemptFailover = true
+        case .failure(.agentUnavailable):
+            shouldAttemptFailover = (route.channel == .relay && (device.lanEndpoint != nil || device.vpnEndpoint != nil))
+        default:
+            shouldAttemptFailover = false
+        }
+        var failoverExhausted = false
+        if shouldAttemptFailover {
             routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
             if let fallbackRoute = await routeSelector.selectRoute(for: device, forceReprobe: true),
                fallbackRoute.endpoint != route.endpoint || fallbackRoute.channel != route.channel,
@@ -367,6 +386,8 @@ public final class CicadaControlClient: @unchecked Sendable {
                 route = fallbackRoute
                 transport = fallbackTransport
                 result = await transport.send(command, endpoint: route.endpoint, grant: grant)
+            } else {
+                failoverExhausted = true
             }
         }
         switch result {
@@ -416,7 +437,14 @@ public final class CicadaControlClient: @unchecked Sendable {
                     record.isOnline = false
                     record.latencyMs = nil
                 }
-            case .commandTimeout, .networkFailure, .invalidResponse:
+            case .networkFailure, .commandTimeout:
+                if failoverExhausted {
+                    directory.update(deviceId: device.deviceId) { record in
+                        record.isOnline = false
+                        record.latencyMs = nil
+                    }
+                }
+            case .invalidResponse:
                 break
             }
             return .failure(error)

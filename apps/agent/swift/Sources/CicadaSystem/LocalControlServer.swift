@@ -264,6 +264,9 @@ public final class LocalControlServer: @unchecked Sendable {
 
     private var listener: NWListener?
     private var activePort: UInt16?
+    private var pathMonitor: NWPathMonitor?
+    private var lastAdvertisedHost: String?
+    private var failureRetryCount = 0
     private var seenNonces: [String: Int64] = [:]
 
     public init(
@@ -305,11 +308,13 @@ public final class LocalControlServer: @unchecked Sendable {
         }
 
         if advertiseBonjour {
+            let resolvedHost = Self.resolveLocalLANHost()
+            lock.withLock { lastAdvertisedHost = resolvedHost }
             var txtDict = metadata.makeTXTDictionary()
             if let port {
                 txtDict["port"] = String(port)
             }
-            if let host = Self.resolveLocalLANHost() {
+            if let host = resolvedHost {
                 txtDict["host"] = host
             }
             newListener.service = NWListener.Service(
@@ -324,30 +329,36 @@ public final class LocalControlServer: @unchecked Sendable {
             switch state {
             case .ready:
                 let boundPort = newListener.port?.rawValue
+                let resolvedHost = Self.resolveLocalLANHost()
                 self.lock.withLock {
                     self.activePort = boundPort
+                    self.lastAdvertisedHost = resolvedHost
+                    self.failureRetryCount = 0
                 }
                 if advertiseBonjour, let boundPort {
-                    var txtDict = self.metadata.makeTXTDictionary()
-                    txtDict["port"] = String(boundPort)
-                    if let host = Self.resolveLocalLANHost() {
-                        txtDict["host"] = host
-                    }
-                    newListener.service = NWListener.Service(
-                        name: self.metadata.displayName,
-                        type: BonjourAdvertisementMetadata.serviceType,
-                        txtRecord: NWTXTRecord(txtDict)
-                    )
+                    self.updateBonjourServiceRecord(listener: newListener, port: boundPort, host: resolvedHost)
                 }
             case .failed:
-                self.lock.withLock {
-                    if self.listener === newListener {
-                        self.listener = nil
-                        self.activePort = nil
+                let shouldRetry: Bool = self.lock.withLock {
+                    guard self.listener === newListener else { return false }
+                    self.listener = nil
+                    self.activePort = nil
+                    if port != nil {
+                        return true
                     }
+                    guard self.failureRetryCount < 5 else { return false }
+                    self.failureRetryCount += 1
+                    return true
                 }
-                if port != nil {
-                    try? self.start(advertiseBonjour: advertiseBonjour, port: nil)
+                if shouldRetry {
+                    if port != nil {
+                        try? self.start(advertiseBonjour: advertiseBonjour, port: nil)
+                    } else {
+                        self.queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                            guard let self, !self.isRunning else { return }
+                            try? self.start(advertiseBonjour: advertiseBonjour, port: nil)
+                        }
+                    }
                 }
             default:
                 break
@@ -362,15 +373,62 @@ public final class LocalControlServer: @unchecked Sendable {
             listener = newListener
         }
         newListener.start(queue: queue)
+
+        if advertiseBonjour {
+            startNetworkPathMonitor()
+        }
+    }
+
+    private func updateBonjourServiceRecord(listener: NWListener, port: UInt16, host: String?) {
+        var txtDict = metadata.makeTXTDictionary()
+        txtDict["port"] = String(port)
+        if let host, !host.isEmpty {
+            txtDict["host"] = host
+        }
+        listener.service = NWListener.Service(
+            name: metadata.displayName,
+            type: BonjourAdvertisementMetadata.serviceType,
+            txtRecord: NWTXTRecord(txtDict)
+        )
+    }
+
+    private func startNetworkPathMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self, path.status == .satisfied else { return }
+            let resolvedHost = Self.resolveLocalLANHost()
+            let target: (listener: NWListener, port: UInt16)? = self.lock.withLock {
+                guard let currentListener = self.listener,
+                      let currentPort = self.activePort,
+                      resolvedHost != self.lastAdvertisedHost
+                else {
+                    return nil
+                }
+                self.lastAdvertisedHost = resolvedHost
+                return (currentListener, currentPort)
+            }
+            if let target {
+                self.updateBonjourServiceRecord(listener: target.listener, port: target.port, host: resolvedHost)
+            }
+        }
+        lock.withLock {
+            pathMonitor?.cancel()
+            pathMonitor = monitor
+        }
+        monitor.start(queue: queue)
     }
 
     public func stop() {
-        let active: NWListener? = lock.withLock {
+        let (active, monitor): (NWListener?, NWPathMonitor?) = lock.withLock {
             let current = listener
+            let currentMonitor = pathMonitor
             listener = nil
+            pathMonitor = nil
             activePort = nil
-            return current
+            lastAdvertisedHost = nil
+            return (current, currentMonitor)
         }
+        monitor?.cancel()
         active?.cancel()
     }
 

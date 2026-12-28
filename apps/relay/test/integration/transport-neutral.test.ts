@@ -345,7 +345,7 @@ describe('Controls-only relay transport', () => {
     const env = createEnv(() => registryRef.current!, rooms);
     registryRef.current = await createOnlineRegistry(env, 'session-live-1');
     const session = new SessionManagerDO(createMockState('session-live-1'), env);
-    rooms.set('session-live-1', session);
+    rooms.set(deviceId, session);
     const agent = createMockSocket();
 
     await session.addRelaySocket('session-live-1', agent as unknown as WebSocket, { deviceId });
@@ -427,7 +427,7 @@ describe('Controls-only relay transport', () => {
     const env = createEnv(() => registryRef.current!, rooms);
     registryRef.current = await createOnlineRegistry(env, 'session-live-1');
     const session = new SessionManagerDO(createMockState('session-live-1'), env);
-    rooms.set('session-live-1', session);
+    rooms.set(deviceId, session);
     const agent = createMockSocket();
 
     await session.addRelaySocket('session-live-1', agent as unknown as WebSocket, { deviceId });
@@ -580,7 +580,7 @@ describe('Controls-only relay transport', () => {
     const session = new SessionManagerDO(createMockState('session-live-1'), env, {
       controlCommandTimeoutMs: 1,
     });
-    rooms.set('session-live-1', session);
+    rooms.set(deviceId, session);
     const agent = createMockSocket();
     await session.addRelaySocket('session-live-1', agent as unknown as WebSocket, { deviceId });
     agent.emit('message', {

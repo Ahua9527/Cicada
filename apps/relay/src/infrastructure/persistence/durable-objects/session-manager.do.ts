@@ -17,6 +17,7 @@ import {
   createPublicServerErrorResponse,
   enforcePublicServerErrorResponse,
   generateRequestId,
+  PUBLIC_CONTROL_ERROR_HEADER,
 } from '../../../presentation/public-error-response';
 import { sanitizeError } from '../../../utils/sensitive-error';
 import {
@@ -234,23 +235,124 @@ export class SessionManagerDO {
       this.agentAbsenceTimer = null;
     }
     this.agentAbsentSince = null;
+    void this.state.storage.delete('pending_agent_offline');
+    if (typeof this.state.storage.deleteAlarm === 'function') {
+      void this.state.storage.deleteAlarm();
+    }
   }
 
   private scheduleAgentAbsenceTimeout(deviceId: string, sessionId: string): void {
     this.clearAgentAbsenceTimer();
-    this.agentAbsentSince = Date.now();
+    const now = Date.now();
+    this.agentAbsentSince = now;
+    // 同时持久化离线待办并注册 DO Alarm，防止 Cloudflare 回收空闲 DO 或重新部署后永久残留「幽灵在线」状态。
+    const persistAlarm = async () => {
+      await this.state.storage.put('pending_agent_offline', {
+        deviceId,
+        sessionId,
+        absentAt: now,
+      });
+      if (typeof this.state.storage.setAlarm === 'function') {
+        await this.state.storage.setAlarm(now + this.options.agentAbsenceGraceMs);
+      }
+    };
+    this.state.waitUntil(persistAlarm());
+
     this.agentAbsenceTimer = setTimeout(() => {
-      if (this.relaySockets.has('agent')) {
+      if (this.resolveActiveAgentSocket()) {
         this.clearAgentAbsenceTimer();
         return;
       }
 
       this.agentAbsenceTimer = null;
       this.agentAbsentSince = null;
-      this.state.waitUntil(this.syncRelayRegistryAgentOffline(deviceId, sessionId));
+      this.state.waitUntil(this.flushPendingOffline(deviceId, sessionId));
     }, this.options.agentAbsenceGraceMs);
     // 同上：可选调用 unref，避免 Node 测试进程被挂起。
     (this.agentAbsenceTimer as { unref?: () => void }).unref?.();
+  }
+
+  private async flushPendingOffline(deviceId: string, sessionId: string): Promise<void> {
+    if (this.resolveActiveAgentSocket()) {
+      return;
+    }
+    await this.state.storage.delete('pending_agent_offline');
+    await this.syncRelayRegistryAgentOffline(deviceId, sessionId);
+  }
+
+  async alarm(): Promise<void> {
+    if (this.resolveActiveAgentSocket()) {
+      await this.state.storage.delete('pending_agent_offline');
+      return;
+    }
+    const pending = await this.state.storage.get<{
+      deviceId?: string;
+      sessionId?: string;
+    }>('pending_agent_offline');
+    if (pending?.deviceId && pending.sessionId) {
+      await this.flushPendingOffline(pending.deviceId, pending.sessionId);
+    }
+  }
+
+  private resolveActiveAgentSocket(): WebSocket | undefined {
+    const cached = this.relaySockets.get('agent');
+    if (cached) {
+      return cached;
+    }
+    const hibernated = (
+      this.state as DurableObjectState & { getWebSockets?: (tag?: string) => WebSocket[] }
+    ).getWebSockets?.('agent');
+    const restored = hibernated?.[0];
+    if (restored) {
+      this.relaySockets.set('agent', restored);
+      const attachment = (
+        restored as WebSocket & { deserializeAttachment?: () => unknown }
+      ).deserializeAttachment?.() as RelayRoomInfo | null | undefined;
+      if (attachment?.sessionId) {
+        this.relayRoomInfo = attachment;
+      }
+    }
+    return restored;
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (!this.relaySockets.has('agent')) {
+      this.relaySockets.set('agent', ws);
+    }
+    if (!this.relayRoomInfo) {
+      const attachment = (
+        ws as WebSocket & { deserializeAttachment?: () => unknown }
+      ).deserializeAttachment?.() as RelayRoomInfo | null | undefined;
+      if (attachment?.sessionId) {
+        this.relayRoomInfo = attachment;
+      }
+    }
+    const data = typeof message === 'string' ? message : new TextDecoder().decode(message);
+    this.handleRelayMessage(ws, { data } as MessageEvent);
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    this.handleRelaySocketClosed(ws);
+  }
+
+  async webSocketError(_ws: WebSocket, error: unknown): Promise<void> {
+    this.logStructured('error', 'Relay agent WebSocket error', { error });
+  }
+
+  private handleRelaySocketClosed(ws: WebSocket): void {
+    const active = this.resolveActiveAgentSocket();
+    if (active && active !== ws) {
+      return;
+    }
+    this.relaySockets.delete('agent');
+    const attachment = (
+      ws as WebSocket & { deserializeAttachment?: () => unknown }
+    ).deserializeAttachment?.() as RelayRoomInfo | null | undefined;
+    const roomInfo = this.relayRoomInfo ?? attachment ?? null;
+    if (roomInfo?.deviceId && roomInfo.sessionId) {
+      this.rejectPendingControlCommands(ErrorCode.AGENT_UNAVAILABLE, 'Agent disconnected.');
+      this.scheduleAgentAbsenceTimeout(roomInfo.deviceId, roomInfo.sessionId);
+    }
   }
 
   async addRelaySocket(
@@ -264,8 +366,9 @@ export class SessionManagerDO {
       registrationTimestamp?: number;
       registrationNonce?: string;
       registrationSignature?: string;
+      hibernated?: boolean;
     } = {}
-  ): Promise<{ success: boolean; error?: string; code?: string }> {
+  ): Promise<{ success: boolean; error?: string; code?: string; status?: number }> {
     const now = Date.now();
     if (metadata.deviceId && metadata.agentIdentityPublicKey) {
       const registration = await this.syncRelayRegistryAgentOnline({
@@ -284,13 +387,18 @@ export class SessionManagerDO {
           success: false,
           error: registration.error ?? registration.code ?? 'Agent registration rejected',
           code: registration.code,
+          status: registration.status ?? 403,
         };
       }
     }
 
-    const existing = this.relaySockets.get('agent');
+    const existing = this.resolveActiveAgentSocket();
     if (existing && existing !== ws) {
-      existing.close(RELAY_CLOSE_CODES.AGENT_REPLACED, 'Previous agent connection replaced');
+      try {
+        existing.close(RELAY_CLOSE_CODES.AGENT_REPLACED, 'Previous agent connection replaced');
+      } catch {
+        // Ignore already-closed superseded sockets.
+      }
     }
 
     this.clearAgentAbsenceTimer();
@@ -304,25 +412,24 @@ export class SessionManagerDO {
         ? { agentIdentityPublicKey: metadata.agentIdentityPublicKey }
         : {}),
     };
+    const serializableWs = ws as WebSocket & { serializeAttachment?: (value: unknown) => void };
+    if (typeof serializableWs.serializeAttachment === 'function') {
+      serializableWs.serializeAttachment(this.relayRoomInfo);
+    }
 
-    ws.addEventListener('message', event => {
-      this.handleRelayMessage(ws, event);
-    });
+    if (!metadata.hibernated) {
+      ws.addEventListener('message', event => {
+        this.handleRelayMessage(ws, event);
+      });
 
-    ws.addEventListener('close', () => {
-      if (this.relaySockets.get('agent') !== ws) {
-        return;
-      }
-      this.relaySockets.delete('agent');
-      if (this.relayRoomInfo?.deviceId) {
-        this.rejectPendingControlCommands(ErrorCode.AGENT_UNAVAILABLE, 'Agent disconnected.');
-        this.scheduleAgentAbsenceTimeout(this.relayRoomInfo.deviceId, sessionId);
-      }
-    });
+      ws.addEventListener('close', () => {
+        this.handleRelaySocketClosed(ws);
+      });
 
-    ws.addEventListener('error', error => {
-      this.logStructured('error', 'Relay agent WebSocket error', { error });
-    });
+      ws.addEventListener('error', error => {
+        this.logStructured('error', 'Relay agent WebSocket error', { error });
+      });
+    }
 
     return { success: true };
   }
@@ -570,7 +677,7 @@ export class SessionManagerDO {
     registrationNonce?: string;
     registrationSignature?: string;
     lastSeen: number;
-  }): Promise<{ ok: boolean; error?: string; code?: string }> {
+  }): Promise<{ ok: boolean; error?: string; code?: string; status?: number }> {
     if (this.getDeviceId() === SESSION_CONSTANTS.REGISTRY_DO_NAME) {
       return { ok: true };
     }
@@ -598,14 +705,17 @@ export class SessionManagerDO {
           ok: false,
           error: body.error,
           code: body.code,
+          status: response.status,
         };
       }
       return { ok: true };
     } catch (error) {
+      this.logStructured('error', 'Failed to sync agent registry', { error });
       return {
         ok: false,
-        error: error instanceof Error ? error.message : 'Failed to sync agent registry',
+        error: 'Agent registry is temporarily unavailable.',
         code: 'agent_registry_sync_failed',
+        status: 503,
       };
     }
   }
@@ -764,7 +874,7 @@ export class SessionManagerDO {
       );
     }
 
-    const agent = this.relaySockets.get('agent');
+    const agent = this.resolveActiveAgentSocket();
     if (!agent) {
       return this.controlError(
         ErrorCode.AGENT_UNAVAILABLE,
@@ -983,7 +1093,7 @@ export class SessionManagerDO {
       liveSessionId: payload.sessionId,
       sessionId: payload.sessionId,
       agentIdentityPublicKey: payload.agentIdentityPublicKey,
-      connectedAt: current?.connectedAt ?? now,
+      connectedAt: current?.connected ? (current.connectedAt ?? now) : now,
       lastPing: now,
       lastSeen: payload.lastSeen ?? now,
     };
@@ -1214,13 +1324,23 @@ export class SessionManagerDO {
       );
     }
 
+    const now = Date.now();
     const tokenHash = await this.sha256Base64Url(token);
     const record = this.registryDevices.get(deviceId);
-    const grant = record?.clientGrants?.find(
+    const matchingGrants = (record?.clientGrants ?? []).filter(
       candidate =>
         candidate.tokenHash.length === tokenHash.length &&
         constantTimeStringEqual(candidate.tokenHash, tokenHash)
     );
+    // 同一个共享 token 续期或扩容权限时，7 天保留期内可能同时存在旧记录与新记录：
+    // 优先匹配「有效且允许本次命令」的授权，其次匹配「仍有效」的授权，最后才回退到最新一条已吊销/过期记录。
+    const activeMatchingGrants = matchingGrants.filter(
+      candidate => !candidate.revokedAt && now < candidate.expiresAt
+    );
+    const grant =
+      activeMatchingGrants.find(candidate => candidate.allowedCommands.includes(command)) ??
+      activeMatchingGrants[activeMatchingGrants.length - 1] ??
+      matchingGrants.slice().sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
     if (!record || !grant) {
       return this.controlError(
         ErrorCode.INVALID_TOKEN,
@@ -1239,7 +1359,7 @@ export class SessionManagerDO {
         command
       );
     }
-    if (Date.now() >= grant.expiresAt) {
+    if (now >= grant.expiresAt) {
       return this.controlError(
         ErrorCode.GRANT_EXPIRED,
         'Client grant has expired.',
@@ -1279,8 +1399,9 @@ export class SessionManagerDO {
       );
     }
 
+    // 与 SessionController 保持一致：按稳定 deviceId 路由到设备唯一房间 DO。
     const sessionRoom = this.env.CICADA_SESSIONS.get(
-      this.env.CICADA_SESSIONS.idFromName(record.liveSessionId)
+      this.env.CICADA_SESSIONS.idFromName(deviceId)
     );
     const response = await sessionRoom.fetch(
       toDurableObjectRequest(new Request('http://session/control/command', {
@@ -1296,6 +1417,18 @@ export class SessionManagerDO {
         }),
       }))
     );
+    // 若房间 DO 回报 503（Agent 实际已离线），立即自愈注册表中的「幽灵在线」状态。
+    if (response.status === 503) {
+      const latest = this.registryDevices.get(deviceId);
+      if (latest?.connected && latest.liveSessionId === record.liveSessionId) {
+        this.registryDevices.set(deviceId, {
+          ...latest,
+          connected: false,
+          lastSeen: Date.now(),
+        });
+        await this.saveRegistryDevices();
+      }
+    }
     return copyDurableObjectResponse(response);
   }
 
@@ -1492,6 +1625,7 @@ export class SessionManagerDO {
       .sort((left, right) => right.lastSeen - left.lastSeen)
       .map(device => ({
         deviceId: device.deviceId,
+        ...(device.displayName ? { displayName: device.displayName } : {}),
         connected: device.connected,
         connectedAt: device.connectedAt,
         lastPing: device.lastPing ?? device.lastSeen,
@@ -1524,17 +1658,26 @@ export class SessionManagerDO {
 
     const now = Date.now();
     const tokenHash = await this.sha256Base64Url(token);
+    let sawRevokedMatch = false;
+    let sawExpiredMatch = false;
     const authorized = Array.from(this.registryDevices.values())
       .sort((left, right) => right.lastSeen - left.lastSeen)
       .flatMap(device => {
-        const grant = device.clientGrants?.find(
+        const matching = (device.clientGrants ?? []).filter(
           candidate =>
-            !candidate.revokedAt &&
-            candidate.expiresAt > now &&
             candidate.tokenHash.length === tokenHash.length &&
             constantTimeStringEqual(candidate.tokenHash, tokenHash)
         );
+        const active = matching.filter(
+          candidate => !candidate.revokedAt && candidate.expiresAt > now
+        );
+        const grant = active[active.length - 1];
         if (!grant) {
+          if (matching.some(candidate => Boolean(candidate.revokedAt))) {
+            sawRevokedMatch = true;
+          } else if (matching.some(candidate => candidate.expiresAt <= now)) {
+            sawExpiredMatch = true;
+          }
           return [];
         }
         return [
@@ -1549,6 +1692,37 @@ export class SessionManagerDO {
           },
         ];
       });
+
+    if (authorized.length === 0) {
+      if (sawRevokedMatch) {
+        return this.jsonResponse(
+          {
+            ok: false,
+            code: ErrorCode.GRANT_REVOKED,
+            error: 'Client grant has been revoked.',
+          },
+          { status: 403 }
+        );
+      }
+      if (sawExpiredMatch) {
+        return this.jsonResponse(
+          {
+            ok: false,
+            code: ErrorCode.GRANT_EXPIRED,
+            error: 'Client grant has expired.',
+          },
+          { status: 403 }
+        );
+      }
+      return this.jsonResponse(
+        {
+          ok: false,
+          code: ErrorCode.INVALID_TOKEN,
+          error: 'Capability token is not authorized for any device.',
+        },
+        { status: 401 }
+      );
+    }
 
     return this.jsonResponse({
       ok: true,
@@ -1584,8 +1758,10 @@ export class SessionManagerDO {
       const pair = new WebSocketPair();
       const [client, server] = [pair[0], pair[1]];
 
-      // Accept the WebSocket connection
-      server.accept();
+      const hibernatableState = this.state as DurableObjectState & {
+        acceptWebSocket?: (ws: WebSocket, tags?: string[]) => void;
+      };
+      const supportsHibernation = typeof hibernatableState.acceptWebSocket === 'function';
 
       const sessionId = request.headers.get('X-Session-ID') ?? this.getDeviceId();
       const rawDisplayName = request.headers.get('X-Device-Name');
@@ -1597,6 +1773,7 @@ export class SessionManagerDO {
           displayName = rawDisplayName.trim() || undefined;
         }
       }
+
       const result = await this.addRelaySocket(sessionId, server, {
         deviceId: request.headers.get('X-Device-ID') ?? undefined,
         displayName,
@@ -1607,6 +1784,7 @@ export class SessionManagerDO {
         ),
         registrationNonce: request.headers.get('X-Agent-Registration-Nonce') ?? undefined,
         registrationSignature: request.headers.get('X-Agent-Registration-Signature') ?? undefined,
+        hibernated: supportsHibernation,
       });
 
       if (!result.success) {
@@ -1614,15 +1792,34 @@ export class SessionManagerDO {
           result.error === 'Agent session not available'
             ? RELAY_CLOSE_CODES.AGENT_UNAVAILABLE
             : 1013;
-        server.close(closeCode, result.error ?? 'Session limit reached');
+        try {
+          server.close(closeCode, result.error ?? 'Agent registration rejected');
+        } catch {
+          // Ignore close errors on unaccepted server socket.
+        }
+        const status =
+          typeof result.status === 'number' && result.status >= 400 && result.status < 600
+            ? result.status
+            : 403;
+        const headers: Record<string, string> = {};
+        if (status >= 500) {
+          headers[PUBLIC_CONTROL_ERROR_HEADER] = '1';
+        }
         return this.jsonResponse(
           {
             success: false,
             error: result.error ?? 'Failed to add session',
             code: result.code,
           },
-          { status: 429 }
+          { status, headers }
         );
+      }
+
+      // 优先使用 Cloudflare DO Hibernation API，空闲长连接自动休眠以节省 >99% 免费额度。
+      if (supportsHibernation) {
+        hibernatableState.acceptWebSocket!(server, ['agent']);
+      } else {
+        server.accept();
       }
 
       // Return the client WebSocket to the original requester

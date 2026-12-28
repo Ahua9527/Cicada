@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 
 public struct RouteCandidate: Equatable, Sendable {
     public let channel: RouteChannel
@@ -72,10 +73,52 @@ public final class RouteSelector: @unchecked Sendable {
     private var highRiskLocks: Set<String> = []
     private let cacheTTL: TimeInterval
     private let prober: RouteProber
+    private var pathMonitor: NWPathMonitor?
+    private let pathQueue = DispatchQueue(label: "com.cicada.ios.route.path-monitor", qos: .utility)
+    private var isCellularOnly = false
+    private var lastPathSignature: String?
 
-    public init(cacheTTL: TimeInterval = 20, prober: @escaping RouteProber) {
+    public init(
+        cacheTTL: TimeInterval = 20,
+        monitorNetworkChanges: Bool = false,
+        prober: @escaping RouteProber
+    ) {
         self.cacheTTL = max(0, cacheTTL)
         self.prober = prober
+        if monitorNetworkChanges {
+            startNetworkPathMonitor()
+        }
+    }
+
+    deinit {
+        pathMonitor?.cancel()
+    }
+
+    private func startNetworkPathMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let usesWiFiOrWired = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+            let usesCellular = path.usesInterfaceType(.cellular)
+            let sig = "\(path.status)|wifi:\(usesWiFiOrWired)|cell:\(usesCellular)|other:\(path.usesInterfaceType(.other))"
+            self.lock.withLock {
+                self.isCellularOnly = (path.status == .satisfied && !usesWiFiOrWired && usesCellular)
+                if self.lastPathSignature != nil && self.lastPathSignature != sig {
+                    self.stickyRoutes.removeAll()
+                    self.cachedRoutes.removeAll()
+                }
+                self.lastPathSignature = sig
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: pathQueue)
+    }
+
+    public func invalidateAllRoutes() {
+        lock.withLock {
+            stickyRoutes.removeAll()
+            cachedRoutes.removeAll()
+        }
     }
 
     public func beginHighRiskAction(deviceId: String) {
@@ -146,26 +189,32 @@ public final class RouteSelector: @unchecked Sendable {
 
         guard !candidates.isEmpty else { return nil }
 
-        // 优先探测局域网直连：命中且公钥指纹一致时立即短路，避免每次请求都额外探测 Relay `/health` 消耗配额。
+        // 优先探测局域网直连（仅在非纯蜂窝网络时尝试，避免在 5G 环境下每 20s 干等 1s 探活死局域网 IP）；
+        // 命中且公钥指纹一致时立即短路，避免每次请求都额外探测 Relay `/health` 消耗配额。
+        let skipLanOnCellular = lock.withLock { isCellularOnly }
         var remainingCandidates = candidates
         if let first = candidates.first, first.channel == .lan {
-            let lanProbe = await prober(first)
-            if lanProbe.reachable,
-               Self.fingerprintMatches(expected: device.publicKeyFingerprint, observed: lanProbe.observedFingerprint)
-            {
-                let chosen = SelectedRoute(
-                    channel: .lan,
-                    endpoint: lanProbe.candidate.endpoint,
-                    latencyMs: lanProbe.latencyMs,
-                    lockedForHighRisk: isLocked
-                )
-                lock.withLock {
-                    stickyRoutes[device.deviceId] = chosen
-                    cachedRoutes[device.deviceId] = CachedRouteEntry(route: chosen, cachedAt: Date())
+            if skipLanOnCellular && candidates.count > 1 {
+                remainingCandidates = Array(candidates.dropFirst())
+            } else {
+                let lanProbe = await prober(first)
+                if lanProbe.reachable,
+                   Self.fingerprintMatches(expected: device.publicKeyFingerprint, observed: lanProbe.observedFingerprint)
+                {
+                    let chosen = SelectedRoute(
+                        channel: .lan,
+                        endpoint: lanProbe.candidate.endpoint,
+                        latencyMs: lanProbe.latencyMs,
+                        lockedForHighRisk: isLocked
+                    )
+                    lock.withLock {
+                        stickyRoutes[device.deviceId] = chosen
+                        cachedRoutes[device.deviceId] = CachedRouteEntry(route: chosen, cachedAt: Date())
+                    }
+                    return chosen
                 }
-                return chosen
+                remainingCandidates = Array(candidates.dropFirst())
             }
-            remainingCandidates = Array(candidates.dropFirst())
         }
 
         guard !remainingCandidates.isEmpty else { return nil }
@@ -262,6 +311,7 @@ public enum HTTPHealthRouteProber {
                 }
                 var request = URLRequest(url: url)
                 request.httpMethod = "GET"
+                request.cachePolicy = .reloadIgnoringLocalCacheData
                 request.timeoutInterval = candidate.channel == .lan ? 1.0 : 2.0
                 do {
                     let (data, response) = try await http.perform(request)
@@ -308,6 +358,7 @@ public enum HTTPHealthRouteProber {
                 let url = candidate.endpoint.appendingPathComponent("health")
                 var request = URLRequest(url: url)
                 request.httpMethod = "GET"
+                request.cachePolicy = .reloadIgnoringLocalCacheData
                 request.timeoutInterval = 3.0
                 do {
                     let (_, response) = try await http.perform(request)

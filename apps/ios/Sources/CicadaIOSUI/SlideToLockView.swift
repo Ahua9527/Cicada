@@ -48,6 +48,11 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func configure() {
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        accessibilityLabel = "滑动锁屏"
+        accessibilityHint = "双击立即锁定电脑屏幕"
+
         trackView.isUserInteractionEnabled = false
         trackView.clipsToBounds = true
         trackView.layer.cornerRadius = capsuleHeight / 2
@@ -246,6 +251,12 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
         default:
             break
         }
+    }
+
+    public override func accessibilityActivate() -> Bool {
+        confirmHaptic.impactOccurred()
+        onConfirmed?()
+        return true
     }
 
     private func resetAnimated() {

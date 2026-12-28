@@ -110,8 +110,8 @@ struct OnboardingPermissionsSheet: View {
     @State private var actionFeedback: String?
     @State private var copiedPairCode = false
     @State private var copiedFallbackCmd = false
-    @State private var sleepToggleEnabled = true
-    @State private var sentryToggleEnabled = true
+    @State private var sleepToggleEnabled = false
+    @State private var sentryToggleEnabled = false
     @StateObject private var locationPermission = OnboardingLocationPermissionController()
 
     init(appModel: AppModel, onClose: @escaping (Bool) -> Void) {
@@ -196,6 +196,11 @@ struct OnboardingPermissionsSheet: View {
             locationPermission.onAuthorized = { [weak appModel] in
                 appModel?.privacyShield.onRequestWeather?()
             }
+            sleepToggleEnabled = appModel.isSleepHoldActive || localInstrument.nativePowerAssertionActive
+            sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
+        }
+        .onChange(of: step) { _ in
+            actionFeedback = nil
         }
         .task {
             await refreshAllStatuses()
@@ -591,9 +596,21 @@ struct OnboardingPermissionsSheet: View {
                         appModel.config.sentry.sentryTriggersLidEnabled = enabled
                     }
                     appModel.config.sentry.sentryTriggersPowerEnabled = enabled
+                    appModel.config.sentry.sentryTriggersInternetEnabled = enabled
+                    if enabled && !appModel.config.sentry.hasNotificationEnabled {
+                        appModel.config.sentry.sentryAlarmsSoundsEnabled = true
+                    }
                 }
             }
             .padding(.vertical, DesignMetrics.Spacing.s4)
+
+            if let actionFeedback, !actionFeedback.isEmpty {
+                Text(actionFeedback)
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, DesignMetrics.Spacing.s2)
+            }
 
             Spacer()
         }
@@ -915,6 +932,8 @@ struct OnboardingPermissionsSheet: View {
         if step == .welcome {
             appModel.config.load()
         }
+        sleepToggleEnabled = appModel.isSleepHoldActive || localInstrument.nativePowerAssertionActive
+        sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
         localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
         if localInstrument.isLocalDaemonReady {
             localInstrument.ensurePairingChallenge()

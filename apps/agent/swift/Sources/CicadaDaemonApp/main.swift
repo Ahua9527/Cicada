@@ -189,7 +189,7 @@ final class DaemonRuntime {
                         )
                     }
                 case .powerAssertionStart:
-                    let result = self.commandGateway?.execute(command: RemoteCommand.workSessionStart.rawValue)
+                    let result = self.commandGateway?.acquirePowerHold()
                         ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     return DaemonControlResponse(
                         ok: result.success,
@@ -198,10 +198,8 @@ final class DaemonRuntime {
                         commandResult: result
                     )
                 case .powerAssertionStop:
-                    let result = self.commandGateway?.execute(
-                        command: RemoteCommand.workSessionStop.rawValue,
-                        params: ["disable_privacy_shield": false]
-                    ) ?? CommandExecutionResult(success: false, message: "gateway unavailable")
+                    let result = self.commandGateway?.releasePowerHold()
+                        ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     return DaemonControlResponse(
                         ok: result.success,
                         code: result.success ? nil : "power_assertion_stop_failed",
@@ -350,8 +348,18 @@ final class DaemonRuntime {
                     )
                 case .workSessionStatus:
                     let remaining = self.commandGateway?.workSessionManager.currentSnapshot()?.remainingSeconds ?? 0
+                    let cap = self.commandGateway?.nativeCapabilitySnapshot()
+                    let noSleepActive = (cap?.noSleepAssertionActive == true) || (cap?.sleepHoldActive == true)
                     return DaemonControlResponse(
                         ok: true,
+                        commandResult: CommandExecutionResult(
+                            success: true,
+                            message: "ok",
+                            data: [
+                                "no_sleep_active": noSleepActive ? "true" : "false",
+                                "sleep_hold_active": (cap?.sleepHoldActive == true) ? "true" : "false",
+                            ]
+                        ),
                         workSessionRemainingSeconds: remaining
                     )
                 case .relayConfigReload:

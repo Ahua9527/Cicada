@@ -403,8 +403,11 @@ final class SleepHoldLeaseController: SleepHoldLeasing {
         }
     }
 
+    private var consecutiveRefreshFailures = 0
+
     private func scheduleRefreshLocked() {
         timer?.cancel()
+        consecutiveRefreshFailures = 0
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.cicada.sleephold.lease"))
         timer.schedule(deadline: .now() + 15, repeating: 15)
         timer.setEventHandler { [weak self] in
@@ -413,7 +416,36 @@ final class SleepHoldLeaseController: SleepHoldLeasing {
             let current = self.sessionId
             self.lock.unlock()
             guard let current else { return }
-            _ = try? self.client.extendSession(current)
+
+            if let extended = try? self.client.extendSession(current), extended.ok {
+                self.lock.lock()
+                self.consecutiveRefreshFailures = 0
+                self.lock.unlock()
+                return
+            }
+
+            // 续租失败（如 sleephold 重启导致 session_not_found 或短暂卡顿）：立即尝试重新申请租约自愈。
+            if let recreated = try? self.client.createSession(), recreated.ok, let newSessionId = recreated.sessionId {
+                self.lock.lock()
+                if self.sessionId == current {
+                    self.sessionId = newSessionId
+                    self.consecutiveRefreshFailures = 0
+                }
+                self.lock.unlock()
+                return
+            }
+
+            // 连续自愈失败后如实清空 sessionId，防止上层长期谎报 lid_guard_active = true。
+            self.lock.lock()
+            if self.sessionId == current {
+                self.consecutiveRefreshFailures += 1
+                if self.consecutiveRefreshFailures >= 2 {
+                    self.sessionId = nil
+                    self.timer?.cancel()
+                    self.timer = nil
+                }
+            }
+            self.lock.unlock()
         }
         timer.resume()
         self.timer = timer
