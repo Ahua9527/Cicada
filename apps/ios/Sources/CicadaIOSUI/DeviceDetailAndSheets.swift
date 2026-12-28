@@ -28,8 +28,8 @@ public final class DeviceDetailViewController: UIViewController {
     private var foregroundObserver: NSObjectProtocol?
     private var isSentryTransitionInFlight = false
     private var isShowingAlarmBanner = false
-    private var statusSyncTask: Task<Void, Never>?
-    private var mutationEpoch: UInt64 = 0
+    private let statusSync = DeviceStatusSync()
+    private var backgroundObserver: NSObjectProtocol?
     private var domainEpochs: [String: UInt64] = [:]
 
     public init(deviceId: String, client: CicadaControlClient, pairingManager: PairingManager? = nil) {
@@ -40,6 +40,9 @@ public final class DeviceDetailViewController: UIViewController {
     }
 
     deinit {
+        if let backgroundObserver {
+            NotificationCenter.default.removeObserver(backgroundObserver)
+        }
         if let foregroundObserver {
             NotificationCenter.default.removeObserver(foregroundObserver)
         }
@@ -57,62 +60,42 @@ public final class DeviceDetailViewController: UIViewController {
         title = client.directory.device(for: deviceId)?.displayName ?? "电脑控制"
         buildUI()
         foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
+            forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             self?.syncLiveStatusSilently()
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.statusSync.stop() }
         }
         syncState()
     }
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        statusSync.isVisible = true
         syncState()
         syncLiveStatusSilently()
     }
 
+    public override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        statusSync.isVisible = false
+    }
+
     private func syncLiveStatusSilently() {
-        statusSyncTask?.cancel()
-        let startEpoch = mutationEpoch
-        let req = ControlCommandRequest(deviceId: deviceId, command: "status")
-        statusSyncTask = Task { [weak self] in
+        let wasLocked = client.directory.device(for: deviceId)?.protectionMode == .systemLock
+        statusSync.refresh(client, deviceId: deviceId) { [weak self] result in
             guard let self else { return }
-            let result = await self.client.execute(req)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard self.mutationEpoch == startEpoch else { return }
-                switch result {
-                case let .success(output) where output.response.ok:
-                    if let data = output.response.data {
-                        self.client.directory.update(deviceId: self.deviceId) { record in
-                            record.isOnline = true
-                            record.activeRoute = output.route.channel
-                            record.latencyMs = output.response.latencyMs ?? output.route.latencyMs
-                            if let lid = data["lid_guard_active"] {
-                                record.lidCloseGuardEnabled = (lid == "true")
-                            }
-                            if let sentry = data["sentry_state"] {
-                                record.sentryArmed = (sentry == "running" || sentry == "warning")
-                                record.sentryAlarming = (sentry == "warning")
-                            }
-                            if let rawTheme = data["shield_theme"], let theme = ShieldMaterialTheme(rawValue: rawTheme) {
-                                record.shieldTheme = theme
-                            }
-                            if let mode = data["away_mode"], let parsed = ProtectionVisualMode(rawValue: mode) {
-                                record.protectionMode = parsed
-                            }
-                        }
-                    }
-                    self.syncState()
-                case let .failure(err):
-                    self.syncState()
-                    if err == .unauthorizedDevice {
-                        self.showBanner(err.localizedChineseDescription, isError: true)
-                    }
-                default:
-                    self.syncState()
-                }
+            if wasLocked, self.client.directory.device(for: self.deviceId)?.protectionMode != .systemLock {
+                self.statusBannerContainer.isHidden = true
+            }
+            self.syncState()
+            if case .failure(.unauthorizedDevice) = result {
+                self.showBanner(ControlTransportError.unauthorizedDevice.localizedChineseDescription, isError: true)
             }
         }
     }
@@ -278,6 +261,10 @@ public final class DeviceDetailViewController: UIViewController {
         shieldThemeSegment.onSelectionChanged = { [weak self] index in
             self?.themeChanged(index)
         }
+        shieldThemeSegment.onSegmentTapped = { [weak self] index in
+            guard let self, self.client.directory.device(for: self.deviceId)?.protectionMode != .privacyShield else { return }
+            self.themeChanged(index)
+        }
         slideToLockView.onConfirmed = { [weak self] in
             guard let self else { return }
             let previousMode = self.client.directory.device(for: self.deviceId)?.protectionMode ?? .awake
@@ -369,6 +356,7 @@ public final class DeviceDetailViewController: UIViewController {
 
     private func syncState() {
         guard let device = client.directory.device(for: deviceId) else { return }
+        statusSync.updatePolling(for: device) { [weak self] in self?.syncLiveStatusSilently() }
         lidGuardSwitch.setOn(device.lidCloseGuardEnabled, animated: false)
         sentrySwitch.setOn(device.sentryArmed, animated: false)
         unlockAlarmButton.isHidden = !device.sentryAlarming
@@ -407,10 +395,9 @@ public final class DeviceDetailViewController: UIViewController {
     }
 
     private func lidGuardChanged(on: Bool) {
-        mutationEpoch &+= 1
         let nextEpoch = (domainEpochs["lid"] ?? 0) &+ 1
         domainEpochs["lid"] = nextEpoch
-        statusSyncTask?.cancel()
+        statusSync.stop()
         let device = client.directory.device(for: deviceId)
         let previousLeaseMinutes = device?.leaseMinutes ?? 0
         let targetLeaseMinutes = max(15, previousLeaseMinutes > 0 ? previousLeaseMinutes : 120)
@@ -427,6 +414,7 @@ public final class DeviceDetailViewController: UIViewController {
             guard let self else { return }
             let result = await self.client.execute(req)
             await MainActor.run {
+                defer { self.syncState() }
                 let isLatest = (self.domainEpochs["lid"] == nextEpoch)
                 switch result {
                 case let .success(output):
@@ -510,8 +498,7 @@ public final class DeviceDetailViewController: UIViewController {
             present(alert, animated: true)
             return
         }
-        mutationEpoch &+= 1
-        statusSyncTask?.cancel()
+        statusSync.stop()
         isSentryTransitionInFlight = true
         sentrySwitch.isUserInteractionEnabled = false
         client.directory.update(deviceId: deviceId) { $0.sentryArmed = true }
@@ -525,6 +512,7 @@ public final class DeviceDetailViewController: UIViewController {
                 Task { @MainActor [weak self] in
                     self?.isSentryTransitionInFlight = false
                     self?.sentrySwitch.isUserInteractionEnabled = true
+                    self?.syncState()
                 }
             }
             var didLockThisStep = false
@@ -592,10 +580,19 @@ public final class DeviceDetailViewController: UIViewController {
         if previousMode == .systemLock {
             let prevIdx = themes.firstIndex(of: previous) ?? 0
             shieldThemeSegment.setSelectedIndex(prevIdx, animated: true)
-            showBanner("电脑处于系统锁屏状态，需先在电脑端解锁后再切换幕帘", isError: false)
+            statusSync.recheckLock(client, deviceId: deviceId) { [weak self] error in
+                guard let self, let device = self.client.directory.device(for: self.deviceId) else { return }
+                self.syncState()
+                if let error {
+                    self.showBanner(error, isError: true)
+                } else if device.protectionMode != .systemLock {
+                    self.themeChanged(index)
+                }
+            }
             return
         }
         let theme = themes[index]
+        shieldThemeSegment.setSelectedIndex(index, animated: true)
         client.directory.update(deviceId: deviceId) {
             $0.shieldTheme = theme
             $0.protectionMode = .privacyShield
@@ -640,16 +637,16 @@ public final class DeviceDetailViewController: UIViewController {
         onComplete: (() -> Void)? = nil,
         rollback: (() -> Void)? = nil
     ) {
-        mutationEpoch &+= 1
         let nextEpoch = (domainEpochs[domain] ?? 0) &+ 1
         domainEpochs[domain] = nextEpoch
-        statusSyncTask?.cancel()
+        statusSync.stop()
         let req = ControlCommandRequest(deviceId: deviceId, command: command, params: params)
         Task { [weak self] in
             guard let self else { return }
             let result = await self.client.execute(req, isHighRisk: isHighRisk)
             await MainActor.run {
                 let isLatest = (self.domainEpochs[domain] == nextEpoch)
+                defer { self.syncState() }
                 onComplete?()
                 switch result {
                 case let .success(output):

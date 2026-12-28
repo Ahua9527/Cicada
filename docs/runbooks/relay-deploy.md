@@ -68,12 +68,14 @@ the Mac agent for its first connection; afterwards the device ID stays bound to 
 later connections need no code. Devices bound before this release are not affected. Failure codes
 and the wire format are in [Agent Registration](../../packages/shared/COMMANDS.md#agent-registration).
 
-Pass the one-time enrollment code to the Mac agent via **Cicada.app → 设置 → 连接** (the enrollment
-code field is cleared immediately after connecting and never written to disk) or via CLI:
+For the Mac app, add `-H 'Accept: text/uri-list'` to the same HTTPS request to receive a
+single invitation link instead of JSON. Give this private, single-use link to the Mac owner
+for **Cicada.app → 设置 → 连接**. The app strips the invitation fragment before saving the
+address and passes the credential directly to the daemon. Local phone pairing needs no Relay
+configuration.
 
-```bash
-cicada setup --relay-url 'https://relay.example.com' --enrollment-code 'cicada_enroll_...'
-```
+CLI setup also accepts the single invitation link as `--relay-url`. With the default JSON
+response, pass the service address and `--enrollment-code` separately.
 
 For MCP clients (e.g. Claude Code / Cursor), create an MCP capability grant on each Mac (pass
 `--token <same_cicada_tk>` on additional Macs to manage multiple Macs from one MCP config):

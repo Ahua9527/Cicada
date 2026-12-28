@@ -1,9 +1,12 @@
 import ApplicationServices
+import CicadaCore
 import Darwin
 import Foundation
 
 final class NativeLockController: NativeLockControlling {
     private typealias SACLockScreenImmediateFn = @convention(c) () -> Void
+
+    var isScreenLocked: Bool? { MacSession.isScreenLocked }
 
     func lockScreen() -> Result<Void, NativeCommandError> {
         // 首选 macOS 原生 login.framework 的 SACLockScreenImmediate：免辅助功能权限、可在 LaunchAgent 中即时真锁屏。

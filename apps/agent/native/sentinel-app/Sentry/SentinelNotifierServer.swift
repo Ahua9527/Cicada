@@ -1,3 +1,4 @@
+import CicadaUI
 import Darwin
 import Foundation
 
@@ -37,7 +38,12 @@ final class SentinelNotifierRequestHandler {
             guard let payload = payload(from: request) else {
                 return .invalid("invalid request")
             }
-            renderer?.render(payload)
+            if request.source == "pairing" {
+                // 通知只触发刷新。设备信息及可操作的请求 ID 必须来自后台的真实待批列表。
+                AppModel.shared.localInstrument.refreshFromHost()
+            } else {
+                renderer?.render(payload)
+            }
             return SentinelNotifyResponse(ok: true, code: nil, error: nil)
         } catch {
             return .invalid("decode failed")

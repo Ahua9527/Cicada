@@ -1,9 +1,22 @@
 import AppKit
 import Carbon.HIToolbox
+import PermissionFlow
 
 /// 只在幕帘期间过滤当前会话。实测 UU 的鼠标也使用 HID 状态，不能按状态值过滤。
 @MainActor
 final class PrivacyShieldInputFilter {
+    static var permissionName: String {
+        if #available(macOS 27, *) { return "设备控制和数据访问" }
+        return "辅助功能"
+    }
+
+    static var isAuthorized: Bool { AXIsProcessTrusted() }
+
+    static func openPermissionSettings() {
+        // 直接打开对应的隐私页。首次使用时可从引导面板把 Cicada 拖入列表。
+        PermissionFlowController().authorize(pane: .accessibility)
+    }
+
     enum Interruption {
         case ownerRequested
         case lockRequested
@@ -35,7 +48,7 @@ final class PrivacyShieldInputFilter {
         onInterruption: @escaping (Interruption) -> Void
     ) -> Bool {
         stop()
-        guard AXIsProcessTrusted(),
+        guard Self.isAuthorized,
               let port = CGEvent.tapCreate(
                   tap: .cgSessionEventTap,
                   place: .headInsertEventTap,

@@ -142,7 +142,21 @@ export async function handleAdminEnrollmentCodeRoute(
         tags: ['admin', 'enrollment-code', 'warning'],
       });
     }
-    // 明文注册码只出现这一次，不允许任何缓存保存。
+    // 管理员可直接分享一个邀请地址。片段不随 HTTP 请求发送，Mac 在保存地址前将其取出。
+    if (
+      response.ok &&
+      typeof payload.enrollmentCode === 'string' &&
+      context.request.headers.get('Accept') === 'text/uri-list'
+    ) {
+      const invitation = new URL(context.request.url);
+      invitation.pathname = '/';
+      invitation.search = '';
+      invitation.hash = payload.enrollmentCode;
+      return new Response(invitation.href, {
+        status: response.status,
+        headers: { 'Cache-Control': 'no-store', 'Content-Type': 'text/uri-list' },
+      });
+    }
     return Response.json(payload, {
       status: response.status,
       headers: { 'Cache-Control': 'no-store' },

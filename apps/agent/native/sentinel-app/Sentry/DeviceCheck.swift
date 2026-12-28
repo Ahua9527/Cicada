@@ -5,7 +5,7 @@
 //  Created by 秋星桥 on 5/24/25.
 //
 
-import CoreGraphics
+import CicadaCore
 import Foundation
 import IOKit
 import IOKit.ps
@@ -14,21 +14,7 @@ import SystemConfiguration
 
 enum DeviceCheck {
     static func isMacLocked() -> Bool? {
-        let session = CGSessionCopyCurrentDictionary()
-        guard let sessionDict = session else { return false }
-        let screenLockedKey = "CGSSessionScreenIsLocked" as CFString
-        let screenLockedValue = CFDictionaryGetValue(sessionDict, Unmanaged.passUnretained(screenLockedKey).toOpaque())
-        if let value = screenLockedValue {
-            let isLocked = CFBooleanGetValue(Unmanaged.fromOpaque(value).takeUnretainedValue())
-            return isLocked
-        }
-        let loginDoneKey = "kCGSessionLoginDoneKey" as CFString
-        let loginDoneValue = CFDictionaryGetValue(sessionDict, Unmanaged.passUnretained(loginDoneKey).toOpaque())
-        if let value = loginDoneValue {
-            let isLoginDone = CFBooleanGetValue(Unmanaged.fromOpaque(value).takeUnretainedValue())
-            return !isLoginDone
-        }
-        return nil
+        MacSession.isScreenLocked
     }
 
     static func isMacLidClosed() -> Bool? {

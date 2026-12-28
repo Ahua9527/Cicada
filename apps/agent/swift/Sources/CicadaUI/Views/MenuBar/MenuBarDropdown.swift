@@ -114,20 +114,12 @@ private struct MenuBarDropdownContent: View {
                 HStack(spacing: 6) {
                     Image(systemName: privacyShield.isEngaged ? "eye" : "sparkles")
                         .font(.system(size: 12, weight: .semibold))
-                    Text(privacyShield.isEngaged ? "解除幕帘" : "开启本机幕帘")
+                    Text(privacyShield.isEngaged ? "解除幕帘" : "开启幕帘")
                 }
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 36, cornerRadius: DesignMetrics.Radius.sm))
             .help(privacyShield.isEngaged ? "验证身份后解除幕帘" : "可拨动幕帘查看桌面，不能操作下方窗口")
-
-            if !privacyShield.isEngaged {
-                MenuBarButton(icon: "desktopcomputer", title: "开启远程幕帘") {
-                    onDismissPopover?()
-                    privacyShield.startRemoteShield()
-                }
-                .help("远端可操作桌面，本机只能拨开幕帘查看")
-            }
 
             // 立即锁屏（⌘⌃Q）
             Button {

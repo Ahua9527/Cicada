@@ -138,15 +138,20 @@ public struct ShieldEnvironment {
         return weather
     }
 
+    var lightSource: String {
+        guard scene == .live else { return scene.title }
+        return site == nil ? ShieldScene.clock.title : "本地日照"
+    }
+
     func summary(at date: Date) -> String {
         switch scene {
         case .clock: return "本地时钟估光 · 未使用定位和天气"
         case .live:
-            guard site != nil else { return (status.isEmpty ? "尚未定位" : status) + " · 时钟估光" }
+            guard site != nil else { return (status.isEmpty ? "尚未定位" : status) + " · " + lightSource }
             guard let weather = currentWeather(at: date) else {
-                return "本地日照 · " + (self.weather == nil ? status : "天气已过期，仅用日照")
+                return lightSource + " · " + (self.weather == nil ? status : "天气已过期，仅用日照")
             }
-            return "本地日照 · 天气观测 " + weather.observed.formatted(date: .omitted, time: .shortened)
+            return lightSource + " · 天气观测 " + weather.observed.formatted(date: .omitted, time: .shortened)
         default: return scene.title + " · 模拟"
         }
     }

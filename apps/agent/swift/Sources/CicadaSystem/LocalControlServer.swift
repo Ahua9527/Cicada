@@ -122,8 +122,9 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             }
 
             let approvalDeadline = max(active.expiresAtMs, nowMs + 90_000)
+            let displayName = clientName.isEmpty ? "iOS Client" : clientName
 
-            // 同一 clientId 重复提交时复用现有待审批请求并刷新 X25519 临时公钥与配对码，避免重扫后无法解密令牌且不重复弹出通知。
+            // 仅复用完全相同的重试。重扫换了临时公钥后必须换请求 ID，旧卡片不能批准新接收方。
             if let existingEntry = requests.first(where: { _, record in
                 if case .pending = record.state,
                    record.request.clientId == clientId,
@@ -133,17 +134,15 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 }
                 return false
             }) {
-                let updatedReq = PendingPairingRequest(
-                    requestId: existingEntry.value.request.requestId,
-                    clientId: clientId,
-                    clientName: clientName.isEmpty ? existingEntry.value.request.clientName : clientName,
-                    clientFingerprint: clientFingerprint.isEmpty ? existingEntry.value.request.clientFingerprint : clientFingerprint,
-                    clientEphemeralPublicKey: clientEphemeralPublicKey ?? existingEntry.value.request.clientEphemeralPublicKey,
-                    createdAtMs: existingEntry.value.request.createdAtMs,
-                    expiresAtMs: approvalDeadline
-                )
-                requests[existingEntry.key] = RequestRecord(request: updatedReq, normalizedCode: normalizedInput, state: .pending)
-                return .success((updatedReq, false))
+                let existing = existingEntry.value.request
+                if existing.clientEphemeralPublicKey == clientEphemeralPublicKey,
+                   existing.clientFingerprint == clientFingerprint,
+                   existing.clientName == displayName,
+                   existingEntry.value.normalizedCode == normalizedInput
+                {
+                    return .success((existing, false))
+                }
+                requests.removeValue(forKey: existingEntry.key)
             }
 
             let pendingCount = requests.values.filter { record in
@@ -157,7 +156,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             let req = PendingPairingRequest(
                 requestId: "pair_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10).lowercased())",
                 clientId: clientId,
-                clientName: clientName.isEmpty ? "iOS Client" : clientName,
+                clientName: displayName,
                 clientFingerprint: clientFingerprint,
                 clientEphemeralPublicKey: clientEphemeralPublicKey,
                 createdAtMs: nowMs,

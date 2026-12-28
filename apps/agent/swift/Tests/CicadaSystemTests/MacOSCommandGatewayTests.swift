@@ -5,6 +5,7 @@ import XCTest
 @testable import CicadaSystem
 
 private final class FakeLockController: NativeLockControlling {
+    var isScreenLocked: Bool? = false
     var result: Result<Void, NativeCommandError> = .success(())
     private(set) var callCount = 0
     var accessibilityTrusted = true
@@ -106,6 +107,18 @@ private final class FakeSentinelControlClient: SentinelControlClienting {
 }
 
 final class MacOSCommandGatewayTests: XCTestCase {
+    func testStatusTracksSessionUnlockIndependentlyOfSentry() {
+        let fixture = GatewayFixture()
+        fixture.lock.isScreenLocked = true
+        XCTAssertEqual(fixture.gateway.execute(command: "status").data?["away_mode"], "system_lock")
+        fixture.lock.isScreenLocked = false
+        let unlocked = fixture.gateway.execute(command: "status").data
+        XCTAssertEqual(unlocked?["sentry_state"], "running")
+        XCTAssertEqual(unlocked?["away_mode"], "awake")
+        fixture.lock.isScreenLocked = nil
+        XCTAssertNil(fixture.gateway.execute(command: "status").data?["away_mode"])
+    }
+
     func testCoreCommandsUseNativeControllers() {
         let fixture = GatewayFixture()
 

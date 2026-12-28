@@ -66,7 +66,7 @@ public final class ConfigModel: ObservableObject {
         connectionSaveState = .saving
         do {
             var latest = (try? store.load()) ?? draft
-            let trimmedURL = draft.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let (trimmedURL, invitationCode) = CicadaConfig.parseRelayAddress(draft.relayURL)
             if trimmedURL.isEmpty {
                 latest.relayURL = "https://example.com"
                 latest.autoConnect = false
@@ -78,7 +78,7 @@ public final class ConfigModel: ObservableObject {
             draft = latest
 
             if let daemonClient {
-                let code = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let code = invitationCode ?? enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let reloadResult: Result<DaemonControlResponse, Error> = await Task.detached(priority: .userInitiated) {
                     do {
                         return .success(try daemonClient.relayConfigReload(enrollmentCode: code))

@@ -2,6 +2,13 @@ import Cocoa
 import Combine
 import SwiftUI
 
+private final class NotchNotificationHost: NSHostingView<NotchNotificationWindowView> {
+    // 配对时用户常在其他应用里。让非激活面板的首击直接送到按钮。
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        rootView.vm.payload?.pairingRequest != nil || super.acceptsFirstMouse(for: event)
+    }
+}
+
 final class NotchNotificationWindow: NSPanel {
     override init(
         contentRect: NSRect,
@@ -81,9 +88,9 @@ final class NotchNotificationWindowController: NSWindowController {
         let vm = NotchNotificationViewModel()
         self.vm = vm
 
-        let hostingController = NSHostingController(rootView: NotchNotificationWindowView(vm: vm))
-        hostingController.sizingOptions = []
-        contentViewController = hostingController
+        let host = NotchNotificationHost(rootView: NotchNotificationWindowView(vm: vm))
+        host.sizingOptions = []
+        window.contentView = host
 
         let measuredNotch = screen.notchSize
         let notchSize = measuredNotch == .zero ? CGSize(width: 150, height: 28) : measuredNotch
@@ -169,10 +176,11 @@ final class NotchNotificationWindowController: NSWindowController {
         shrinkWorkItem = nil
         cancellables.removeAll()
         vm?.onDismiss = nil
+        vm?.onPairingDecision = nil
         vm = nil
         window?.orderOut(nil)
+        window?.contentView = nil
         window?.close()
-        contentViewController = nil
         window = nil
     }
 }

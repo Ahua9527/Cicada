@@ -249,11 +249,12 @@ public final class CicadaCLI {
         do {
             let config = configStore.exists() ? try configStore.load() : CicadaConfig.defaultConfig()
             var updated = config
-            if let relayURL {
-                updated.relayURL = relayURL
+            let invitation = relayURL.map(CicadaConfig.parseRelayAddress)
+            if let invitation {
+                updated.relayURL = invitation.address
                 updated.autoConnect = !updated.isPlaceholderRelayURL
             }
-            let trimmedEnrollment = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedEnrollment = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? invitation?.code
             if let explicitCode = trimmedEnrollment {
                 guard !explicitCode.isEmpty else {
                     return .failure("--enrollment-code 不能为空")

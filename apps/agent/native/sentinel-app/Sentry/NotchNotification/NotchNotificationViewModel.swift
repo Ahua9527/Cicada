@@ -1,3 +1,4 @@
+import CicadaCore
 import CoreGraphics
 import Foundation
 import SwiftUI
@@ -24,6 +25,7 @@ final class NotchNotificationViewModel: ObservableObject {
     )
 
     var onDismiss: (() -> Void)?
+    var onPairingDecision: ((PendingPairingRequest, Bool) -> Void)?
 
     func showNotification(_ payload: NotchNotificationPayload) {
         self.payload = payload

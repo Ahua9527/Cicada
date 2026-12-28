@@ -372,11 +372,11 @@ public final class RelayDaemonService: NSObject {
         let message: String
         switch status {
         case 401:
-            message = "Relay 需要有效的一次性注册码（HTTP 401），请在「设置 → 连接」填入新注册码后重连"
+            message = "远程服务未授权，请使用管理员提供的邀请链接连接"
         case 403:
-            message = "Relay 拒绝注册码或设备身份不匹配（HTTP 403），请核对注册码或先在 Relay 重置设备绑定"
+            message = "远程服务拒绝连接，请联系管理员核对设备授权"
         case 409:
-            message = "一次性注册码已被使用（HTTP 409），请签发新注册码后重试"
+            message = "远程服务未接受本次连接，请向管理员获取新邀请链接"
         default:
             message = "Relay 握手被拒绝（HTTP \(status)）"
         }
