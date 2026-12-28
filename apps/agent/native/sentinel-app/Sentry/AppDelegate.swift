@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     private var displayAssertionID: IOPMAssertionID = 0
     private let startupCheckProvider: StartupCheckProviding
     private let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    private var windowCloseObserver: NSObjectProtocol?
 
     @Published private(set) var startupDiagnostics: [StartupDiagnostic] = []
 
@@ -49,7 +50,33 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_: Notification) {
         let showMenuBarIcon = UserDefaults.standard.object(forKey: "cicada.ui.showMenuBarIcon") as? Bool ?? true
-        NSApp.setActivationPolicy(showMenuBarIcon ? .accessory : .regular)
+        // 启动时若会打开主窗口或引导页，保持 .regular 策略，确保跳转系统设置授权后仍可通过 Dock / ⌘Tab 切回引导页；
+        // 当所有控制中心窗口关闭后自动恢复 .accessory 菜单栏常驻模式。
+        if isRunningTests {
+            NSApp.setActivationPolicy(showMenuBarIcon ? .accessory : .regular)
+        } else {
+            NSApp.setActivationPolicy(.regular)
+            windowCloseObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let closingWindow = note.object as? NSWindow,
+                      SentinelController.isControlCenterWindow(closingWindow)
+                else { return }
+                Task { @MainActor [weak self] in
+                    guard self != nil else { return }
+                    let menuBarMode = UserDefaults.standard.object(forKey: "cicada.ui.showMenuBarIcon") as? Bool ?? true
+                    guard menuBarMode, !AppModel.shared.privacyShield.isEngaged else { return }
+                    let hasOtherControlWindow = NSApp.windows.contains {
+                        $0 !== closingWindow && $0.isVisible && SentinelController.isControlCenterWindow($0)
+                    }
+                    if !hasOtherControlWindow {
+                        NSApp.setActivationPolicy(.accessory)
+                    }
+                }
+            }
+        }
         let registrationAction = StartupRegistrationPolicy.action(
             isRunningTests: isRunningTests,
             environment: ProcessInfo.processInfo.environment,
@@ -84,6 +111,10 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         AppModel.shared.config.flushPendingSentrySave()
         // ⭐ P4 新增：停止 AppModel 轮询
         AppModel.shared.stopPolling()
+        if let observer = windowCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+            windowCloseObserver = nil
+        }
         PrivacyShieldWindowController.shared.dismissAllScreens()
         SentinelNotifierServer.shared.stop()
         SentinelIPCServer.shared.stop()

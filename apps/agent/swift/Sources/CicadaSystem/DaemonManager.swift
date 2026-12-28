@@ -80,9 +80,13 @@ public final class DaemonManager {
     }
 
     public func status() -> DaemonStatus {
-        let installed = fm.fileExists(atPath: RuntimePaths.daemonPlistPath)
+        let plistInstalled = fm.fileExists(atPath: RuntimePaths.daemonPlistPath)
         let list = runner.run("/bin/launchctl", args: ["list"], timeoutMs: 5_000)
-        let running = list.code == 0 && list.stdout.contains(RuntimePaths.daemonLabel)
+        // 校验 launchctl list 第一列 PID 为真实正整数（排除已退出任务的 "-"），并探测 daemon.sock 兼容 SMAppService。
+        let launchdRunning = list.code == 0 && Self.hasLiveLaunchdPID(listOutput: list.stdout, label: RuntimePaths.daemonLabel)
+        let socketRunning = Self.isDaemonSocketAlive(path: RuntimePaths.daemonSocketPath)
+        let running = launchdRunning || socketRunning
+        let installed = plistInstalled || running
 
         return DaemonStatus(
             installed: installed,
@@ -90,6 +94,42 @@ public final class DaemonManager {
             plistPath: RuntimePaths.daemonPlistPath,
             binaryPath: RuntimePaths.resolveDaemonSourceBinaryPath()
         )
+    }
+
+    static func hasLiveLaunchdPID(listOutput: String, label: String) -> Bool {
+        for rawLine in listOutput.split(separator: "\n") {
+            let parts = rawLine.split(whereSeparator: { $0 == "\t" || $0 == " " })
+            guard parts.count >= 3, parts[2] == Substring(label) else { continue }
+            if let pid = Int(parts[0]), pid > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isDaemonSocketAlive(path: String) -> Bool {
+        guard FileManager.default.fileExists(atPath: path) else { return false }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var timeout = timeval(tv_sec: 0, tv_usec: 300_000)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard path.utf8.count < maxLen else { return false }
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.initializeMemory(as: CChar.self, repeating: 0)
+            _ = path.withCString { src in
+                strncpy(buf.baseAddress?.assumingMemoryBound(to: CChar.self), src, maxLen - 1)
+            }
+        }
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
     }
 
     public func logPaths() -> [String] {

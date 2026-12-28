@@ -66,9 +66,19 @@ the Mac agent for its first connection; afterwards the device ID stays bound to 
 later connections need no code. Devices bound before this release are not affected. Failure codes
 and the wire format are in [Agent Registration](../../packages/shared/COMMANDS.md#agent-registration).
 
-The Mac agent does not send enrollment codes yet; that support ships separately. Until it does, only
-devices bound before this release can connect, and a device that is reset cannot register again, so
-do not reset devices in the meantime.
+Pass the one-time enrollment code to the Mac agent via **Cicada.app → 设置 → 连接** (the enrollment
+code field is cleared immediately after connecting and never written to disk) or via CLI:
+
+```bash
+cicada setup --relay-url 'https://relay.example.com' --enrollment-code 'cicada_enroll_...'
+```
+
+For MCP clients (e.g. Claude Code / Cursor), create an MCP capability grant on each Mac (pass
+`--token <same_cicada_tk>` on additional Macs to manage multiple Macs from one MCP config):
+
+```bash
+cicada grant create --mcp --name "Claude MCP"
+```
 
 ## Administrator device recovery
 

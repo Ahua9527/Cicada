@@ -4,7 +4,11 @@
 <dict>
   <key>CFBundleIdentifier</key>
   <string>com.cicada.agent</string>
-  <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>Cicada uses Bluetooth access to read and toggle the Mac Bluetooth power state.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Cicada uses the local network to pair with and receive encrypted control commands from your iPhone on the same Wi-Fi.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_cicada._tcp</string>
+  </array>
 </dict>
 </plist>

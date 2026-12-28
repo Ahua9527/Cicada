@@ -34,7 +34,8 @@ final class SleepHoldControlServer {
     }
 
     func acquireInstanceLock() -> Bool {
-        let lockPath = socketPath + ".lock"
+        // 全局统一锁路径，防止 SMAppService 系统守护与传统 CLI LaunchDaemon 双开互抢全局 SleepDisabled。
+        let lockPath = "/var/tmp/cicada-sleephold.lock"
         let parent = URL(fileURLWithPath: lockPath).deletingLastPathComponent().path
         try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
         let candidate = open(lockPath, O_CREAT | O_RDWR, 0o600)
@@ -101,6 +102,8 @@ final class SleepHoldControlServer {
         }
     }
 
+    private let clientQueue = DispatchQueue(label: "com.cicada.sleephold.clients", qos: .userInitiated, attributes: .concurrent)
+
     private func acceptLoop() {
         while running {
             let clientFd = accept(fd, nil, nil)
@@ -109,8 +112,13 @@ final class SleepHoldControlServer {
             }
             var noSigPipe: Int32 = 1
             _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-            handleClient(clientFd)
-            close(clientFd)
+            var timeout = timeval(tv_sec: 2, tv_usec: 0)
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            clientQueue.async { [weak self] in
+                defer { close(clientFd) }
+                self?.handleClient(clientFd)
+            }
         }
     }
 

@@ -90,14 +90,6 @@ export class SessionController {
     }
 
     try {
-      const sessionId = target;
-      const sessionManager = env.CICADA_SESSIONS.get(env.CICADA_SESSIONS.idFromName(sessionId));
-      const headers = new Headers(request.headers);
-      headers.set('X-Session-ID', sessionId);
-      headers.set('Upgrade', 'websocket');
-      headers.set('Connection', 'Upgrade');
-      headers.set('X-Request-ID', requestId);
-
       const deviceId = request.headers.get('x-device-id');
       const publicKey = request.headers.get('x-agent-identity-public-key');
       if (!deviceId || !publicKey) {
@@ -120,6 +112,15 @@ export class SessionController {
           { status: 400 }
         );
       }
+
+      const sessionId = target;
+      // 按稳定 deviceId 定位唯一设备房间 DO，避免每次重连随机 live-<uuid> 泄漏大量僵尸房间并确保旧连接被 AGENT_REPLACED 替换。
+      const sessionManager = env.CICADA_SESSIONS.get(env.CICADA_SESSIONS.idFromName(deviceId));
+      const headers = new Headers(request.headers);
+      headers.set('X-Session-ID', sessionId);
+      headers.set('Upgrade', 'websocket');
+      headers.set('Connection', 'Upgrade');
+      headers.set('X-Request-ID', requestId);
       headers.set('X-Device-ID', deviceId);
       headers.set('X-Agent-Identity-Public-Key', publicKey);
       for (const [source, targetHeader] of [

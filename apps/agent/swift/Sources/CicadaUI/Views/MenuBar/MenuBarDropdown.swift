@@ -41,7 +41,7 @@ public struct MenuBarDropdown: View {
                             .font(CicadaTypography.bodyStrong)
                             .foregroundStyle(CicadaPalette.inkPrimary(isDark: isDark))
                     }
-                    Text("\(appModel.localInstrument.formattedLeaseDuration) · \(statusDetail)")
+                    Text("\(appModel.localInstrument.formattedDisplayLeaseDuration) · \(statusDetail)")
                         .font(CicadaTypography.caption)
                         .monospacedDigit()
                         .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
@@ -52,7 +52,33 @@ public struct MenuBarDropdown: View {
             .padding(DesignMetrics.Spacing.s3)
             .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.md)
 
-            // 主操作：一键开启 / 解除隐私幕帘（蝉翼翡翠青主按钮 + 微交互）
+            // 主操作：告警/守护中优先提供一键解除或停止，空闲/幕帘下切换隐私幕帘
+            if appModel.sentinels.state == .warning || appModel.sentinels.state == .running {
+                Button {
+                    Task {
+                        if appModel.sentinels.state == .warning {
+                            await appModel.sentinels.unlock()
+                        } else {
+                            await appModel.sentinels.stop()
+                        }
+                        await appModel.sentinels.refresh()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: appModel.sentinels.state == .warning ? "bell.slash.fill" : "shield.slash.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(appModel.sentinels.state == .warning ? "解除离席告警" : "停止离席守护")
+                            .font(CicadaTypography.bodyStrong)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(CicadaPalette.crimsonAccent(isDark: isDark))
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                }
+                .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.01))
+            }
+
             Button {
                 appModel.privacyShield.toggle()
             } label: {
@@ -148,7 +174,13 @@ public struct MenuBarDropdown: View {
         if appModel.sentinels.state == .running || appModel.sentinels.state == .warning {
             return appModel.sentinels.state.title
         }
-        return appModel.privacyShield.isEngaged ? appModel.privacyShield.activeTheme.displayName : "保持常亮"
+        if appModel.privacyShield.isEngaged {
+            return appModel.privacyShield.activeTheme.displayName
+        }
+        let isAwakeActive = appModel.sleepHold.isActive
+            || appModel.localInstrument.nativePowerAssertionActive
+            || appModel.localInstrument.activeLeaseRemainingSeconds > 0
+        return isAwakeActive ? "保持常亮" : "待命就绪"
     }
 
     private var statusDetail: String {

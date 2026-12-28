@@ -358,7 +358,7 @@ struct GalleryControlCenterView: View {
                                 .foregroundStyle(inkSecondary)
                         }
                         Spacer()
-                        Text(currentAwayMode == .systemLock ? "LOCK" : appModel.localInstrument.formattedLeaseDuration)
+                        Text(currentAwayMode == .systemLock ? "LOCK" : appModel.localInstrument.formattedDisplayLeaseDuration)
                             .font(CicadaTypography.displayMetric)
                             .monospacedDigit()
                             .tracking(-1.2)
@@ -401,7 +401,9 @@ struct GalleryControlCenterView: View {
 
                         MicroBentoTile(
                             title: "离席守护",
-                            value: appModel.config.sentry.hasTriggerEnabled ? "锁屏即守护" : "已关闭",
+                            value: appModel.config.sentry.hasTriggerEnabled
+                                ? (appModel.config.sentry.hasNotificationEnabled ? "锁屏即守护" : "未配告警方式")
+                                : "已关闭",
                             systemImage: "eye",
                             activeSystemImage: "eye.fill",
                             isOn: appModel.config.sentry.hasTriggerEnabled,
@@ -412,6 +414,10 @@ struct GalleryControlCenterView: View {
                             }
                             appModel.config.sentry.sentryTriggersPowerEnabled = newState
                             appModel.config.sentry.sentryTriggersInternetEnabled = newState
+                            if newState && !appModel.config.sentry.hasNotificationEnabled {
+                                appModel.config.sentry.sentryAlarmsSoundsEnabled = true
+                                appModel.localInstrument.toastMessage = "已开启离席守护与本机告警音（可在设置中配置 Bark 手机推送）"
+                            }
                         }
                     }
 
@@ -478,6 +484,12 @@ struct GalleryControlCenterView: View {
                     case .awake:
                         if privacyShield.isEngaged {
                             Task { await privacyShield.requestUnlock() }
+                        }
+                        if appModel.sentinels.state == .running || appModel.sentinels.state == .warning {
+                            Task {
+                                await appModel.sentinels.stop()
+                                await appModel.sentinels.refresh()
+                            }
                         }
                     case .privacyShield:
                         appModel.privacyShield.engage()
@@ -1937,18 +1949,29 @@ struct GalleryControlCenterView: View {
 
     private var heroTitle: String {
         switch currentAwayMode {
-        case .awake: return "保持常亮"
+        case .awake:
+            return (isSleepGuardActive || appModel.localInstrument.activeLeaseRemainingSeconds > 0) ? "保持常亮" : "待命就绪"
         case .privacyShield: return appModel.privacyShield.activeTheme.displayName
-        case .systemLock: return "已经锁屏"
+        case .systemLock: return appModel.sentinels.state == .warning ? "异常告警中" : "已经锁屏"
         }
     }
 
     private var heroSubtitle: String {
         let hostName = localHostName ?? hardware.displayName
         switch currentAwayMode {
-        case .awake: return "\(hostName) · 到时恢复休眠"
+        case .awake:
+            if appModel.localInstrument.activeLeaseRemainingSeconds > 0 {
+                return "\(hostName) · 定时保持唤醒，到时恢复休眠"
+            }
+            if isSleepGuardActive {
+                return "\(hostName) · \(hardware.sleepTileActiveSubtitle)"
+            }
+            return "\(hostName) · 拖动下方滑块可开启定时唤醒"
         case .privacyShield: return "\(hostName) · 屏幕防窥保护中"
-        case .systemLock: return "\(hostName) · 离席守护已开启"
+        case .systemLock:
+            return appModel.sentinels.state == .warning
+                ? "\(hostName) · 检测到异常，点击「常亮」可解除守护"
+                : "\(hostName) · 离席守护已开启"
         }
     }
 

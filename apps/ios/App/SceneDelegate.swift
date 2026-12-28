@@ -16,7 +16,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let directory = DeviceDirectory.persistent()
         let authStore = AuthorizationStore()
         let prober = HTTPHealthRouteProber.makeProber()
-        let routeSelector = RouteSelector(prober: prober)
+        let routeSelector = RouteSelector(monitorNetworkChanges: true, prober: prober)
         let client = CicadaControlClient(
             directory: directory,
             authorizationStore: authStore,

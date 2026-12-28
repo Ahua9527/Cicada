@@ -215,8 +215,25 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function extractBearerHeader(request: Request): string | undefined {
-  const auth = request.headers.get('Authorization') ?? request.headers.get('authorization') ?? '';
-  return /^Bearer\s+cicada_tk_[A-Za-z0-9_-]+$/.test(auth) ? auth : undefined;
+  const auth = (request.headers.get('Authorization') ?? request.headers.get('authorization') ?? '').trim();
+  const match = /^bearer\s+(cicada_tk_[A-Za-z0-9_-]+)$/i.exec(auth);
+  return match ? `Bearer ${match[1]}` : undefined;
+}
+
+const TOOL_NAME_ALIASES: Record<string, McpToolName> = {
+  device_list: 'device.list',
+  device_status: 'device.status',
+  work_session_start: 'work_session.start',
+  work_session_stop: 'work_session.stop',
+  privacy_shield_enable: 'privacy_shield.enable',
+  privacy_shield_disable: 'privacy_shield.disable',
+};
+
+function normalizeToolName(raw: string): McpToolName | null {
+  if ((MCP_TOOL_NAMES as readonly string[]).includes(raw)) {
+    return raw as McpToolName;
+  }
+  return TOOL_NAME_ALIASES[raw] ?? null;
 }
 
 export async function handleMcpJsonRpcRequest(
@@ -304,16 +321,16 @@ async function handleToolsCall(
   }
 
   if (!isPlainObject(params) || typeof params.name !== 'string') {
-    return jsonRpcError(id, -32602, 'Invalid params: tool name is required.', 400);
+    return jsonRpcError(id, -32602, 'Invalid params: tool name is required.', 200);
   }
 
-  const toolName = params.name as McpToolName;
-  if (!(MCP_TOOL_NAMES as readonly string[]).includes(toolName)) {
+  const toolName = normalizeToolName(params.name);
+  if (!toolName) {
     return jsonRpcError(
       id,
       -32602,
       `Unknown or disallowed MCP tool: ${params.name}`,
-      400,
+      200,
       { code: 'tool_not_allowed' }
     );
   }
@@ -345,14 +362,14 @@ async function handleToolsCall(
       id,
       -32602,
       'Invalid params: every device tool requires an explicit valid device_id (MAC_<32 hex>).',
-      400,
+      200,
       { code: 'invalid_device_id' }
     );
   }
 
   const validation = validateToolArguments(toolName, args);
   if (!validation.ok) {
-    return jsonRpcError(id, -32602, validation.error, 400, { code: validation.code });
+    return jsonRpcError(id, -32602, validation.error, 200, { code: validation.code });
   }
 
   const command = TOOL_TO_COMMAND[toolName];

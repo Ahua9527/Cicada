@@ -134,7 +134,7 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
     private let socketPath: String
     private let timeoutMs: Int
 
-    public init(socketPath: String = RuntimePaths.daemonSocketPath, timeoutMs: Int = 1000) {
+    public init(socketPath: String = RuntimePaths.daemonSocketPath, timeoutMs: Int = 3000) {
         self.socketPath = socketPath
         self.timeoutMs = timeoutMs
     }

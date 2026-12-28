@@ -51,6 +51,8 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private var foregroundObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
     private var showingLockConfirmation = false
+    private var statusSyncTask: Task<Void, Never>?
+    private var mutationEpoch: UInt64 = 0
 
     public init(client: CicadaControlClient, pairingManager: PairingManager) {
         self.client = client
@@ -85,6 +87,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.client.routeSelector.invalidateAllRoutes()
             self?.startBonjourEndpointRefresher()
             self?.syncActiveDeviceStatusSilently()
         }
@@ -733,6 +736,11 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 dispatchCommand("privacy_shield_disable") { [weak self] in
                     self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = actualMode }
                 }
+            } else if actualMode == .systemLock {
+                // 系统锁屏无法从远端免密解锁，恢复选中态并给出明确提示。
+                let lockIdx = ProtectionVisualMode.allCases.firstIndex(of: .systemLock) ?? 2
+                protectionSegment.setSelectedIndex(lockIdx, animated: true)
+                showToast("电脑处于系统锁屏状态，需在电脑端验证身份解锁", isError: false)
             }
         case .privacyShield:
             showingLockConfirmation = false
@@ -762,25 +770,33 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         rollback: (() -> Void)? = nil
     ) {
         guard let device = client.directory.activeDevice else { return }
-        let request = ControlCommandRequest(deviceId: device.deviceId, command: command, params: params)
+        mutationEpoch &+= 1
+        statusSyncTask?.cancel()
+        let targetDeviceId = device.deviceId
+        let request = ControlCommandRequest(deviceId: targetDeviceId, command: command, params: params)
         Task { [weak self] in
             guard let self else { return }
             let result = await self.client.execute(request, isHighRisk: isHighRisk)
             await MainActor.run {
+                let isStillActive = (self.client.directory.activeDevice?.deviceId == targetDeviceId)
                 switch result {
                 case let .success(output):
                     if output.response.ok {
                         onSuccess?()
-                        if let msg = output.response.message, !msg.isEmpty {
+                        if isStillActive, let msg = output.response.message, !msg.isEmpty {
                             self.showToast(msg, isError: false)
                         }
                     } else {
                         rollback?()
-                        self.showToast(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
+                        if isStillActive {
+                            self.showToast(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
+                        }
                     }
                 case let .failure(error):
                     rollback?()
-                    self.showToast(Self.describe(error), isError: true)
+                    if isStillActive {
+                        self.showToast(Self.describe(error), isError: true)
+                    }
                 }
                 self.reloadFromDirectory()
             }
@@ -789,11 +805,15 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
     private func syncActiveDeviceStatusSilently() {
         guard let device = client.directory.activeDevice else { return }
+        statusSyncTask?.cancel()
+        let startEpoch = mutationEpoch
         let req = ControlCommandRequest(deviceId: device.deviceId, command: "status")
-        Task { [weak self] in
+        statusSyncTask = Task { [weak self] in
             guard let self else { return }
             _ = await self.client.execute(req)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard self.mutationEpoch == startEpoch else { return }
                 self.reloadFromDirectory()
             }
         }
@@ -848,7 +868,9 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             pairingManager: pairingManager,
             prefilledURI: prefilledURI
         ) { [weak self] in
+            self?.client.routeSelector.invalidateAllRoutes()
             self?.reloadFromDirectory()
+            self?.syncActiveDeviceStatusSilently()
         }
         presentDetentSheet(sheet)
     }

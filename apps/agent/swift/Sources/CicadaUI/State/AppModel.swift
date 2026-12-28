@@ -64,6 +64,11 @@ public final class AppModel: ObservableObject {
         sleepHold.serviceInstalled && sleepHold.serviceResponding
     }
 
+    /// SleepHold 合盖防休眠租约当前是否激活（供宿主权限引导中心同步开关状态）。
+    public var isSleepHoldActive: Bool {
+        sleepHold.isActive
+    }
+
     /// 供宿主权限引导中心主动刷新 SleepHold 状态。
     @discardableResult
     public func refreshSleepHold() async -> Bool {

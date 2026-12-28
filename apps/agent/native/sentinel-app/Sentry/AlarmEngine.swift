@@ -126,6 +126,34 @@ enum AlarmEngine {
         return volume
     }
 
+    static func readSystemMuted() -> Bool? {
+        let device = defaultSpeakerDevice()
+        guard device != kAudioObjectUnknown else { return nil }
+        var muted: UInt32 = 0
+        var size = UInt32(MemoryLayout.size(ofValue: muted))
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &muted)
+        guard status == noErr else { return nil }
+        return muted != 0
+    }
+
+    static func setSystemMuted(_ muted: Bool) {
+        let device = defaultSpeakerDevice()
+        guard device != kAudioObjectUnknown else { return }
+        var muteVal: UInt32 = muted ? 1 : 0
+        let size = UInt32(MemoryLayout.size(ofValue: muteVal))
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectSetPropertyData(device, &address, 0, nil, size, &muteVal)
+    }
+
     static func setSystemVolume(_ volume: Float) {
         if volume > 0 {
             var muteVal = 0

@@ -25,12 +25,21 @@ public final class DeviceDetailViewController: UIViewController {
     private let statusBannerDot = UIView()
     private let statusBannerLabel = UILabel()
     private let haptic = UIImpactFeedbackGenerator(style: .light)
+    private var foregroundObserver: NSObjectProtocol?
+    private var isSentryTransitionInFlight = false
+    private var isShowingAlarmBanner = false
 
     public init(deviceId: String, client: CicadaControlClient, pairingManager: PairingManager? = nil) {
         self.deviceId = deviceId
         self.client = client
         self.pairingManager = pairingManager
         super.init(nibName: nil, bundle: nil)
+    }
+
+    deinit {
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
     }
 
     @available(*, unavailable)
@@ -44,6 +53,13 @@ public final class DeviceDetailViewController: UIViewController {
         navigationController?.setNavigationBarHidden(false, animated: true)
         title = client.directory.device(for: deviceId)?.displayName ?? "电脑控制"
         buildUI()
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.syncLiveStatusSilently()
+        }
         syncState()
     }
 
@@ -278,6 +294,7 @@ public final class DeviceDetailViewController: UIViewController {
         textCol.axis = .vertical
         textCol.spacing = 3
 
+        control.accessibilityLabel = title
         let row = UIStackView(arrangedSubviews: [textCol, control])
         row.axis = .horizontal
         row.alignment = .center
@@ -323,7 +340,11 @@ public final class DeviceDetailViewController: UIViewController {
         sentrySwitch.setOn(device.sentryArmed, animated: false)
         unlockAlarmButton.isHidden = !device.sentryAlarming
         if device.sentryAlarming {
+            isShowingAlarmBanner = true
             showBanner("电脑正在触发离席警报，请及时检查或点击下方解除告警", isError: true)
+        } else if isShowingAlarmBanner {
+            isShowingAlarmBanner = false
+            statusBannerContainer.isHidden = true
         }
         let idx = ShieldMaterialTheme.allCases.firstIndex(of: device.shieldTheme) ?? 0
         shieldThemeSegment.setSelectedIndex(idx, animated: false)
@@ -338,11 +359,16 @@ public final class DeviceDetailViewController: UIViewController {
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "解除告警", style: .destructive) { [weak self] _ in
             guard let self else { return }
-            self.triggerCommand("sentry_unlock", isHighRisk: true) {
-                self.syncState()
-            }
+            let previousAlarming = self.client.directory.device(for: self.deviceId)?.sentryAlarming ?? true
             self.client.directory.update(deviceId: self.deviceId) { $0.sentryAlarming = false }
             self.unlockAlarmButton.isHidden = true
+            self.isShowingAlarmBanner = false
+            self.triggerCommand("sentry_unlock", isHighRisk: true) { [weak self] in
+                guard let self else { return }
+                self.client.directory.update(deviceId: self.deviceId) { $0.sentryAlarming = previousAlarming }
+                self.unlockAlarmButton.isHidden = !previousAlarming
+                self.syncState()
+            }
         })
         present(alert, animated: true)
     }
@@ -385,6 +411,11 @@ public final class DeviceDetailViewController: UIViewController {
     }
 
     private func sentryChanged(on: Bool) {
+        guard !isSentryTransitionInFlight else {
+            let current = client.directory.device(for: deviceId)?.sentryArmed ?? !on
+            sentrySwitch.setOn(current, animated: true)
+            return
+        }
         guard on else {
             let alert = UIAlertController(
                 title: "关闭离席守护",
@@ -396,20 +427,28 @@ public final class DeviceDetailViewController: UIViewController {
             })
             alert.addAction(UIAlertAction(title: "关闭守护", style: .destructive) { [weak self] _ in
                 guard let self else { return }
+                let previousAlarming = self.client.directory.device(for: self.deviceId)?.sentryAlarming ?? false
                 self.client.directory.update(deviceId: self.deviceId) {
                     $0.sentryArmed = false
                     $0.sentryAlarming = false
                 }
                 self.unlockAlarmButton.isHidden = true
+                self.isShowingAlarmBanner = false
                 self.triggerCommand("sentry_stop", isHighRisk: true) { [weak self] in
                     guard let self else { return }
-                    self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = true }
+                    self.client.directory.update(deviceId: self.deviceId) {
+                        $0.sentryArmed = true
+                        $0.sentryAlarming = previousAlarming
+                    }
                     self.sentrySwitch.setOn(true, animated: true)
+                    self.unlockAlarmButton.isHidden = !previousAlarming
                 }
             })
             present(alert, animated: true)
             return
         }
+        isSentryTransitionInFlight = true
+        sentrySwitch.isUserInteractionEnabled = false
         client.directory.update(deviceId: deviceId) { $0.sentryArmed = true }
 
         // 开启「离席守护」前先锁定电脑屏幕，再启动异常监测：
@@ -417,6 +456,12 @@ public final class DeviceDetailViewController: UIViewController {
         let needsLockFirst = client.directory.device(for: deviceId)?.protectionMode != .systemLock
         Task { [weak self] in
             guard let self else { return }
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.isSentryTransitionInFlight = false
+                    self?.sentrySwitch.isUserInteractionEnabled = true
+                }
+            }
             if needsLockFirst {
                 let lockRes = await self.client.execute(
                     ControlCommandRequest(deviceId: self.deviceId, command: "lock"),
@@ -690,20 +735,27 @@ public final class PairingRadarSheetViewController: UIViewController {
             stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -28),
         ])
 
-        let liveBrowser = BonjourDeviceBrowser(pairingManager: pairingManager) { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.reloadDiscoveredList()
-            }
-        }
-        browser = liveBrowser
-        liveBrowser.start()
-
         if let prefilled = prefilledURI, !prefilled.isEmpty {
             navigationController?.sheetPresentationController?.selectedDetentIdentifier = .large
             DispatchQueue.main.async { [weak self] in
                 self?.submitPairingURI()
             }
         }
+    }
+
+    public override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // 扫码页取消返回后重启局域网发现，避免全屏 modal 触发 viewWillDisappear 后雷达永久停摆。
+        if browser == nil {
+            let liveBrowser = BonjourDeviceBrowser(pairingManager: pairingManager) { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.reloadDiscoveredList()
+                }
+            }
+            browser = liveBrowser
+            liveBrowser.start()
+        }
+        reloadDiscoveredList()
     }
 
     @objc private func dismissSelf() {
@@ -751,9 +803,12 @@ public final class PairingRadarSheetViewController: UIViewController {
 
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        pairingTask?.cancel()
-        pairingTask = nil
+        if isBeingDismissed || navigationController?.isBeingDismissed == true {
+            pairingTask?.cancel()
+            pairingTask = nil
+        }
         browser?.stop()
+        browser = nil
     }
 
     private func reloadDiscoveredList() {
@@ -1144,15 +1199,15 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         }
 
         var channels: [(title: String, endpoint: String, active: Bool, rtt: String)] = [
-            ("同网直连", device.lanEndpoint?.host ?? "未发现", device.activeRoute == .lan && device.isOnline, device.activeRoute == .lan ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
+            ("同网直连", device.lanEndpoint?.host ?? "未发现", device.activeRoute == .lan && device.isOnline, (device.activeRoute == .lan && device.isOnline) ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
         ]
         if let vpnHost = device.vpnEndpoint?.host {
             channels.append(
-                ("专网直连", vpnHost, device.activeRoute == .vpn && device.isOnline, device.activeRoute == .vpn ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命")
+                ("专网直连", vpnHost, device.activeRoute == .vpn && device.isOnline, (device.activeRoute == .vpn && device.isOnline) ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命")
             )
         }
         channels.append(
-            ("远程连接", device.relayEndpoint?.host ?? "未设置", device.activeRoute == .relay && device.isOnline, device.activeRoute == .relay ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命")
+            ("远程连接", device.relayEndpoint?.host ?? "未设置", device.activeRoute == .relay && device.isOnline, (device.activeRoute == .relay && device.isOnline) ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命")
         )
 
         for ch in channels {

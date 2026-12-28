@@ -77,11 +77,24 @@ public final class ConfigModel: ObservableObject {
 
             if let daemonClient {
                 let code = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
-                await Task.detached(priority: .userInitiated) {
-                    _ = try? daemonClient.relayConfigReload(enrollmentCode: code)
+                let reloadResult: Result<DaemonControlResponse, Error> = await Task.detached(priority: .userInitiated) {
+                    do {
+                        return .success(try daemonClient.relayConfigReload(enrollmentCode: code))
+                    } catch {
+                        return .failure(error)
+                    }
                 }.value
+                switch reloadResult {
+                case let .success(resp) where resp.ok:
+                    connectionSaveState = .ok
+                case let .success(resp):
+                    connectionSaveState = .err(resp.error ?? "远程地址已保存，但后台服务重载失败")
+                case .failure:
+                    connectionSaveState = .err("远程地址已保存，但无法连接后台服务（请先开启后台服务后再试）")
+                }
+            } else {
+                connectionSaveState = .ok
             }
-            connectionSaveState = .ok
         } catch {
             connectionSaveState = .err(error.localizedDescription)
         }

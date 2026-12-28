@@ -925,7 +925,7 @@ describe('SessionManagerDO real entry points', () => {
 
       const response = await upgrade(room, { 'X-Agent-Identity-Public-Key': 'other-key' });
 
-      expect(response.status).toBe(429);
+      expect(response.status).toBe(403);
       expect(await response.json()).toEqual({
         success: false,
         error: 'Agent identity key does not match first-seen binding.',
@@ -949,8 +949,11 @@ describe('SessionManagerDO real entry points', () => {
 
       const response = await upgrade(room, {});
 
-      expect(response.status).toBe(429);
-      expect(await response.json()).toMatchObject({ error: 'registry down' });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({
+        code: 'agent_registry_sync_failed',
+        error: 'Agent registry is temporarily unavailable.',
+      });
     });
 
     it('keeps the registry online when the agent reconnects within the grace period', async () => {
@@ -1040,7 +1043,7 @@ describe('SessionManagerDO real entry points', () => {
         }),
       ]);
 
-      // 同一个码不能再给别的设备用；失败的升级响应里带着具体错误码。
+      // 同一个码不能再给别的设备用；失败的升级响应里带着具体错误码与语义状态码。
       const reused = await upgradeThroughWorker(
         otherDeviceId,
         enrollmentRegistration(enrollmentCode, {
@@ -1048,8 +1051,167 @@ describe('SessionManagerDO real entry points', () => {
           signedDeviceId: otherDeviceId,
         })
       );
-      expect(reused.status).toBe(429);
+      expect(reused.status).toBe(409);
       expect(await reused.json()).toMatchObject({ code: 'agent_enrollment_code_used' });
+    });
+
+    it('resolves renewed/upgraded shared-token grant instead of shadowing with older revoked grant', async () => {
+      const token = 'cicada_tk_shared_renewed_token';
+      const digest = createHash('sha256').update(token).digest();
+      const tokenHash = digest
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/g, '');
+      const now = Date.now();
+      const room = new SessionManagerDO(createMockState(deviceId), {} as Env);
+      const agent = createMockSocket();
+      await room.addRelaySocket('session-renew', agent as unknown as WebSocket, { deviceId });
+
+      const env = createNamespaceEnv(() => room);
+      const registry = createRegistry(
+        {
+          [registryKey]: [
+            {
+              deviceId,
+              connected: true,
+              liveSessionId: 'session-renew',
+              lastSeen: now,
+              clientGrants: [
+                activeGrant({
+                  grantId: 'grant-old-revoked',
+                  tokenHash,
+                  allowedCommands: ['ping'],
+                  revokedAt: now - 10_000,
+                  updatedAt: now - 10_000,
+                }),
+                activeGrant({
+                  grantId: 'grant-new-active',
+                  tokenHash,
+                  allowedCommands: ['ping', 'work_session_start'],
+                  updatedAt: now,
+                }),
+              ],
+            },
+          ],
+        },
+        env
+      );
+
+      const pending = post(
+        registry,
+        '/v1/control/command',
+        { device_id: deviceId, command: 'work_session_start', request_id: 'req-renew' },
+        { Authorization: `Bearer ${token}` }
+      );
+      await tick();
+      const dispatched = agent.sent().find(msg => msg.type === 'control_command');
+      expect(dispatched?.data?.grantId).toBe('grant-new-active');
+      agent.emit('message', {
+        data: JSON.stringify({
+          type: 'control_result',
+          data: {
+            requestId: dispatched.data.requestId,
+            command: 'work_session_start',
+            ok: true,
+            success: true,
+            message: 'ok',
+          },
+        }),
+      });
+      const resp = await pending;
+      expect(resp.status).toBe(200);
+    });
+
+    it('returns 401/403 from /registry/mcp/authorized-devices when token is unknown or revoked', async () => {
+      const now = Date.now();
+      const revokedToken = 'cicada_tk_revoked_mcp_token';
+      const revokedHash = createHash('sha256')
+        .update(revokedToken)
+        .digest()
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/g, '');
+
+      const registry = createRegistry({
+        [registryKey]: [
+          {
+            deviceId,
+            connected: true,
+            lastSeen: now,
+            clientGrants: [
+              activeGrant({
+                grantId: 'grant-revoked',
+                tokenHash: revokedHash,
+                revokedAt: now - 1000,
+              }),
+            ],
+          },
+        ],
+      });
+
+      const unknownResp = await post(
+        registry,
+        '/registry/mcp/authorized-devices',
+        {},
+        { Authorization: 'Bearer cicada_tk_unknown_token' }
+      );
+      expect(unknownResp.status).toBe(401);
+
+      const revokedResp = await post(
+        registry,
+        '/registry/mcp/authorized-devices',
+        {},
+        { Authorization: `Bearer ${revokedToken}` }
+      );
+      expect(revokedResp.status).toBe(403);
+      expect(await revokedResp.json()).toMatchObject({ code: 'grant_revoked' });
+    });
+
+    it('self-heals ghost-online registry state when room returns 503 and supports DO alarm offline sync', async () => {
+      const storedValues: Record<string, any> = {};
+      const emptyRoom = new SessionManagerDO(createMockState(deviceId), {} as Env);
+      const token = 'cicada_tk_ghost_test';
+      const tokenHash = createHash('sha256')
+        .update(token)
+        .digest()
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/g, '');
+      storedValues[registryKey] = [
+        {
+          deviceId,
+          connected: true,
+          liveSessionId: 'stale-session',
+          lastSeen: Date.now(),
+          clientGrants: [activeGrant({ tokenHash, allowedCommands: ['ping'] })],
+        },
+      ];
+      const registry = createRegistry(storedValues, createNamespaceEnv(() => emptyRoom));
+
+      const res = await post(
+        registry,
+        '/v1/control/command',
+        { device_id: deviceId, command: 'ping', request_id: 'req-ghost' },
+        { Authorization: `Bearer ${token}` }
+      );
+      expect(res.status).toBe(503);
+      expect(storedValues[registryKey][0].connected).toBe(false);
+
+      // Alarm flushes persisted pending offline state after DO eviction.
+      const roomStorage: Record<string, any> = {
+        pending_agent_offline: { deviceId, sessionId: 'session-alarm' },
+      };
+      storedValues[registryKey][0].connected = true;
+      storedValues[registryKey][0].liveSessionId = 'session-alarm';
+      const alarmRoom = new SessionManagerDO(
+        createMockState(deviceId, roomStorage),
+        createNamespaceEnv(() => registry)
+      );
+      await alarmRoom.alarm();
+      expect(storedValues[registryKey][0].connected).toBe(false);
     });
 
     describe('grant_update', () => {

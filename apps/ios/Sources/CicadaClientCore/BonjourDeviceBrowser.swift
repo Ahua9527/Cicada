@@ -61,6 +61,7 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
     }
 
     private func handleBrowseResults(_ results: Set<NWBrowser.Result>) {
+        var activeDeviceIds = Set<String>()
         for result in results {
             guard case let .bonjour(txtRecord) = result.metadata else { continue }
             var dict: [String: String] = [:]
@@ -89,7 +90,12 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
             else {
                 continue
             }
+            activeDeviceIds.insert(discovered.deviceId)
             pairingManager.recordDiscoveredDevice(discovered)
+        }
+        // 移除已下线或停止广播的幽灵设备，保持附近电脑列表与真实局域网一致。
+        for existing in pairingManager.discoveredDevices where !activeDeviceIds.contains(existing.deviceId) {
+            pairingManager.removeDiscoveredDevice(deviceId: existing.deviceId)
         }
         onDevicesChanged?(pairingManager.discoveredDevices)
     }
