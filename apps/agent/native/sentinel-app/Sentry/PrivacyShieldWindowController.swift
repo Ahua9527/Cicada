@@ -1,16 +1,19 @@
 import AppKit
 import CicadaUI
+import Combine
 import LocalAuthentication
 import SwiftUI
 import SystemSettingsKit
 
-/// 物理屏保持遮挡。只有确认本机输入已过滤后，才让远程操作到达原来的工作窗口。
+/// 两种幕帘都可拨开查看。只有确认本机输入已过滤后，才让远程操作到达工作窗口。
 @MainActor
 final class PrivacyShieldWindowController: NSObject {
     static let shared = PrivacyShieldWindowController()
 
     private var windows: [CGDirectDisplayID: PrivacyShieldOverlayWindow] = [:]
     private let inputFilter = PrivacyShieldInputFilter()
+    private var localPointer: CGPoint?
+    private weak var pointerWindow: PrivacyShieldOverlayWindow?
     private weak var boundModel: PrivacyShieldModel?
     private var weatherController: ShieldWeatherController?
     private var savedPresentationOptions: NSApplication.PresentationOptions?
@@ -47,6 +50,11 @@ final class PrivacyShieldWindowController: NSObject {
         model.onEngageChanged = { [weak self, weak model] engaged in
             guard let self, let model else { return }
             if engaged {
+                // IPC 可直接接管正在交互的本机幕帘。先收起所有屏幕的透视，再尝试启用过滤器。
+                if !model.prefersLocalInteraction, model.inputMode == .localInteractive {
+                    model.inputMode = .inactive
+                    self.windows.values.forEach { $0.applyInputMode(.inactive) }
+                }
                 if model.environment.scene == .clock || model.environment.scene == .live {
                     self.weatherController?.beginIfAlreadyAuthorized()
                 }
@@ -88,10 +96,10 @@ final class PrivacyShieldWindowController: NSObject {
     private static func prepareLocalEngagement() -> Bool {
         guard !AXIsProcessTrusted() else { return true }
         let alert = NSAlert()
-        alert.messageText = "允许 Cicada 在幕帘期间暂停本机键鼠"
-        alert.informativeText = "要继续用远程桌面操作，请在「\(permissionName)」中允许 Cicada，再开启幕帘。也可以只遮挡屏幕，此时远端会看到幕帘。"
+        alert.messageText = "允许远程幕帘拦截本机桌面操作"
+        alert.informativeText = "要继续使用远程桌面，请在「\(permissionName)」中允许 Cicada，再开启远程幕帘。选择只遮挡屏幕时，远端也会看到幕帘。"
         alert.addButton(withTitle: "前往系统设置")
-        alert.addButton(withTitle: "只开启本机幕帘")
+        alert.addButton(withTitle: "只遮挡屏幕")
         alert.addButton(withTitle: "取消")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
@@ -116,6 +124,7 @@ final class PrivacyShieldWindowController: NSObject {
     // 新屏先补帘，待系统给出稳定的屏幕列表后再移除断开屏的窗口。
     @objc private func screensChanged() {
         guard let model = boundModel, model.isEngaged else { return }
+        resetLocalPointer()
         let screens = NSScreen.screens
         guard !screens.isEmpty else {
             suspendInput()
@@ -129,16 +138,14 @@ final class PrivacyShieldWindowController: NSObject {
             window.setFrame(screen.frame, display: false)
             if windows[id] == nil || window.isPrimary != (index == 0) {
                 window.isPrimary = index == 0
-                window.contentView = NSHostingView(
-                    rootView: PrivacyShieldOverlayView(model: model, enablePassiveTouchID: window.isPrimary)
+                window.contentView = PrivacyShieldHost(
+                    rootView: PrivacyShieldOverlayView(
+                        model: model, enablePassiveTouchID: window.isPrimary, pointer: window.pointer
+                    )
                 )
                 windows[id] = window
             }
-            if model.inputMode == .inactive {
-                window.sharingType = .none
-            } else {
-                window.setRemote(model.inputMode == .remote && inputFilter.isActive)
-            }
+            window.applyInputMode(model.inputMode, filterActive: inputFilter.isActive)
             window.orderFrontRegardless()
         }
         for id in Set(windows.keys).subtracting(current) {
@@ -169,7 +176,8 @@ final class PrivacyShieldWindowController: NSObject {
         authentication?.invalidate()
         authentication = nil
         model.inputMode = .suspended
-        windows.values.forEach { $0.setRemote(false) }
+        resetLocalPointer()
+        windows.values.forEach { $0.applyInputMode(.suspended) }
         inputFilter.stop()
         restorePresentation()
     }
@@ -193,20 +201,26 @@ final class PrivacyShieldWindowController: NSObject {
             return
         }
         switch model.inputMode {
-        case .authenticating:
+        case .authenticating, .localInteractive:
             return
         case .remote:
             if !inputFilter.isActive || !AXIsProcessTrusted() { fallBackToLocal() }
         case .localOnly where !retry:
             return
         default:
-            enableRemoteInput()
+            if model.prefersLocalInteraction {
+                takeLocalFocus(.localInteractive)
+            } else {
+                enableRemoteInput()
+            }
         }
     }
 
     private func enableRemoteInput() {
         guard let model = boundModel, model.isEngaged else { return }
-        guard inputFilter.start(onInterruption: { [weak self, weak model] reason in
+        guard inputFilter.start(onLocalPointer: { [weak self] type, location, delta in
+            self?.moveLocalPointer(type, location: location, delta: delta)
+        }, onInterruption: { [weak self, weak model] reason in
             guard let self, let model, model.inputMode == .remote else { return }
             switch reason {
             case .ownerRequested:
@@ -223,20 +237,57 @@ final class PrivacyShieldWindowController: NSObject {
         }
         model.isThemeHubOpen = false
         model.inputMode = .remote
-        windows.values.forEach { $0.setRemote(true) }
+        windows.values.forEach { $0.applyInputMode(.remote, filterActive: true) }
         restorePresentation()
+    }
+
+    // 被拦截的鼠标不能移动远端的系统指针。单独累计物理位移，按屏幕路由到对应幕帘。
+    private func moveLocalPointer(_ type: CGEventType, location: CGPoint, delta: CGVector) {
+        guard boundModel?.inputMode == .remote, boundModel?.allowsDesktopReveal == true else { return }
+        var point = localPointer ?? location
+        if localPointer != nil && (type == .mouseMoved || type == .leftMouseDragged) {
+            point.x += delta.dx
+            point.y += delta.dy
+        }
+        guard let window = windows.values.first(where: { $0.frame.contains(point) }) ?? pointerWindow ?? primaryWindow else { return }
+        let frame = window.frame
+        let clamped = CGPoint(x: min(frame.maxX - 1, max(frame.minX, point.x)),
+                              y: min(frame.maxY - 1, max(frame.minY, point.y)))
+        let crossedScreen = pointerWindow != nil && pointerWindow !== window
+        if pointerWindow !== window {
+            pointerWindow?.pointer.send(.exited)
+            pointerWindow = window
+        }
+        localPointer = clamped
+        let position = CGPoint(x: clamped.x - frame.minX, y: frame.maxY - clamped.y)
+        switch type {
+        case .mouseMoved: window.pointer.send(.moved(position))
+        case .leftMouseDown: window.pointer.send(.pressed(position))
+        case .leftMouseDragged:
+            // 换屏后从新屏边缘重新起笔，不连接两块屏幕上的擦痕。
+            window.pointer.send(crossedScreen ? .pressed(position) : .dragged(position))
+        case .leftMouseUp: window.pointer.send(.released)
+        default: break
+        }
+    }
+
+    private func resetLocalPointer() {
+        pointerWindow?.pointer.send(.exited)
+        pointerWindow = nil
+        localPointer = nil
     }
 
     private func fallBackToLocal() {
         let reason = AXIsProcessTrusted()
-            ? "本机键鼠过滤不可用，已切换为本机幕帘。请解除后重试。"
-            : "仅本机遮挡，远程操作已暂停。请在「系统设置 → 隐私与安全性 → \(Self.permissionName)」中允许 Cicada 后重试。"
+            ? "无法拦截本机操作，屏幕仍完全遮挡。请解除后重试。"
+            : "屏幕仍完全遮挡，远程操作已暂停。请在「系统设置 → 隐私与安全性 → \(Self.permissionName)」中允许 Cicada 后重试。"
         takeLocalFocus(.localOnly(reason))
     }
 
     private func takeLocalFocus(_ mode: PrivacyShieldInputMode) {
         boundModel?.inputMode = mode
-        windows.values.forEach { $0.setRemote(false) }
+        resetLocalPointer()
+        windows.values.forEach { $0.applyInputMode(mode) }
         if !NSApp.isActive {
             previousApp = NSWorkspace.shared.frontmostApplication
         } else if let keyWindow = NSApp.keyWindow, !(keyWindow is PrivacyShieldOverlayWindow) {
@@ -252,7 +303,7 @@ final class PrivacyShieldWindowController: NSObject {
         }
         if NSApp.activationPolicy() == .regular && savedPresentationOptions == nil {
             savedPresentationOptions = NSApp.presentationOptions
-            NSApp.presentationOptions = [.autoHideDock, .autoHideMenuBar, .disableHideApplication, .disableProcessSwitching]
+            NSApp.presentationOptions = [.hideDock, .hideMenuBar, .disableHideApplication, .disableProcessSwitching]
         }
         NSApp.activate(ignoringOtherApps: true)
         primaryWindow?.makeKeyAndOrderFront(nil)
@@ -271,10 +322,13 @@ final class PrivacyShieldWindowController: NSObject {
             savedActivationPolicy = nil
         }
         if NSApp.isActive && !workspacePaused && boundModel?.inputMode != .suspended {
-            if let previousApp {
+            if let previousApp, !previousApp.isTerminated {
                 previousApp.activate(options: [])
             } else if previousKeyWindow?.isVisible == true {
                 previousKeyWindow?.makeKey()
+            } else if boundModel?.inputMode == .remote, NSApp.keyWindow is PrivacyShieldOverlayWindow {
+                // 从菜单栏开启时可能没有可恢复的主窗口。不能让旧幕帘继续接收远端键盘。
+                NSApp.deactivate()
             }
         }
         previousApp = nil
@@ -282,6 +336,7 @@ final class PrivacyShieldWindowController: NSObject {
     }
 
     func dismissAllScreens() {
+        resetLocalPointer()
         authentication?.invalidate()
         authentication = nil
         inputFilter.stop()
@@ -342,8 +397,18 @@ private extension NSScreen {
     }
 }
 
+private final class PrivacyShieldHost: NSHostingView<PrivacyShieldOverlayView> {
+    // 副屏和验证返回后的窗口可能尚未获得焦点。让起笔也交给幕帘手势。
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        rootView.model.inputMode == .localInteractive || super.acceptsFirstMouse(for: event)
+    }
+}
+
 private final class PrivacyShieldOverlayWindow: NSPanel {
+    private static let backdrop = NSColor(srgbRed: 0.18, green: 0.25, blue: 0.34, alpha: 1)
+
     var isPrimary = false
+    let pointer = PassthroughSubject<ShieldPointerEvent, Never>()
     override var canBecomeKey: Bool { !ignoresMouseEvents }
 
     init() {
@@ -351,16 +416,39 @@ private final class PrivacyShieldOverlayWindow: NSPanel {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         isFloatingPanel = true
+        isMovable = false
         level = .screenSaver
         isOpaque = true
-        backgroundColor = NSColor(srgbRed: 0.18, green: 0.25, blue: 0.34, alpha: 1)
+        backgroundColor = Self.backdrop
         hasShadow = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
     }
 
-    func setRemote(_ enabled: Bool) {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // 本机只操作幕帘，不能用 ⌘Q、⌘W 或 ⌘, 触发后台菜单。保留系统锁屏快捷键。
+        if !ignoresMouseEvents, event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .mouseMoved, acceptsMouseMovedEvents, !ignoresMouseEvents {
+            let point = event.locationInWindow
+            pointer.send(.moved(CGPoint(x: point.x, y: frame.height - point.y)))
+        }
+        super.sendEvent(event)
+    }
+
+    func applyInputMode(_ mode: PrivacyShieldInputMode, filterActive: Bool = false) {
+        let remote = mode == .remote && filterActive
+        let interactive = mode == .localInteractive || remote
+        // 本机的透视区域仍保留一层极淡的底色，避免窗口服务器将点击送给桌面。
+        backgroundColor = interactive ? Self.backdrop.withAlphaComponent(0.04) : Self.backdrop
+        isOpaque = !interactive
+        acceptsMouseMovedEvents = mode == .localInteractive
         // .none 的效果取决于系统及远端采集方式，不能作为访问控制。
-        sharingType = enabled ? .none : .readOnly
-        ignoresMouseEvents = enabled
+        sharingType = remote || mode == .inactive ? .none : .readOnly
+        ignoresMouseEvents = remote
     }
 }

@@ -19,6 +19,7 @@ final class PrivacyShieldInputFilter {
 
     private var tap: CFMachPort?
     private var interruption: ((Interruption) -> Void)?
+    private var localPointer: ((CGEventType, CGPoint, CGVector) -> Void)?
 
     deinit {
         if let tap { CFMachPortInvalidate(tap) }
@@ -29,7 +30,10 @@ final class PrivacyShieldInputFilter {
         return CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap)
     }
 
-    func start(onInterruption: @escaping (Interruption) -> Void) -> Bool {
+    func start(
+        onLocalPointer: @escaping (CGEventType, CGPoint, CGVector) -> Void,
+        onInterruption: @escaping (Interruption) -> Void
+    ) -> Bool {
         stop()
         guard AXIsProcessTrusted(),
               let port = CGEvent.tapCreate(
@@ -57,11 +61,13 @@ final class PrivacyShieldInputFilter {
             return false
         }
         interruption = onInterruption
+        localPointer = onLocalPointer
         return true
     }
 
     func stop() {
         interruption = nil
+        localPointer = nil
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
@@ -90,6 +96,16 @@ final class PrivacyShieldInputFilter {
         // 放行进程合成的事件（远程控制和 GUI 自动化）。来源 PID 不能用于鉴别授权身份。
         if event.getIntegerValueField(.eventSourceUnixProcessID) > 0 {
             return Unmanaged.passUnretained(event)
+        }
+        // 本机事件仍在这里消费。只转交幕帘所需的位置和位移，不把点击重新投递给系统。
+        if let tap, type == .mouseMoved || type == .leftMouseDown || type == .leftMouseDragged || type == .leftMouseUp {
+            let location = event.unflippedLocation
+            let delta = CGVector(dx: event.getDoubleValueField(.mouseEventDeltaX), dy: -event.getDoubleValueField(.mouseEventDeltaY))
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.tap === tap else { return }
+                self.localPointer?(type, location, delta)
+            }
+            return nil
         }
         if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
             switch Int(event.getIntegerValueField(.keyboardEventKeycode)) {

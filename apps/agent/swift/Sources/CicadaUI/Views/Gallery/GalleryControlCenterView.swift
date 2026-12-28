@@ -427,7 +427,24 @@ struct GalleryControlCenterView: View {
 
             // 右区：三档离开保护切换 + 2×2 核心开关微便当（充裕留白与基线对齐）
             VStack(spacing: DesignMetrics.Spacing.s4) {
-                awayModeSegmentedBar
+                HStack(spacing: DesignMetrics.Spacing.s2) {
+                    awayModeSegmentedBar
+                        .help(privacyShield.isEngaged ? privacyShield.inputMode.statusText : "开启幕帘后，可拨开查看桌面，不能操作下方窗口")
+                    if currentAwayMode == .awake {
+                        Button {
+                            privacyShield.startRemoteShield()
+                        } label: {
+                            Label("远程幕帘", systemImage: "desktopcomputer")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(inkPrimary)
+                                .frame(width: 108, height: 46)
+                                .background(recessedWell, in: Capsule())
+                                .overlay(Capsule().strokeBorder(hairline, lineWidth: 1))
+                        }
+                        .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
+                        .help("远端可操作桌面，本机只能拨开幕帘查看")
+                    }
+                }
 
                 VStack(spacing: DesignMetrics.Spacing.s4) {
                     HStack(spacing: DesignMetrics.Spacing.s4) {
@@ -510,9 +527,8 @@ struct GalleryControlCenterView: View {
                 ),
                 CicadaSegmentOption(
                     value: AwayProtectionMode.privacyShield,
-                    title: "幕帘",
-                    systemImage: "sparkles",
-                    activeSystemImage: "sparkles",
+                    title: privacyShield.inputMode == .remote ? "远程幕帘" : "幕帘",
+                    systemImage: privacyShield.inputMode == .remote ? "desktopcomputer" : "sparkles",
                     tintOverride: CicadaPalette.jadeAccent(isDark: isDark)
                 ),
                 CicadaSegmentOption(

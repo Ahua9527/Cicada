@@ -189,7 +189,9 @@ final class SentinelIPCServer {
                     let message: String
                     switch shield.inputMode {
                     case .remote:
-                        message = "隐私幕帘已开启（\(shield.activeTheme.displayName)），本机键鼠已暂停"
+                        message = "远程幕帘已开启（\(shield.activeTheme.displayName)），本机可拨开查看，不能操作桌面"
+                    case .localInteractive:
+                        message = "本机幕帘正在使用，远程幕帘未就绪"
                     case .localOnly(let reason):
                         message = reason
                     case .authenticating:

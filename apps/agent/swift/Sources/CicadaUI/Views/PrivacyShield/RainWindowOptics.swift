@@ -1,136 +1,176 @@
-// 三种透明光学材质共用的天光散射、擦雾雨窗与物理水珠着色器（直接叠加在真实窗口之上，无内置风景画）。
+// 三种幕帘共用的天空、降水和雨窗表面光学。
 let rainWindowOptics = #"""
-
-constexpr sampler windowSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
-
-// 两层云的透光量缓慢错开，沿真实太阳入射方向在白纱、玻璃与雾面上形成自然明暗波动。
-static float cloudLight(float2 uv, constant ShieldUniforms& u) {
-    float2 d = (uv - u.lightPos) * float2(u.resolution.x / max(1.0, u.resolution.y), 1.0);
-    float across = d.x + d.y * (u.lightPos.x - 0.5) * 1.7;
-    float t = u.time * (0.105 + 0.20 * u.wind);
-    float light = 0.25 * sin(7.0 * across + t) + 0.12 * sin(13.0 * across - d.y * 2.1 + t * 1.67 - 1.2);
-    return light * u.direct * smoothstep(0.0, 0.46, u.clouds);
+// 三种材质共享同一片天光。低分辨率绘制云层与远景，玻璃和水珠在各自的表面采样。
+static float rainLayer(float2 p, float scale, float speed, float seed, constant ShieldUniforms& u) {
+    float2 q = float2(p.x - p.y * u.crosswind * 0.38, p.y);
+    q *= float2(58.0, 5.0) * scale;
+    float lane = hash21(float2(floor(q.x), seed));
+    q.y += lane * 5.4 - u.time * speed * (0.72 + 0.63 * lane);
+    float2 id = floor(q) + seed;
+    float2 r = hash22(id);
+    float2 d = fract(q) - (0.20 + r * 0.60);
+    float width = 0.018 + r.y * 0.027;
+    float length = 0.05 + 0.11 * lane;
+    float streak = (1.0 - smoothstep(0.0, width + 0.025, abs(d.x))) * (1.0 - smoothstep(0.0, length, abs(d.y)));
+    return streak * smoothstep(0.96 - u.rain * 0.68, 1.0 - u.rain * 0.55, hash21(id + 17.8));
 }
 
-// 内侧水汽膜：指尖擦过后透出底层真实窗口，随后 4 秒自然复雾。
-static float innerFilm(float wipe) {
-    return 1.0 - 0.92 * smoothstep(0.0, 0.90, wipe);
+// 雨夜、薄暮时被雾和水珠散射的远处灯光，亮度随天光和能见度变化。
+static float3 distantLights(float2 p, float scale, float seed) {
+    float2 q = p * scale;
+    float2 cell = floor(q) + seed;
+    float2 r = hash22(cell);
+    float2 d = fract(q) - (0.24 + 0.52 * hash22(cell + 7.1));
+    float radius = 0.045 + r.x * r.x * 0.12;
+    float r2 = dot(d, d) / (radius * radius);
+    float falloff = exp(-1.25 * r2) + 0.12 * exp(-0.21 * r2);
+    float3 tint = mix(float3(0.42, 0.74, 1), float3(1.0, 0.59, 0.26), step(0.35, r.y));
+    return tint * falloff * smoothstep(0.57, 0.98, hash21(cell - 13.3));
 }
 
-// 实况降雨丝与飘雪粒子层（仅在实况天气有雨/雪时出现，透明叠在真实窗口与玻璃上）。
-static float4 weatherPrecipitation(
-    float2 uv,
-    constant ShieldUniforms& u,
-    constant PhysicsSnowflake* snow
-) {
-    float aspect = u.resolution.x / max(1.0, u.resolution.y);
-    float3 col = float3(0.0);
-    float alpha = 0.0;
+fragment float4 skyFragment(VertexOut in [[stage_in]], constant ShieldUniforms& u [[buffer(0)]]) {
+    float2 uv = in.uv;
+    float aspect = u.resolution.x / u.resolution.y;
+    float2 p = uv * float2(aspect, 1.0);
+    float2 ray = (uv - u.lightPos) * float2(aspect, 1.0);
+    float r2 = dot(ray, ray);
+    float height = smoothstep(0.0, 0.74, uv.y);
+    float day = u.dayFactor;
+    float gold = u.goldenFactor;
+    float3 nightTop = float3(0.023, 0.043, 0.097);
+    float3 zenith = mix(nightTop, float3(0.26, 0.56, 0.84), day);
+    zenith = mix(zenith, float3(0.30, 0.37, 0.56), gold);
+    float3 horizon = mix(float3(0.13, 0.20, 0.31), float3(0.92, 0.94, 0.95), day);
+    horizon = mix(horizon, float3(1.0, 0.61, 0.34), gold);
+    float3 col = mix(zenith, horizon, height);
+    float cloudCover = u.clouds;
+    float2 wind = float2(u.drift * 0.024, u.time * 0.0009);
+    float2 q = p * float2(2.8, 5.4) - wind;
+    float high = fbm(q * 0.88 + float2(1.3, -0.72));
+    float low = fbm(q * 1.53 - wind * 1.6 + float2(high, high * 0.63));
+    float mass = high * 0.54 + low * 0.46;
+    float cloud = smoothstep(0.69 - cloudCover * 0.57, 0.93 - cloudCover * 0.57, mass);
+    float3 vapor = mix(float3(0.084, 0.115, 0.19), float3(0.86, 0.91, 0.96), day);
+    vapor = mix(vapor, float3(0.70, 0.50, 0.46), gold * 0.82);
+    vapor *= 1.05 - 0.37 * cloudCover * cloudCover + (0.46 - low) * 0.42;
+    col = mix(col, vapor, saturate(cloud * 0.83 + cloudCover * cloudCover * 0.21));
 
-    if (u.rain > 0.03) {
-        float2 q = float2(uv.x * aspect + uv.y * u.wind * 0.35, uv.y);
-        q *= float2(88.0, 7.5);
-        float variation = hash21(float2(floor(q.x), 14.3));
-        q.y += variation * 3.72 - u.time * (2.6 + variation * 1.8);
-        float2 id = floor(q);
-        float2 center = 0.25 + hash22(id) * 0.50;
-        float2 delta = (fract(q) - center) * float2(4.4, 4.8);
-        float streak = exp(-dot(delta, delta)) * step(1.0 - u.rain * 0.52, hash21(id + 23.1));
-        float3 rainTint = mix(float3(0.68, 0.78, 0.92), float3(0.92, 0.96, 1.0), u.dayFactor);
-        col += rainTint * streak * u.rain * 0.45;
-        alpha = max(alpha, streak * u.rain * 0.34);
+    float transmittance = (1.0 - 0.84 * cloud) * u.direct;
+    float broad = exp(-r2 * 3.0);
+    float aureole = 0.25 * broad + 0.54 * exp(-r2 * 37.0) + 0.72 * exp(-r2 * 390.0);
+    float sun = 1.0 - smoothstep(0.00032, 0.00062, r2);
+    float beam = noise2D(float2(ray.x / max(0.21, ray.y + 0.52) * 12.0 - wind.x, 1.4));
+    float shafts = (beam - 0.44) * 0.16 * cloudCover * smoothstep(0.03, 0.30, ray.y);
+    col += u.sunColor.rgb * (aureole * transmittance + gold * broad * 0.27 + shafts * u.direct);
+    col = mix(col, max(col, float3(1.0, 0.98, 0.85)), saturate(sun * transmittance * 2.9));
+
+    // 近地雾与高空云层的漂移速率不同，夜间不绘制太阳。
+    float2 nearP = p * float2(2.5, 5.8) - wind * 2.2;
+    float mist = fbm(nearP + 9.1);
+    float dusk = saturate(1.0 - day + gold * 0.7 + u.rain * 0.29);
+    float horizonBand = smoothstep(0.52, 0.85, uv.y + 0.16 * (mist - 0.45));
+    float3 ground = mix(float3(0.021, 0.043, 0.081), float3(0.19, 0.32, 0.41), day);
+    ground += float3(0.18, 0.15, 0.13) * u.snowfall * (0.22 + 0.78 * day);
+    ground = mix(ground, float3(0.34, 0.22, 0.23), gold);
+    col = mix(col, ground * (0.64 + 0.72 * mist), horizonBand * 0.93);
+    float fog = saturate(u.fog * (0.65 + 0.45 * mist) + u.rain * 0.17 * mist);
+    col = mix(col, u.ambient.rgb * (0.91 + 0.21 * mist), fog);
+    if (dusk > 0.001 && uv.y > 0.54) {
+        float3 lights = distantLights(p, 10.3, 31.7) + 0.60 * distantLights(p, 18.0, 7.3);
+        col += lights * dusk * horizonBand * (0.83 - 0.52 * fog);
     }
-
-    if (u.snowFactor > 0.03) {
-        uint count = min(u.snowCount, 64u);
-        for (uint i = 0; i < count; ++i) {
-            PhysicsSnowflake s = snow[i];
-            float2 d = (uv - s.position) * float2(aspect, 1.0);
-            float dist = length(d);
-            float r = s.size * 1.35;
-            if (dist < r * 2.1) {
-                float angle = atan2(d.y, d.x) + s.phase;
-                float hexStar = 0.74 + 0.26 * cos(angle * 6.0);
-                float core = 1.0 - smoothstep(r * 0.25, r * hexStar, dist);
-                float bokeh = exp(-pow(dist / max(0.001, r * 1.05), 2.0)) * 0.48;
-                float twinkle = 0.78 + 0.22 * sin(u.time * 2.8 + s.phase * 2.0);
-                float weight = (core * 0.82 + bokeh) * u.snowFactor * (0.35 + 0.65 * s.depth) * twinkle;
-                col += float3(0.93, 0.97, 1.0) * weight * 0.78;
-                alpha = max(alpha, weight * 0.58);
-            }
-        }
+    if (u.rain > 0.001) {
+        float rain = rainLayer(p, 1.7, 4.3, 5.1, u) * 0.21 + rainLayer(p, 0.94, 5.8, 13.4, u) * 0.42;
+        col += mix(u.ambient.rgb, float3(1), 0.38) * rain * sqrt(u.rain);
     }
+    return float4(saturate(col), 1);
+}
 
-    return float4(saturate(col), saturate(alpha));
+struct SnowOut {
+    float4 position [[position]];
+    float2 local;
+    float2 phaseDepth [[flat]];
+};
+
+vertex SnowOut snowVertex(uint vid [[vertex_id]], uint index [[instance_id]],
+                          constant ShieldUniforms& u [[buffer(0)]], constant PhysicsSnowflake* snow [[buffer(1)]]) {
+    PhysicsSnowflake s = snow[index];
+    float2 corner = float2(vid & 1, vid >> 1) * 2.0 - 1.0;
+    float2 uv = s.position + corner * s.size * 2.15 * float2(u.resolution.y / u.resolution.x, 1.0);
+    return {float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), corner, float2(s.phase, s.depth)};
+}
+
+fragment float4 snowFragment(SnowOut in [[stage_in]], constant ShieldUniforms& u [[buffer(0)]]) {
+    float depth = in.phaseDepth.y;
+    float2 p = in.local;
+    p.x *= 1 + 0.30 * sin(in.phaseDepth.x);
+    float r2 = dot(p, p);
+    float density = mix(0.52, 1.12, depth) * (1 - 0.28 * u.fog);
+    float flake = mix(exp(-r2 * 5.3), 1.0 - smoothstep(0.02, 0.39, r2), (1.0 - smoothstep(0.2, 0.54, abs(depth - 0.46))));
+    float3 color = mix(float3(0.63, 0.74, 0.91), float3(1.0), u.dayFactor);
+    return float4(color, saturate(flake * density * sqrt(u.snowfall)));
+}
+// 擦过的玻璃先保持短暂清晰。随着微滴从边缘长回，透光率按光学厚度指数衰减。
+static float clearFilm(float wipe, constant ShieldUniforms& u) {
+    float growth = saturate(1.0 - wipe / 0.84);
+    return exp(-4.0 * growth * growth) * (1.0 - smoothstep(0.72, 1.0, growth)) * u.reveal;
 }
 
 fragment float4 rainFogFragment(
     VertexOut in [[stage_in]],
     constant ShieldUniforms& u [[buffer(0)]],
-    constant PhysicsSnowflake* snow [[buffer(1)]],
-    texture2d<float> history [[texture(0)]]
+    texture2d<float> history [[texture(0)]],
+    texture2d<float> sky [[texture(1)]]
 ) {
     float2 uv = in.uv;
-    float aspect = u.resolution.x / max(1.0, u.resolution.y);
+    float aspect = u.resolution.x / u.resolution.y;
     float2 p = uv * float2(aspect, 1.0);
     float2 tracks = history.sample(windowSampler, uv).rg;
-    float film = innerFilm(tracks.x);
-    float trail = smoothstep(0.01, 0.94, tracks.y);
+    float wipe = clearFilm(tracks.x, u);
+    float trail = smoothstep(0.11, 0.97, tracks.y) * smoothstep(0.02, 0.30, u.wetness);
     float2 trailSlope = float2(dfdx(trail), dfdy(trail)) * u.resolution.y * 0.003;
-    float rim = length(float2(dfdx(tracks.x), dfdy(tracks.x))) * u.resolution.y * 0.022;
+    float rim = length(float2(dfdx(tracks.x), dfdy(tracks.x))) * u.resolution.y * 0.016;
 
     float body = fbm(p * float2(5.8, 3.2));
     float grain = hash21(floor(in.position.xy)) - 0.5;
     float drying = noise2D(p * float2(36.0, 24.0)) * 0.12 + body;
-    float mist = saturate(u.mist * (0.50 + drying * 0.95) + pow(uv.y, 4.0) * 0.11) * film;
-    float light = cloudLight(uv, u);
-
-    // 随真实昼夜、日照高度与云量自动演进的凝雾基底色（叠加在真实模糊窗口上方）
-    float3 nightVapor = float3(0.08, 0.13, 0.21);
-    float3 dayVapor = mix(float3(0.66, 0.74, 0.80), float3(0.56, 0.44, 0.35), u.goldenFactor * 0.72);
-    float3 overcastVapor = float3(0.46, 0.53, 0.60);
-    float3 baseDayVapor = mix(dayVapor, overcastVapor, smoothstep(0.35, 0.98, u.clouds) * 0.60);
-    float3 col = mix(nightVapor, baseDayVapor, u.dayFactor);
-
-    // 太阳方向微光散射 + 雾面颗粒肌理 + 指尖擦拭湿边 + 雨珠滑落湿道
-    float2 toSun = (uv - u.lightPos) * float2(aspect, 1.0);
-    float sunGlow = exp(-dot(toSun, toSun) * 2.4) * (0.14 + 0.34 * u.direct);
-    col += u.sunColor.rgb * (sunGlow + max(0.0, light) * 0.18) * (0.45 + 0.55 * mist);
-    col += (body - 0.48) * (0.045 * film + 0.075 * mist);
-    col += grain * 0.018 * (mist + 0.22);
-    col += u.sunColor.rgb * rim * exp(-abs(tracks.x - 0.40) * 8.0) * u.mist * 0.16;
-    col += float3(0.84, 0.92, 0.99) * trail * (1.0 - trail) * (0.12 + 0.18 * drying)
-         + u.sunColor.rgb * trailSlope.x * (0.035 + max(0.0, light) * 0.03);
-
-    // 凝结微雾透明度：起雾区域柔和遮挡防窥，擦净区域直接通透露出底层真实窗口
-    float baseAlpha = mix(0.74, 0.62, u.dayFactor);
-    float alpha = mix(0.06, baseAlpha, mist * (1.0 - 0.45 * trail));
-    alpha = max(alpha, rim * 0.22);
-
-    // 针尖凝结细珠（只出现在未被滑落水珠带走的雾面上）
-    if (u.wetness > 0.05) {
-        float2 cell = p * 46.0;
-        float2 id = floor(cell);
-        float2 point = hash22(id);
-        float density = smoothstep(0.38, 0.78, drying) * (0.50 + u.rain * 0.60);
-        if (point.x < density) {
-            float2 q = (fract(cell) - (hash22(id + 4.7) * 0.72 + 0.14)) * 15.0;
-            float size = (0.30 + 1.18 * point.y * point.y) * u.wetness;
-            float bead = (1.0 - trail) * (1.0 - smoothstep(size * 0.23, size + 0.43, length(q)));
-            float3 beadSpec = u.sunColor.rgb * smoothstep(0.18, 0.66, q.y) * (0.32 + max(0.0, light) * 0.26);
-            col = mix(col, col * 0.82 + beadSpec, bead * 0.78);
-            alpha = max(alpha, bead * 0.36);
-        }
+    float mist = saturate((0.17 + u.mist * 0.76) * (0.5 + drying) + pow(uv.y, 4.0) * 0.09);
+    float2 offset = (0.002 + 0.013 * mist) * float2(1.0 / aspect, 1.0);
+    float3 scene = sky.sample(windowSampler, uv).rgb;
+    float3 scattered = sky.sample(windowSampler, uv + offset).rgb + sky.sample(windowSampler, uv - offset).rgb
+                     + sky.sample(windowSampler, uv + float2(offset.x, -offset.y)).rgb
+                     + sky.sample(windowSampler, uv + float2(-offset.x, offset.y)).rgb;
+    float3 col = mix(scene, scattered * 0.25, 0.68 * mist);
+    float3 film = mix(u.ambient.rgb, float3(0.71, 0.79, 0.89), u.frost * 0.31);
+    col = mix(col, film, mist * 0.54);
+    col += (body - 0.47) * (0.045 + 0.10 * mist);
+    col += grain * (0.011 + 0.034 * mist);
+    col = mix(col, scene, trail * 0.48);
+    col += u.sunColor.rgb * (0.09 * min(1.0, rim) + clamp(trailSlope.x, -0.7, 0.7) * 0.058 + 0.11 * trail * (1.0 - trail));
+    if (u.frost > 0.001) {
+        float border = 1 - smoothstep(0.02, 0.38, min(min(uv.x, 1 - uv.x) * aspect, min(uv.y, 1 - uv.y)));
+        float ice = fbm(p * float2(39, 62) + 7.0 * body);
+        float crystal = smoothstep(0.36, 0.75, ice + (drying - 0.5) * 0.47);
+        col = mix(col, float3(0.79, 0.90, 1.0), u.frost * border * (0.12 + 0.54 * crystal));
     }
 
-    float4 precip = weatherPrecipitation(uv, u, snow);
-    col = mix(col, col + precip.rgb, precip.a);
-    alpha = max(alpha, precip.a);
-
+    // 贴在玻璃上的细小凝结珠，不跟随远处的风场平移。
+    if (u.wetness > 0.01) {
+        float2 cell = p * 58.0;
+        float2 id = floor(cell);
+        float2 point = hash22(id);
+        float density = smoothstep(0.34, 0.71, drying) * (0.46 + u.rain * 0.52);
+        float2 q = (fract(cell) - (hash22(id + 4.7) * 0.72 + 0.14)) * 10.0;
+        float size = (0.34 + 0.86 * point.y * point.y) * sqrt(u.wetness);
+        float bead = (1.0 - trail) * (1.0 - smoothstep(size * 0.30, size + 0.31, length(q)));
+        float sheen = smoothstep(0.02, 0.65, q.y) + 0.52 * smoothstep(0.32, 0.71, -q.y);
+        col += (sheen * u.sunColor.rgb * 0.40 - col * 0.23) * bead * smoothstep(point.x, point.x + 0.06, density);
+    }
     float2 v = uv - 0.5;
-    col *= 1.0 - 0.14 * dot(v, v);
-    col = softHighlightRolloff(col);
-    return float4(saturate(col), clamp(alpha, 0.0, 0.88));
+    col *= 1.0 - 0.19 * dot(v, v);
+    float snowLight = u.snowfall * max(0.0, scene.b - scattered.b * 0.25);
+    col = softHighlightRolloff(col) + float3(0.84, 0.91, 1) * snowLight * 0.70;
+    return float4(saturate(col), 1.0 - 0.97 * wipe);
 }
 
 struct BeadOut {
@@ -143,53 +183,56 @@ struct BeadOut {
     float stretch [[flat]];
 };
 
-// 每颗水珠只光栅化自己的小矩形，透明光学水滴直接浮在真实桌面与玻璃上方。
 vertex BeadOut beadVertex(
     uint vertexID [[vertex_id]], uint index [[instance_id]],
     constant ShieldUniforms& u [[buffer(0)]], constant PhysicsDroplet* beads [[buffer(1)]]
 ) {
     PhysicsDroplet d = beads[index];
     float2 corner = float2(vertexID & 1, vertexID >> 1) * 2.0 - 1.0;
-    float wet = smoothstep(0.0, 0.70, u.wetness + d.radius * 23.0 - 0.16 * hash21(d.position));
-    float radius = d.radius * wet * sqrt(max(0.0, u.wetness)) * (1.07 + 0.17 * sin(d.wobblePhase * 7.32));
-    float2 local = corner * 1.60;
-    float2 uv = d.position + radius * local * float2(u.resolution.y / max(1.0, u.resolution.x), d.stretch);
+    // 变长时收窄，保持投影面积。相位取自水珠自身，避免移动时按位置重采样导致闪烁。
+    float radius = d.radius * sqrt(u.wetness / d.stretch);
+    float2 local = corner * 1.52;
+    float2 uv = d.position + radius * local * float2(u.resolution.y / u.resolution.x, d.stretch);
     return {float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), uv, local, d.position, radius, d.wobblePhase, d.stretch};
 }
 
 fragment float4 beadFragment(
     BeadOut in [[stage_in]], constant ShieldUniforms& u [[buffer(0)]],
-    texture2d<float> history [[texture(0)]]
+    texture2d<float> history [[texture(0)]], texture2d<float> sky [[texture(1)]]
 ) {
     float2 p = in.local;
     float phase = in.phase;
-    p.x += 0.12 * sin(phase) * p.y + 0.043 * cos(p.y * 4.0 + phase);
-    p.x *= 1.0 - p.y * (0.12 + 0.09 * sin(phase * 3.0) + (in.stretch - 1.0) * 0.2);
-    p.y += 0.065 * sin(phase + p.x * 3.7) + 0.024 * sin(phase * 2.3 + p.x * 8.2);
+    // 接触线轻微不规则。滑落时上端收尖、下端积水。
+    p.x += 0.064 * sin(phase) * p.y + 0.031 * cos(p.y * 4.0 + phase);
+    p.x *= 1.0 - p.y * (0.073 + 0.06 * sin(phase * 3.0) + (in.stretch - 1.0) * 0.28);
+    p.y += 0.04 * sin(phase + p.x * 3.7) + 0.015 * sin(phase * 2.3 + p.x * 8.2);
     float r = length(p);
-    float aa = clamp(0.71 / max(0.1, in.radius * u.resolution.y), 0.035, 0.75);
+    float aa = clamp(0.72 / max(0.1, in.radius * u.resolution.y), 0.023, 0.75);
     if (r > 1.0 + aa) discard_fragment();
-
     float coverage = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, r);
-    float haze = u.mist * innerFilm(history.sample(windowSampler, in.uv, level(0)).r);
-    float3 n = normalize(float3(p.x, p.y / max(0.1, in.stretch), sqrt(max(0.025, 1.0 - 0.94 * r * r))));
+    float wipe = clearFilm(history.sample(windowSampler, in.uv, level(0)).r, u);
+    float3 n = normalize(float3(p.x, p.y / in.stretch, sqrt(max(0.018, 1.0 - 0.98 * r * r))));
 
-    // 水珠透明光学折射边缘 + 底部新月焦散 + 顶部高光点（不遮死底层真实桌面）
-    float3 bodyTint = mix(float3(0.16, 0.24, 0.34), float3(0.70, 0.78, 0.85), u.dayFactor);
-    float edge = smoothstep(0.62, 1.02, r);
-    float3 col = bodyTint * (1.0 - (0.48 - 0.16 * n.y) * edge);
-
-    float3 key = normalize(float3((u.lightPos.x - in.center.x) * 0.7, -0.65, 0.64));
-    float direct = u.direct + max(0.0, cloudLight(in.center, u));
-    float glint = pow(saturate(dot(n, key)), 64.0) * (0.35 + direct * 0.85);
-    float caustic = exp(-abs(r - 0.76) * 12.5) * smoothstep(0.30, 0.74, n.y) * (0.16 + direct * (0.38 + 0.14 * sin(phase)));
-    col += (glint + caustic) * u.sunColor.rgb;
-
-    float sheen = exp(-abs(r - 0.92) * 32.0) * max(0.0, -n.y + 0.18 * sin(phase));
-    col += sheen * mix(float3(0.24, 0.32, 0.42), float3(0.65, 0.74, 0.82), u.dayFactor);
-    col = softHighlightRolloff(col);
-
-    float beadAlpha = coverage * saturate(0.28 + edge * 0.38 + (glint + caustic) * 0.55 + haze * 0.10);
-    return float4(saturate(col), beadAlpha);
+    // 球冠水滴像小凸透镜。用水的折射率把同一片天光倒映到珠内，边缘转为暗部反射。
+    float3 ray = refract(float3(0, 0, -1), n, 1.0 / 1.333);
+    float2 aspect = float2(u.resolution.y / u.resolution.x, 1);
+    float2 offset = (ray.xy / max(0.15, -ray.z)) * aspect;
+    float2 refUV = in.center + offset * (1.1 + min(in.radius * 22, 0.34));
+    float3 transmitted = sky.sample(windowSampler, refUV, level(0)).rgb;
+    float3 reflected = sky.sample(windowSampler, in.center + aspect * n.xy * 0.42, level(0)).rgb;
+    float fresnel = 0.02 + 0.98 * pow(1.0 - n.z, 4.0);
+    float3 col = mix(transmitted, reflected, fresnel);
+    float edge = smoothstep(0.64, 1.0, r);
+    col *= 0.85 - 0.52 * edge - 0.18 * max(0.0, -n.y);
+    float2 sun = (u.lightPos - in.center) / aspect;
+    float3 key = normalize(float3(clamp(sun.x, -0.65, 0.65), min(-0.32, sun.y - 0.21), 0.77));
+    float spec = pow(saturate(dot(n, key)), 89.0);
+    float crescent = exp(-abs(r - 0.76) * 12.0) * smoothstep(0.31, 0.82, -dot(n.xy, key.xy) * 1.5);
+    float glint = spec * (0.61 + u.direct) + crescent * (0.32 + 0.64 * u.direct);
+    float rim = exp(-abs(r - 0.92) * 29.0) * max(0.0, -n.y);
+    float3 white = mix(float3(0.85, 0.93, 1.0), u.sunColor.rgb, 0.41 + 0.46 * u.direct);
+    col += white * (glint + 0.36 * rim);
+    float opacity = saturate(0.59 + 0.28 * edge + 0.7 * glint) * (1.0 - 0.96 * wipe);
+    return float4(saturate(col), coverage * opacity);
 }
 """#
