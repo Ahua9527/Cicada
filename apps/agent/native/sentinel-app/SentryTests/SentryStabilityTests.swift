@@ -3,6 +3,7 @@ import CicadaCore
 import CicadaUI
 import Combine
 import Darwin
+import SwiftUI
 import XCTest
 @testable import Sentry
 
@@ -779,6 +780,27 @@ final class SentryStabilityTests: XCTestCase {
                 durationMs: 500
             ),
         ])
+    }
+
+    @MainActor
+    func testShieldWindowFollowsScreenSizeAcrossLockTransitions() throws {
+        let model = PrivacyShieldModel()
+        let window = PrivacyShieldOverlayWindow()
+        defer { window.close() }
+        let screen = NSRect(x: 0, y: 0, width: 1512, height: 982)
+        window.setFrame(screen, display: false)
+        window.installContent(for: model, isPrimary: false)
+        let host = try XCTUnwrap(window.contentView as? NSHostingView<PrivacyShieldOverlayView>)
+        XCTAssertTrue(host.sizingOptions.isEmpty)
+
+        model.engage()
+        for mode in [PrivacyShieldInputMode.localInteractive, .authenticating, .suspended, .remote] {
+            model.inputMode = mode
+            window.applyInputMode(mode, filterActive: mode == .remote)
+            window.updateConstraintsIfNeeded()
+            window.layoutIfNeeded()
+            XCTAssertEqual(host.frame.size, screen.size)
+        }
     }
 
     /// 刘海窗口几何护栏:窗口必须贴合交互区,不再用全屏宽 frame 横贯屏幕顶部

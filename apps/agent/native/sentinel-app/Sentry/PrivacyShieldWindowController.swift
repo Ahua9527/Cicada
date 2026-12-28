@@ -106,12 +106,7 @@ final class PrivacyShieldWindowController: NSObject {
             let window = windows[id] ?? PrivacyShieldOverlayWindow()
             window.setFrame(screen.frame, display: false)
             if windows[id] == nil || window.isPrimary != (index == 0) {
-                window.isPrimary = index == 0
-                window.contentView = PrivacyShieldHost(
-                    rootView: PrivacyShieldOverlayView(
-                        model: model, enablePassiveTouchID: window.isPrimary, pointer: window.pointer
-                    )
-                )
+                window.installContent(for: model, isPrimary: index == 0)
                 windows[id] = window
             }
             window.applyInputMode(model.inputMode, filterActive: inputFilter.isActive)
@@ -385,10 +380,10 @@ private final class PrivacyShieldHost: NSHostingView<PrivacyShieldOverlayView> {
     }
 }
 
-private final class PrivacyShieldOverlayWindow: NSPanel {
+final class PrivacyShieldOverlayWindow: NSPanel {
     private static let backdrop = NSColor(srgbRed: 0.18, green: 0.25, blue: 0.34, alpha: 1)
 
-    var isPrimary = false
+    private(set) var isPrimary = false
     let pointer = PassthroughSubject<ShieldPointerEvent, Never>()
     override var canBecomeKey: Bool { !ignoresMouseEvents }
 
@@ -403,6 +398,16 @@ private final class PrivacyShieldOverlayWindow: NSPanel {
         backgroundColor = Self.backdrop
         hasShadow = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    }
+
+    func installContent(for model: PrivacyShieldModel, isPrimary: Bool) {
+        self.isPrimary = isPrimary
+        let host = PrivacyShieldHost(
+            rootView: PrivacyShieldOverlayView(model: model, enablePassiveTouchID: isPrimary, pointer: pointer)
+        )
+        // 幕帘尺寸由屏幕决定。避免锁屏切换时 SwiftUI 反复测量内容并更新窗口约束。
+        host.sizingOptions = []
+        contentView = host
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
