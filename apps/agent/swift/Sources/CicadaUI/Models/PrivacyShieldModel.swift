@@ -21,9 +21,9 @@ public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sen
 
     public var shortSubtitle: String {
         switch self {
-        case .sheerSilk: return "柔光遮挡，左右拖动可临时看桌面"
-        case .flutedGlass: return "竖纹模糊，按住屏幕可局部看桌面"
-        case .rainFog: return "水雾遮挡，滑动擦开后会自动复原"
+        case .sheerSilk: return "柔光微风白纱，持续遮蔽桌面内容"
+        case .flutedGlass: return "竖纹长虹棱镜，持续防窥保护"
+        case .rainFog: return "水雾雨窗遮挡，擦拭雾面自动复原"
         }
     }
 
@@ -193,6 +193,13 @@ public struct FogWipePoint: Identifiable, Equatable, Sendable {
     }
 }
 
+/// 隐私幕帘身份验证结果：区分认证成功、用户主动取消与真实认证失败。
+public enum PrivacyShieldAuthOutcome: Equatable, Sendable {
+    case authenticated
+    case cancelled
+    case failed(String?)
+}
+
 /// Privacy Shield 全局状态模型（由 AppModel 持有，服务控制仪、菜单栏与全屏幕帘窗口）。
 @MainActor
 public final class PrivacyShieldModel: ObservableObject {
@@ -230,7 +237,9 @@ public final class PrivacyShieldModel: ObservableObject {
 
     /// 宿主挂载钩子：开启/关闭全屏无边框窗口。
     public var onEngageChanged: ((Bool) -> Void)?
-    /// 宿主挂载钩子：Touch ID / 系统认证（返回 true 即解除幕帘）。
+    /// 宿主挂载钩子：带细粒度结果的 Touch ID / 系统认证（优先于 `onAuthenticateUnlock`，取消不计入失败次数）。
+    public var onAuthenticateUnlockOutcome: (() async -> PrivacyShieldAuthOutcome)?
+    /// 宿主挂载钩子：Touch ID / 系统认证（返回 true 即解除幕帘，兼容旧调用与单元测试）。
     public var onAuthenticateUnlock: (() async -> Bool)?
     /// 宿主挂载钩子：升级至真实系统锁屏（⌘⌃Q）。
     public var onEscalateToSystemLock: (() -> Void)?
@@ -255,9 +264,11 @@ public final class PrivacyShieldModel: ObservableObject {
         onEngageChanged?(true)
     }
 
-    /// 解除 Privacy Shield。
+    /// 解除 Privacy Shield（停止后台天气轮询但保留未过期的实况缓存，避免每次重新开启重复请求定位与 WeatherKit）。
     public func disengage() {
-        if environment.scene == .live { selectScene(.clock) }
+        if environment.scene == .live {
+            onStopWeather?()
+        }
         healTask?.cancel()
         healTask = nil
         wipePoints = []
@@ -294,9 +305,20 @@ public final class PrivacyShieldModel: ObservableObject {
         }
     }
 
-    /// 通过宿主 Touch ID / 密码鉴权后解除幕帘；连续失败达阈值时自动升级真实系统锁屏。
+    /// 通过宿主 Touch ID / 密码鉴权后解除幕帘；主动取消不计入失败次数，仅真实失败达阈值时自动升级真实系统锁屏。
     public func requestUnlock() async {
         authErrorMessage = nil
+        if let authenticateOutcome = onAuthenticateUnlockOutcome {
+            switch await authenticateOutcome() {
+            case .authenticated:
+                completeAuthenticatedUnlock()
+            case .cancelled:
+                authErrorMessage = nil
+            case .failed(let reason):
+                recordFailedUnlockAttempt(reason: reason)
+            }
+            return
+        }
         guard let authenticate = onAuthenticateUnlock else {
             authErrorMessage = "无法验证身份，请直接锁屏"
             return

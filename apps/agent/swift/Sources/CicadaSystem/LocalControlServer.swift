@@ -93,6 +93,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             else {
                 return nil
             }
+            let approvalDeadline = max(active.expiresAtMs, nowMs + 90_000)
             let req = PendingPairingRequest(
                 requestId: "pair_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10).lowercased())",
                 clientId: clientId,
@@ -100,7 +101,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 clientFingerprint: clientFingerprint,
                 clientEphemeralPublicKey: clientEphemeralPublicKey,
                 createdAtMs: nowMs,
-                expiresAtMs: active.expiresAtMs
+                expiresAtMs: approvalDeadline
             )
             requests[req.requestId] = RequestRecord(request: req, normalizedCode: normalizedInput, state: .pending)
             return req
@@ -252,10 +253,13 @@ public struct LocalControlHTTPResponse: Equatable, Sendable {
 public final class LocalControlServer: @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.cicada.local.control.server")
+    private let requestQueue = DispatchQueue(label: "com.cicada.local.control.requests", qos: .userInitiated, attributes: .concurrent)
     private let metadata: BonjourAdvertisementMetadata
     private let identity: RelayIdentity?
     private let grantStore: ClientGrantStore
     public let pairingCoordinator: LocalPairingCoordinator
+    private let relayURLProvider: (@Sendable () -> String?)?
+    private let modelTag: String?
     private let commandExecutor: @Sendable (_ command: String, _ params: [String: String]) -> CommandExecutionResult
 
     private var listener: NWListener?
@@ -267,12 +271,16 @@ public final class LocalControlServer: @unchecked Sendable {
         identity: RelayIdentity? = nil,
         grantStore: ClientGrantStore = ClientGrantStore(),
         pairingCoordinator: LocalPairingCoordinator = LocalPairingCoordinator(),
+        relayURLProvider: (@Sendable () -> String?)? = nil,
+        modelTag: String? = nil,
         commandExecutor: @escaping @Sendable (_ command: String, _ params: [String: String]) -> CommandExecutionResult
     ) {
         self.metadata = metadata
         self.identity = identity
         self.grantStore = grantStore
         self.pairingCoordinator = pairingCoordinator
+        self.relayURLProvider = relayURLProvider
+        self.modelTag = modelTag
         self.commandExecutor = commandExecutor
     }
 
@@ -332,6 +340,12 @@ public final class LocalControlServer: @unchecked Sendable {
                     )
                 }
             case .failed:
+                self.lock.withLock {
+                    if self.listener === newListener {
+                        self.listener = nil
+                        self.activePort = nil
+                    }
+                }
                 if port != nil {
                     try? self.start(advertiseBonjour: advertiseBonjour, port: nil)
                 }
@@ -474,6 +488,12 @@ public final class LocalControlServer: @unchecked Sendable {
                 "expires_at": expiresAtMs,
                 "public_key_fingerprint": metadata.publicKeyFingerprint,
             ]
+            if let relayURL = relayURLProvider?(), !relayURL.isEmpty {
+                payload["relay_url"] = relayURL
+            }
+            if let modelTag, !modelTag.isEmpty {
+                payload["model"] = modelTag
+            }
             if let clientEphB64 = clientEphemeralPublicKey,
                let sealed = Self.encryptTokenForClient(
                    token: token,
@@ -604,9 +624,6 @@ public final class LocalControlServer: @unchecked Sendable {
                 params[key] = num.stringValue
             }
         }
-        if let testSessionId = obj["test_session_id"] as? String, !testSessionId.isEmpty {
-            params["test_session_id"] = testSessionId
-        }
 
         let started = Date()
         let result = commandExecutor(command, params)
@@ -711,8 +728,14 @@ public final class LocalControlServer: @unchecked Sendable {
                     self.sendResponse(bad, on: connection)
                     return
                 }
-                let response = self.handleHTTPRequest(parsed)
-                self.sendResponse(response, on: connection)
+                self.requestQueue.async { [weak self] in
+                    guard let self else {
+                        connection.cancel()
+                        return
+                    }
+                    let response = self.handleHTTPRequest(parsed)
+                    self.sendResponse(response, on: connection)
+                }
                 return
             }
 
@@ -791,7 +814,15 @@ public final class LocalControlServer: @unchecked Sendable {
                 headers[key] = value
             }
         }
-        return LocalControlHTTPRequest(method: method, path: path, query: query, headers: headers, body: Data(bodyData))
+        var trimmedBody = Data(bodyData)
+        if let contentLengthRaw = headers["content-length"],
+           let expectedLength = Int(contentLengthRaw),
+           expectedLength >= 0,
+           trimmedBody.count > expectedLength
+        {
+            trimmedBody = trimmedBody.prefix(expectedLength)
+        }
+        return LocalControlHTTPRequest(method: method, path: path, query: query, headers: headers, body: trimmedBody)
     }
 
     static func resolveLocalLANHost() -> String? {
@@ -801,12 +832,13 @@ public final class LocalControlServer: @unchecked Sendable {
         }
         defer { freeifaddrs(ifaddrPointer) }
 
-        var fallback: String?
+        var preferred: [(priority: Int, ip: String)] = []
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let iface = cursor?.pointee {
             defer { cursor = iface.ifa_next }
             let flags = Int32(iface.ifa_flags)
             guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
                   (flags & IFF_LOOPBACK) == 0,
                   let addr = iface.ifa_addr,
                   addr.pointee.sa_family == UInt8(AF_INET)
@@ -826,9 +858,14 @@ public final class LocalControlServer: @unchecked Sendable {
             let ip = String(cString: hostBuffer)
             if ip.hasPrefix("169.254.") || ip.hasPrefix("127.") { continue }
             let name = String(cString: iface.ifa_name)
-            if name == "en0" { return ip }
-            if fallback == nil { fallback = ip }
+            let priority: Int
+            if name == "en0" { priority = 0 }
+            else if name == "en1" { priority = 1 }
+            else if name.hasPrefix("en") { priority = 2 }
+            else if name.hasPrefix("utun") { priority = 3 }
+            else { priority = 4 }
+            preferred.append((priority, ip))
         }
-        return fallback ?? ProcessInfo.processInfo.hostName
+        return preferred.sorted { $0.priority < $1.priority }.first?.ip ?? ProcessInfo.processInfo.hostName
     }
 }

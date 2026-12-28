@@ -10,13 +10,15 @@ public enum RelayURLBuilder {
         config: CicadaConfig,
         liveSessionId: String,
         identity: RelayIdentity,
-        enrollmentCode: String? = nil
+        enrollmentCode: String? = nil,
+        displayName: String? = nil
     ) -> URLRequest? {
         buildAgentWebSocketRequest(
             config: config,
             liveSessionId: liveSessionId,
             identity: identity,
             enrollmentCode: enrollmentCode,
+            displayName: displayName,
             signer: { try identity.signBase64($0) }
         )
     }
@@ -26,6 +28,7 @@ public enum RelayURLBuilder {
         liveSessionId: String,
         identity: RelayIdentity,
         enrollmentCode: String? = nil,
+        displayName: String? = nil,
         signer: (Data) throws -> String
     ) -> URLRequest? {
         let trimmedEnrollmentCode = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -54,6 +57,13 @@ public enum RelayURLBuilder {
         }
         var request = URLRequest(url: url)
         request.setValue(config.deviceId, forHTTPHeaderField: "x-device-id")
+        if let rawName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawName.isEmpty,
+           let encodedName = rawName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           !containsForbiddenHeaderControlBytes(encodedName)
+        {
+            request.setValue(encodedName, forHTTPHeaderField: "x-device-name")
+        }
         request.setValue(identity.signingPublicKeyBase64, forHTTPHeaderField: "x-agent-identity-public-key")
         if let activeEnrollmentCode {
             request.setValue(activeEnrollmentCode, forHTTPHeaderField: "x-agent-enrollment-code")

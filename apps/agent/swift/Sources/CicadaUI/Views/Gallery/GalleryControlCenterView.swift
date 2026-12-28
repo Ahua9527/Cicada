@@ -62,6 +62,7 @@ struct GalleryControlCenterView: View {
     @State private var fallbackShowMenuBarIcon: Bool = true
 
     private let hardware = MacHardwareProfile.current
+    private let localHostName = Host.current().localizedName
 
     @State private var settingsSection: UnifiedSettingsSection = .connection
     @State private var showLockConfirmSheet = false
@@ -69,12 +70,13 @@ struct GalleryControlCenterView: View {
     @State private var copiedPairCode = false
     @State private var copiedDaemonCmd = false
     @State private var pendingGrantShieldScope = true
-    @State private var pendingGrantTestScope = true
     @State private var pendingGrantHighRiskScope = true
 
     // 远程连接保存反馈
     @State private var connectionSaveBanner: (ok: Bool, text: String)?
+    @State private var enrollmentCodeInput: String = ""
     @FocusState private var relayURLFocused: Bool
+    @FocusState private var enrollmentCodeFocused: Bool
 
     // Bark 推送测试状态
     @State private var isTestingBarkPush = false
@@ -226,7 +228,9 @@ struct GalleryControlCenterView: View {
         .task(id: appModel.localInstrument.isLocalDaemonReady) {
             while !Task.isCancelled && !appModel.localInstrument.isLocalDaemonReady {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                appModel.config.load()
+                if !relayURLFocused && !enrollmentCodeFocused && !barkURLFocused && activeTab != .settings {
+                    appModel.config.load()
+                }
                 appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
                 if appModel.localInstrument.isLocalDaemonReady {
                     appModel.localInstrument.ensurePairingChallenge()
@@ -413,26 +417,26 @@ struct GalleryControlCenterView: View {
 
                     HStack(spacing: DesignMetrics.Spacing.s4) {
                         MicroBentoTile(
-                            title: "快速测试",
-                            value: appModel.localInstrument.swiftpmEnabled ? "允许远程" : "已关闭",
-                            systemImage: "terminal",
-                            activeSystemImage: "terminal.fill",
-                            isOn: appModel.localInstrument.swiftpmEnabled,
+                            title: "同网直连",
+                            value: appModel.localInstrument.bonjourEnabled ? "局域网可发现" : "已关闭",
+                            systemImage: "wifi",
+                            activeSystemImage: "wifi",
+                            isOn: appModel.localInstrument.bonjourEnabled,
                             isDark: isDark
                         ) { newState in
-                            appModel.localInstrument.swiftpmEnabled = newState
+                            appModel.localInstrument.bonjourEnabled = newState
                             appModel.localInstrument.persistLocalPolicy()
                         }
 
                         MicroBentoTile(
-                            title: "完整测试",
-                            value: appModel.localInstrument.xcodebuildEnabled ? "允许远程" : "已关闭",
-                            systemImage: "hammer",
-                            activeSystemImage: "hammer.fill",
-                            isOn: appModel.localInstrument.xcodebuildEnabled,
+                            title: "到期自动锁屏",
+                            value: appModel.localInstrument.autoLockOnLeaseExpiry ? "租约到期锁屏" : "仅恢复休眠",
+                            systemImage: "lock.rotation",
+                            activeSystemImage: "lock.fill",
+                            isOn: appModel.localInstrument.autoLockOnLeaseExpiry,
                             isDark: isDark
                         ) { newState in
-                            appModel.localInstrument.xcodebuildEnabled = newState
+                            appModel.localInstrument.autoLockOnLeaseExpiry = newState
                             appModel.localInstrument.persistLocalPolicy()
                         }
                     }
@@ -586,6 +590,36 @@ struct GalleryControlCenterView: View {
                         .padding(.top, DesignMetrics.Spacing.s1)
                     }
                     .padding(.vertical, DesignMetrics.Spacing.s2)
+                } else if appModel.localInstrument.isLocalDaemonReady {
+                    VStack(spacing: DesignMetrics.Spacing.s3) {
+                        Image(systemName: "qrcode")
+                            .font(.system(size: 36, weight: .light))
+                            .foregroundStyle(CicadaPalette.jadeDarkBright)
+                        Text("配对码已使用或已过期")
+                            .font(CicadaTypography.cardTitle)
+                            .foregroundStyle(.white)
+                        Text("后台服务正常运行，点击重新生成 3 分钟有效的新二维码")
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(Color.white.opacity(0.68))
+                            .multilineTextAlignment(.center)
+                            .lineSpacing(3)
+                            .padding(.horizontal, DesignMetrics.Spacing.s2)
+
+                        Button {
+                            copiedPairCode = false
+                            appModel.localInstrument.rotatePairingCode()
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("生成新配对码")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 40))
+                        .padding(.top, DesignMetrics.Spacing.s1)
+                    }
+                    .padding(.vertical, DesignMetrics.Spacing.s2)
                 } else {
                     VStack(spacing: DesignMetrics.Spacing.s3) {
                         Image(systemName: "bolt.horizontal.circle")
@@ -710,10 +744,6 @@ struct GalleryControlCenterView: View {
                                     Button {
                                         var scopes: [ControlScope] = [.readStatus, .controlWorkSession]
                                         if pendingGrantShieldScope { scopes.append(.controlPrivacyShield) }
-                                        if pendingGrantTestScope {
-                                            scopes.append(.runTests)
-                                            scopes.append(.readTestLogs)
-                                        }
                                         if pendingGrantHighRiskScope { scopes.append(.systemHighRisk) }
                                         appModel.localInstrument.approvePendingPairing(requestId: pending.requestId, scopes: scopes)
                                     } label: {
@@ -727,7 +757,6 @@ struct GalleryControlCenterView: View {
                                         .font(CicadaTypography.caption)
                                         .foregroundStyle(inkSecondary)
                                     scopeToggleChip("隐私幕帘", isOn: $pendingGrantShieldScope)
-                                    scopeToggleChip("远程测试", isOn: $pendingGrantTestScope)
                                     scopeToggleChip("锁屏守护", isOn: $pendingGrantHighRiskScope)
                                 }
                             }
@@ -931,11 +960,17 @@ struct GalleryControlCenterView: View {
 
                         Button {
                             Task {
-                                await appModel.config.saveConnection()
+                                let code = enrollmentCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                await appModel.config.saveConnection(enrollmentCode: code.isEmpty ? nil : code)
                                 switch appModel.config.connectionSaveState {
                                 case .ok:
-                                    connectionSaveBanner = (true, "远程地址已保存")
-                                    appModel.localInstrument.toastMessage = "远程连接设置已保存"
+                                    enrollmentCodeInput = ""
+                                    let message = appModel.config.draft.isPlaceholderRelayURL
+                                        ? "已关闭远程转发，仅使用同网直连"
+                                        : "远程地址已保存，正在自动连接"
+                                    connectionSaveBanner = (true, message)
+                                    appModel.localInstrument.toastMessage = message
+                                    appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
                                 case let .err(msg):
                                     connectionSaveBanner = (false, msg)
                                 default:
@@ -943,10 +978,27 @@ struct GalleryControlCenterView: View {
                                 }
                             }
                         } label: {
-                            Text("保存地址").padding(.horizontal, DesignMetrics.Spacing.s5)
+                            Text("保存并连接").padding(.horizontal, DesignMetrics.Spacing.s5)
                         }
                         .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 42, cornerRadius: DesignMetrics.Radius.md))
                     }
+
+                    SecureField("首次注册码（新设备首次绑定 Relay 时填写，用后即清、不落盘）", text: $enrollmentCodeInput)
+                        .textFieldStyle(.plain)
+                        .font(CicadaTypography.code)
+                        .foregroundStyle(inkPrimary)
+                        .focused($enrollmentCodeFocused)
+                        .padding(.horizontal, DesignMetrics.Spacing.s4)
+                        .frame(height: 38)
+                        .background(recessedWell)
+                        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
+                                .strokeBorder(
+                                    enrollmentCodeFocused ? CicadaPalette.jadeMid : hairline,
+                                    lineWidth: enrollmentCodeFocused ? 1.5 : 1
+                                )
+                        )
 
                     if let banner = connectionSaveBanner {
                         HStack(spacing: 5) {
@@ -1556,15 +1608,19 @@ struct GalleryControlCenterView: View {
                             Spacer()
                             if let launchSleepHoldInstaller {
                                 Button {
-                                    let outcome = launchSleepHoldInstaller()
-                                    switch outcome {
-                                    case .enabled:
-                                        Task { await appModel.sleepHold.refresh() }
-                                        appModel.localInstrument.toastMessage = "已开启唤醒服务"
-                                    case .requiresApproval:
-                                        appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-                                    case .failed:
-                                        openSetupGuide?()
+                                    Task {
+                                        let outcome = await Task.detached(priority: .userInitiated) {
+                                            launchSleepHoldInstaller()
+                                        }.value
+                                        switch outcome {
+                                        case .enabled:
+                                            await appModel.sleepHold.refresh()
+                                            appModel.localInstrument.toastMessage = "已开启唤醒服务"
+                                        case .requiresApproval:
+                                            appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
+                                        case .failed:
+                                            openSetupGuide?()
+                                        }
                                     }
                                 } label: {
                                     Text("一键开启").padding(.horizontal, DesignMetrics.Spacing.s3)
@@ -1667,20 +1723,31 @@ struct GalleryControlCenterView: View {
     }
 
     private func startDaemonService() {
-        let outcome = launchDaemonInstaller?() ?? .failed("无法启动服务")
-        switch outcome {
-        case .enabled:
-            appModel.localInstrument.toastMessage = "后台服务已开启，正在同步状态…"
-            appModel.config.load()
-            appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
-            appModel.localInstrument.ensurePairingChallenge()
-        case .requiresApproval:
-            appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-        case .failed:
+        guard let installer = launchDaemonInstaller else {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(daemonInstallCommand, forType: .string)
             copiedDaemonCmd = true
             appModel.localInstrument.toastMessage = "已复制备用启动命令，可在终端执行"
+            return
+        }
+        appModel.localInstrument.toastMessage = "正在开启后台服务…"
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                installer()
+            }.value
+            switch outcome {
+            case .enabled:
+                appModel.localInstrument.toastMessage = "后台服务已开启，正在同步状态…"
+                await appModel.localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
+                appModel.localInstrument.ensurePairingChallenge()
+            case .requiresApproval:
+                appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
+            case .failed:
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(daemonInstallCommand, forType: .string)
+                copiedDaemonCmd = true
+                appModel.localInstrument.toastMessage = "已复制备用启动命令，可在终端执行"
+            }
         }
     }
 
@@ -1877,7 +1944,7 @@ struct GalleryControlCenterView: View {
     }
 
     private var heroSubtitle: String {
-        let hostName = Host.current().localizedName ?? hardware.displayName
+        let hostName = localHostName ?? hardware.displayName
         switch currentAwayMode {
         case .awake: return "\(hostName) · 到时恢复休眠"
         case .privacyShield: return "\(hostName) · 屏幕防窥保护中"

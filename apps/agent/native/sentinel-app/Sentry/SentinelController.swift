@@ -254,6 +254,7 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
 
     private func startFromWelcomeIfLocked() {
         guard viewModel.status == .welcome else { return }
+        guard SentryConfigurationManager.shared.hasTriggerEnabled else { return }
         guard sentry == nil || sentry?.currentStatus == .idle else { return }
         guard let isLocked = isMacLockedProvider(), isLocked else { return }
         _ = start()

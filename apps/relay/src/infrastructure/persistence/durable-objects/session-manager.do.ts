@@ -35,6 +35,7 @@ import {
 
 type DeviceRegistryRecord = {
   deviceId: string;
+  displayName?: string;
   connected: boolean;
   liveSessionId?: string;
   agentIdentityPublicKey?: string;
@@ -119,7 +120,9 @@ export class SessionManagerDO {
 
     this.state.blockConcurrencyWhile(async () => {
       await this.loadSessions();
-      this.startCleanupTimer();
+      if (this.sessionInfo.size > 0) {
+        this.startCleanupTimer();
+      }
     });
   }
 
@@ -255,6 +258,7 @@ export class SessionManagerDO {
     ws: WebSocket,
     metadata: {
       deviceId?: string;
+      displayName?: string;
       agentIdentityPublicKey?: string;
       enrollmentCode?: string;
       registrationTimestamp?: number;
@@ -266,6 +270,7 @@ export class SessionManagerDO {
     if (metadata.deviceId && metadata.agentIdentityPublicKey) {
       const registration = await this.syncRelayRegistryAgentOnline({
         deviceId: metadata.deviceId,
+        displayName: metadata.displayName,
         sessionId,
         agentIdentityPublicKey: metadata.agentIdentityPublicKey,
         enrollmentCode: metadata.enrollmentCode,
@@ -322,10 +327,22 @@ export class SessionManagerDO {
     return { success: true };
   }
 
+  private stopCleanupTimer(): void {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+  }
+
   /**
-   * Cleanup inactive sessions
+   * Cleanup inactive sessions (only writes storage when entries actually expire)
    */
   async cleanupInactiveSessions(): Promise<{ cleaned: number; remaining: number }> {
+    if (this.sessionInfo.size === 0) {
+      this.stopCleanupTimer();
+      return { cleaned: 0, remaining: 0 };
+    }
+
     const now = Date.now();
     const timeout = this.options.sessionTimeout;
     let cleanedCount = 0;
@@ -338,7 +355,12 @@ export class SessionManagerDO {
       }
     }
 
-    await this.saveSessions();
+    if (cleanedCount > 0) {
+      await this.saveSessions();
+    }
+    if (this.sessionInfo.size === 0) {
+      this.stopCleanupTimer();
+    }
     return {
       cleaned: cleanedCount,
       remaining: this.sessionInfo.size,
@@ -463,25 +485,36 @@ export class SessionManagerDO {
     clearTimeout(pending.timer);
     this.pendingControlCommands.delete(dispatchId);
 
-    const ok = data?.ok === true;
+    const rawOk = data?.ok === true;
+    const executedSuccessfully = data?.success !== false;
+    const ok = rawOk && executedSuccessfully;
     const latencyMs = Date.now() - pending.dispatchedAt;
     const rawResultData =
       typeof data?.resultData === 'object' && data.resultData !== null
-        ? data.resultData
+        ? (data.resultData as Record<string, unknown>)
         : typeof data?.data === 'object' && data.data !== null
-          ? data.data
+          ? (data.data as Record<string, unknown>)
           : undefined;
-    const resultData = { ...(rawResultData as Record<string, unknown>), latency_ms: latencyMs };
     const body = {
       ok,
       request_id: pending.clientRequestId,
       command: typeof data?.command === 'string' ? data.command : pending.command,
       success: data?.success === true,
       message: typeof data?.message === 'string' ? data.message : undefined,
-      data: resultData,
+      ...(rawResultData ? { data: rawResultData } : {}),
       latency_ms: latencyMs,
-      code: typeof data?.code === 'string' ? data.code : undefined,
-      error: typeof data?.error === 'string' ? data.error : undefined,
+      code:
+        typeof data?.code === 'string'
+          ? data.code
+          : !ok
+            ? 'command_execution_failed'
+            : undefined,
+      error:
+        typeof data?.error === 'string'
+          ? data.error
+          : !ok && typeof data?.message === 'string'
+            ? data.message
+            : undefined,
       timestamp: Date.now(),
     };
     const status = ok ? 200 : controlFailureStatus(body.code);
@@ -529,6 +562,7 @@ export class SessionManagerDO {
 
   private async syncRelayRegistryAgentOnline(payload: {
     deviceId: string;
+    displayName?: string;
     sessionId: string;
     agentIdentityPublicKey: string;
     enrollmentCode?: string;
@@ -688,6 +722,10 @@ export class SessionManagerDO {
     const targetDeviceId = typeof payload.deviceId === 'string' ? payload.deviceId : '';
     const command = typeof payload.command === 'string' ? payload.command : '';
     const grantId = typeof payload.grantId === 'string' ? payload.grantId : '';
+    const deadline =
+      typeof payload.deadline === 'number' && Number.isFinite(payload.deadline)
+        ? payload.deadline
+        : undefined;
     const params =
       payload.params && typeof payload.params === 'object' && !Array.isArray(payload.params)
         ? (payload.params as Record<string, unknown>)
@@ -697,6 +735,16 @@ export class SessionManagerDO {
         ErrorCode.INVALID_CONTROL_COMMAND,
         'Control command dispatch is missing required fields.',
         400,
+        clientRequestId,
+        command
+      );
+    }
+
+    if (deadline !== undefined && deadline <= Date.now()) {
+      return this.controlError(
+        'request_deadline_exceeded',
+        'Control request deadline has already expired.',
+        408,
         clientRequestId,
         command
       );
@@ -727,6 +775,10 @@ export class SessionManagerDO {
       );
     }
 
+    const timeoutMs =
+      deadline !== undefined
+        ? Math.min(this.options.controlCommandTimeoutMs, Math.max(100, deadline - Date.now()))
+        : this.options.controlCommandTimeoutMs;
     const dispatchId = this.createControlDispatchId();
     return await new Promise<Response>(resolve => {
       const timer = setTimeout(() => {
@@ -740,7 +792,7 @@ export class SessionManagerDO {
             command
           )
         );
-      }, this.options.controlCommandTimeoutMs);
+      }, timeoutMs);
       (timer as { unref?: () => void }).unref?.();
       this.pendingControlCommands.set(dispatchId, {
         resolve,
@@ -915,6 +967,10 @@ export class SessionManagerDO {
       }
     }
 
+    const trimmedDisplayName =
+      typeof (payload as { displayName?: unknown }).displayName === 'string'
+        ? (payload as { displayName: string }).displayName.trim().slice(0, 80) || undefined
+        : undefined;
     const record: DeviceRegistryRecord = {
       ...(current ?? {
         deviceId: payload.deviceId,
@@ -922,6 +978,7 @@ export class SessionManagerDO {
         connected: false,
       }),
       deviceId: payload.deviceId,
+      ...(trimmedDisplayName ? { displayName: trimmedDisplayName } : {}),
       connected: true,
       liveSessionId: payload.sessionId,
       sessionId: payload.sessionId,
@@ -1060,11 +1117,18 @@ export class SessionManagerDO {
       );
     }
 
-    const grants = record.clientGrants ?? [];
+    const retentionCutoff = now - 7 * 24 * 60 * 60 * 1000;
+    const grants = (record.clientGrants ?? []).filter(
+      existing =>
+        (existing.revokedAt === undefined || existing.revokedAt >= retentionCutoff) &&
+        existing.expiresAt >= retentionCutoff
+    );
     if (payload.state === 'revoked') {
+      const revokedId = payload.grant?.grantId;
+      const revokedAt = payload.grant?.revokedAt ?? now;
       const updated = grants.map(grant =>
-        grant.grantId === payload.grant?.grantId
-          ? { ...grant, revokedAt: payload.grant?.revokedAt ?? now, updatedAt: now }
+        grant.grantId === revokedId
+          ? { ...grant, revokedAt, updatedAt: now }
           : grant
       );
       this.registryDevices.set(payload.deviceId, {
@@ -1135,7 +1199,7 @@ export class SessionManagerDO {
         400
       );
     }
-    const { deviceId, command, requestId, params } = parseControlCommandPayload(
+    const { deviceId, command, requestId, deadline, params } = parseControlCommandPayload(
       payload,
       `ctrl-${this.createRandomToken(12)}`
     );
@@ -1227,6 +1291,7 @@ export class SessionManagerDO {
           deviceId,
           grantId: grant.grantId,
           command,
+          ...(deadline !== undefined ? { deadline } : {}),
           ...(params ? { params } : {}),
         }),
       }))
@@ -1475,6 +1540,7 @@ export class SessionManagerDO {
         return [
           {
             device_id: device.deviceId,
+            ...(device.displayName ? { display_name: device.displayName } : {}),
             connected: device.connected,
             last_seen: device.lastPing ?? device.lastSeen,
             grant_id: grant.grantId,
@@ -1522,8 +1588,18 @@ export class SessionManagerDO {
       server.accept();
 
       const sessionId = request.headers.get('X-Session-ID') ?? this.getDeviceId();
+      const rawDisplayName = request.headers.get('X-Device-Name');
+      let displayName: string | undefined;
+      if (rawDisplayName) {
+        try {
+          displayName = decodeURIComponent(rawDisplayName).trim() || undefined;
+        } catch {
+          displayName = rawDisplayName.trim() || undefined;
+        }
+      }
       const result = await this.addRelaySocket(sessionId, server, {
         deviceId: request.headers.get('X-Device-ID') ?? undefined,
+        displayName,
         agentIdentityPublicKey: request.headers.get('X-Agent-Identity-Public-Key') ?? undefined,
         enrollmentCode: request.headers.get('X-Agent-Enrollment-Code') ?? undefined,
         registrationTimestamp: this.parseOptionalNumber(
@@ -1627,7 +1703,9 @@ export class SessionManagerDO {
             { status: 404 }
           );
       }
-      return enforcePublicServerErrorResponse(response, requestId);
+      return enforcePublicServerErrorResponse(response, requestId, {
+        preservePublicErrorMarker: true,
+      });
     } catch (error) {
       this.logServerError('SessionManagerDO fetch error', requestId, url.pathname, error);
       return createPublicServerErrorResponse(requestId);

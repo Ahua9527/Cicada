@@ -13,6 +13,7 @@ import {
   handleAdminEnrollmentCodeRoute,
   handleControlCommandRoute,
   handleMcpRoute,
+  handleMcpUnsupportedMethodRoute,
 } from './routes';
 import { sanitizeRequestUrl } from './request-url-sanitizer';
 import { createPublicServerErrorResponse } from './public-error-response';
@@ -42,6 +43,7 @@ export class Router {
       { pattern: /^\/relay\/[^/]+$/, methods: ['GET'], handler: handleWebSocketRoute },
       { pattern: /^\/v1\/control\/command$/, methods: ['POST'], handler: handleControlCommandRoute },
       { pattern: /^\/mcp$/, methods: ['POST'], handler: handleMcpRoute },
+      { pattern: /^\/mcp$/, methods: ['GET', 'DELETE'], handler: handleMcpUnsupportedMethodRoute },
       { pattern: /^\/v1\/admin\/device-reset$/, methods: ['POST'], handler: handleAdminDeviceResetRoute },
       { pattern: /^\/v1\/admin\/enrollment-codes$/, methods: ['POST'], handler: handleAdminEnrollmentCodeRoute },
       { pattern: /^\/status$/, methods: ['GET'], handler: handleStatusRoute },

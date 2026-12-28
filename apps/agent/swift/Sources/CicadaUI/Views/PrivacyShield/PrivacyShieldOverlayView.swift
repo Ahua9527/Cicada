@@ -37,10 +37,17 @@ public struct PrivacyShieldOverlayView: View {
     @State private var recondenseNonce: Int = 0
     @State private var isUnlocking: Bool = false
     @State private var passiveTouchIDArmed: Bool = false
+    @State private var supportsBiometry: Bool = Self.detectBiometrySupport()
 
     public init(model: PrivacyShieldModel, enablePassiveTouchID: Bool = false) {
         self.model = model
         self.enablePassiveTouchID = enablePassiveTouchID
+    }
+
+    private static func detectBiometrySupport() -> Bool {
+        let context = LAContext()
+        var error: NSError?
+        return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
     }
 
     public var body: some View {
@@ -144,7 +151,7 @@ public struct PrivacyShieldOverlayView: View {
                                 .opacity(passiveTouchIDArmed ? 1 : 0)
                             }
                             if !passiveTouchIDArmed {
-                                Image(systemName: "touchid")
+                                Image(systemName: supportsBiometry ? "touchid" : "lock.open.fill")
                                     .font(.system(size: 16, weight: .medium))
                                     .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
                             }
@@ -208,7 +215,10 @@ public struct PrivacyShieldOverlayView: View {
         if passiveTouchIDArmed {
             return "轻触指纹解锁，或点此输密码"
         }
-        return model.activeTheme.unlockPrompt
+        if supportsBiometry {
+            return model.activeTheme.unlockPrompt
+        }
+        return "点击验证系统密码解除幕帘"
     }
 
     // MARK: - Bottom Corner Icon-Only Liquid Glass Orbs (42×42)
@@ -310,7 +320,7 @@ public struct PrivacyShieldOverlayView: View {
         case .flutedGlass:
             return "长虹玻璃 · 屏幕防窥中"
         case .rainFog:
-            return model.wipePoints.isEmpty ? "擦雾雨窗 · 滑动可临时看桌面" : "即将自动恢复水雾"
+            return model.wipePoints.isEmpty ? "擦雾雨窗 · 屏幕防窥中" : "水雾正在自动恢复"
         }
     }
 
@@ -358,50 +368,28 @@ struct PrivacyShieldSurface: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                // 底层原生 macOS 窗口背后光学模糊（在白纱拉开、长虹 0V 透视镜、雨窗擦开处同步挖空通透，直接露出真实桌面窗口）
+                // 底层原生 macOS 窗口背后光学模糊 + 柔雾遮罩：全程完整覆盖屏幕，
+                // 未通过身份认证前绝不挖空或透出清晰的桌面文字、聊天与敏感窗口。
                 BehindWindowBlurView(
-                    material: isDark ? .hudWindow : .underWindowBackground,
+                    material: isDark ? .fullScreenUI : .hudWindow,
                     appearance: isDark ? .darkAqua : .aqua
                 )
-                .mask {
-                    ZStack {
-                        Rectangle().fill(.white)
-                        if model.activeTheme == .sheerSilk && peekFraction > 0.01 {
-                            let gapW = geo.size.width * peekFraction * 0.92
-                            Rectangle()
-                                .fill(.black)
-                                .frame(width: gapW, height: geo.size.height)
-                                .blur(radius: 12)
-                                .blendMode(.destinationOut)
-                        } else if model.activeTheme == .flutedGlass, let pt = loupeNormPoint {
-                            let diameter = geo.size.height * 0.23
-                            Circle()
-                                .fill(.black)
-                                .frame(width: diameter, height: diameter)
-                                .blur(radius: 10)
-                                .position(x: pt.x * geo.size.width, y: pt.y * geo.size.height)
-                                .blendMode(.destinationOut)
-                        } else if model.activeTheme == .rainFog {
-                            ForEach(model.wipePoints) { pt in
-                                Circle()
-                                    .fill(.black)
-                                    .frame(width: pt.radius * 2, height: pt.radius * 2)
-                                    .blur(radius: 18)
-                                    .position(x: pt.x * geo.size.width, y: pt.y * geo.size.height)
-                                    .blendMode(.destinationOut)
-                            }
-                        }
-                    }
-                    .compositingGroup()
-                }
                 .allowsHitTesting(false)
+
+                Rectangle()
+                    .fill(
+                        isDark
+                            ? Color(red: 0.05, green: 0.07, blue: 0.11).opacity(0.42)
+                            : Color(white: 0.96).opacity(0.40)
+                    )
+                    .allowsHitTesting(false)
 
                 MetalPrivacyShieldView(
                     activeTheme: model.activeTheme,
                     solarSlot: model.solarSlot,
-                    peekFraction: peekFraction,
+                    peekFraction: 0,
                     cursorPoint: cursorNormPoint,
-                    loupePoint: loupeNormPoint,
+                    loupePoint: nil,
                     environment: model.environment,
                     reduceMotion: reduceMotion,
                     wipeSegment: wipeSegment,
@@ -409,7 +397,7 @@ struct PrivacyShieldSurface: View {
                 )
                 .allowsHitTesting(false)
 
-                // 全屏物理交互热区（避开底部 88pt 图标圆钮与 Touch ID 胶囊）
+                // 全屏物理交互热区（保留丝绸拂风、棱镜光影与雾面擦拭触感，但不暴露真实桌面内容）
                 if !model.isThemeHubOpen {
                     Color.clear
                         .contentShape(Rectangle())
@@ -432,15 +420,7 @@ struct PrivacyShieldSurface: View {
                                     let ny = max(0, min(1, value.location.y / h))
                                     cursorNormPoint = CGPoint(x: nx, y: ny)
 
-                                    switch model.activeTheme {
-                                    case .sheerSilk:
-                                        let dist = abs(value.translation.width)
-                                        if dist > 6 {
-                                            peekFraction = min(0.40, max(0.03, dist / (w * 0.5)))
-                                        }
-                                    case .flutedGlass:
-                                        loupeNormPoint = CGPoint(x: nx, y: ny)
-                                    case .rainFog:
+                                    if model.activeTheme == .rainFog {
                                         let curr = CGPoint(x: nx, y: ny)
                                         let prev = lastWipeNormPoint ?? curr
                                         lastWipeNormPoint = curr
@@ -450,14 +430,7 @@ struct PrivacyShieldSurface: View {
                                     }
                                 }
                                 .onEnded { _ in
-                                    switch model.activeTheme {
-                                    case .sheerSilk:
-                                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.58, dampingFraction: 0.80)) {
-                                            peekFraction = 0
-                                        }
-                                    case .flutedGlass:
-                                        loupeNormPoint = nil
-                                    case .rainFog:
+                                    if model.activeTheme == .rainFog {
                                         lastWipeNormPoint = nil
                                     }
                                 }

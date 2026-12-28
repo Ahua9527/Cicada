@@ -53,11 +53,12 @@ private struct DaemonRuntimeSnapshot: Codable {
 }
 
 public final class RelayDaemonService: NSObject {
-    private let config: CicadaConfig
+    private var config: CicadaConfig
     private let commandGateway: any CommandExecuting
     private let notifier: any NotifierSending
     private let identityStore: RelayIdentityStore
     private let clientGrantStore: ClientGrantStore
+    private let commandQueue = DispatchQueue(label: "com.cicada.relay.command-exec", qos: .userInitiated, attributes: .concurrent)
 
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
@@ -105,17 +106,52 @@ public final class RelayDaemonService: NSObject {
     }
 
     public var mode: String {
-        config.autoConnect ? "connected" : "idle"
+        (config.autoConnect && !config.isPlaceholderRelayURL) ? "connected" : "idle"
     }
 
     public func start() {
         isStopping = false
-        if config.autoConnect {
+        if config.autoConnect && !config.isPlaceholderRelayURL {
             connect()
             return
         }
 
-        transition(to: .idle, reason: "auto_connect_disabled")
+        transition(
+            to: .idle,
+            reason: config.isPlaceholderRelayURL ? "placeholder_relay_url" : "auto_connect_disabled"
+        )
+    }
+
+    /// 热重载 Relay 配置并按需携带一次性注册码立即重连（注册码仅驻留内存，绝不写盘）。
+    public func reloadConfiguration(_ newConfig: CicadaConfig, enrollmentCode: String? = nil) {
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        pingTimer?.cancel()
+        pingTimer = nil
+        healthTimer?.cancel()
+        healthTimer = nil
+        awaitingPongSince = nil
+        task?.cancel(with: .normalClosure, reason: nil)
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
+
+        config = newConfig
+        reconnectAttempts = 0
+        if let trimmed = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            pendingEnrollmentCode = trimmed
+        }
+        isStopping = false
+
+        if config.autoConnect && !config.isPlaceholderRelayURL {
+            connect()
+        } else {
+            lastRttMs = nil
+            transition(
+                to: .idle,
+                reason: config.isPlaceholderRelayURL ? "placeholder_relay_url" : "auto_connect_disabled"
+            )
+        }
     }
 
     public func stop() {
@@ -138,7 +174,8 @@ public final class RelayDaemonService: NSObject {
         clientId: String? = nil,
         commands: [String],
         ttlMs: Int64 = ClientGrantStore.defaultTtlMs,
-        replaceExistingMatchingClient: Bool = false
+        replaceExistingMatchingClient: Bool = false,
+        existingToken: String? = nil
     ) throws -> ClientGrantCreateResult {
         let result = try clientGrantStore.create(
             deviceId: config.deviceId,
@@ -146,7 +183,8 @@ public final class RelayDaemonService: NSObject {
             clientId: clientId,
             commands: commands,
             ttlMs: ttlMs,
-            replaceExistingMatchingClient: replaceExistingMatchingClient
+            replaceExistingMatchingClient: replaceExistingMatchingClient,
+            existingToken: existingToken
         )
         for superseded in result.supersededGrants {
             sendGrantUpdate(state: "revoked", grant: superseded)
@@ -190,7 +228,8 @@ public final class RelayDaemonService: NSObject {
             config: config,
             liveSessionId: liveSessionId,
             identity: identity,
-            enrollmentCode: pendingEnrollmentCode
+            enrollmentCode: pendingEnrollmentCode,
+            displayName: Host.current().localizedName
         ) else {
             Logger.error("RelayDaemon", "invalid relayURL", data: ["relayURL": config.relayURL])
             scheduleReconnect(reason: "invalid_relay_url")
@@ -220,8 +259,11 @@ public final class RelayDaemonService: NSObject {
 
             switch result {
             case let .success(message):
-                self.handleMessage(message)
+                // 立即续挂下一次 receive，避免慢命令阻塞 WebSocket 心跳 pong 接收触发误断连。
                 self.startReceiveLoop()
+                self.commandQueue.async { [weak self] in
+                    self?.handleMessage(message)
+                }
             case let .failure(error):
                 Logger.warn("RelayDaemon", "websocket receive failed", data: ["error": error.localizedDescription])
                 self.handleDisconnected(reason: "receive_failed")
@@ -298,10 +340,12 @@ public final class RelayDaemonService: NSObject {
         sendControlResult(
             requestId: incoming.requestId,
             command: incoming.command,
-            ok: true,
+            ok: result.success,
             success: result.success,
             message: result.message,
-            data: result.data
+            data: result.data,
+            code: result.success ? nil : "command_execution_failed",
+            error: result.success ? nil : result.message
         )
         return true
     }
@@ -394,11 +438,20 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func publishActiveClientGrants() {
-        guard let grants = try? clientGrantStore.activeGrants() else {
+        guard let allGrants = try? clientGrantStore.list() else {
             return
         }
-        for grant in grants {
-            sendGrantUpdate(state: "active", grant: grant)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let revocationSyncWindowMs: Int64 = 30 * 24 * 60 * 60 * 1000
+        for grant in allGrants {
+            if let revokedAt = grant.revokedAt {
+                // 同步离线期间撤销的授权，防止 Relay 继续接受已撤销令牌。
+                if nowMs - revokedAt <= revocationSyncWindowMs {
+                    sendGrantUpdate(state: "revoked", grant: grant)
+                }
+            } else if grant.expiresAt > nowMs {
+                sendGrantUpdate(state: "active", grant: grant)
+            }
         }
     }
 

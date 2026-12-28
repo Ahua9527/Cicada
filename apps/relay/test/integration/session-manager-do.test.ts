@@ -745,7 +745,46 @@ describe('SessionManagerDO real entry points', () => {
         ok: true,
         request_id: 'req-status',
         command: 'status',
-        data: { uptime: 42, latency_ms: expect.any(Number) },
+        latency_ms: expect.any(Number),
+        data: { uptime: 42 },
+      });
+    });
+
+    it('surfaces command execution failures (ok: true, success: false) as non-200 failure', async () => {
+      const agent = createMockSocket();
+      const env = createNamespaceEnv(() => room);
+      const room = new SessionManagerDO(createMockState('session-1'), env);
+      await room.addRelaySocket('session-1', agent as unknown as WebSocket);
+      const registry = registryWithGrant(env);
+      await tick();
+
+      const pending = command(registry, {
+        device_id: deviceId,
+        command: 'status',
+        request_id: 'req-fail',
+      });
+      await tick();
+      const [dispatched] = agent.sent();
+      agent.emit('message', {
+        data: JSON.stringify({
+          type: 'control_result',
+          id: dispatched.id,
+          data: {
+            requestId: dispatched.id,
+            ok: true,
+            success: false,
+            message: 'Sentinel unavailable',
+          },
+        }),
+      });
+
+      const response = await pending;
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        ok: false,
+        success: false,
+        code: 'command_execution_failed',
+        error: 'Sentinel unavailable',
       });
     });
   });

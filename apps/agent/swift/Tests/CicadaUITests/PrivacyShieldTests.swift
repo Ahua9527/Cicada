@@ -81,6 +81,44 @@ final class PrivacyShieldTests: XCTestCase {
         XCTAssertTrue(escalated)
     }
 
+    func testCancelledUnlockDoesNotIncrementStrikesOrEscalate() async {
+        let model = PrivacyShieldModel(maxFailedUnlocksBeforeEscalation: 2)
+        var escalated = false
+        model.onAuthenticateUnlockOutcome = { .cancelled }
+        model.onEscalateToSystemLock = { escalated = true }
+        model.engage(theme: .flutedGlass)
+
+        for _ in 0..<5 {
+            await model.requestUnlock()
+        }
+        XCTAssertTrue(model.isEngaged)
+        XCTAssertEqual(model.failedUnlockAttempts, 0)
+        XCTAssertNil(model.authErrorMessage)
+        XCTAssertFalse(escalated)
+
+        model.onAuthenticateUnlockOutcome = { .failed("密码错误") }
+        await model.requestUnlock()
+        XCTAssertEqual(model.failedUnlockAttempts, 1)
+        XCTAssertTrue(model.authErrorMessage?.contains("密码错误") == true)
+
+        model.onAuthenticateUnlockOutcome = { .authenticated }
+        await model.requestUnlock()
+        XCTAssertFalse(model.isEngaged)
+        XCTAssertEqual(model.failedUnlockAttempts, 0)
+    }
+
+    func testDisengageStopsWeatherPollingWithoutWipingLiveScene() {
+        let model = PrivacyShieldModel()
+        var stopCount = 0
+        model.onStopWeather = { stopCount += 1 }
+        model.environment = ShieldEnvironment(latitude: 31.2, longitude: 121.5, status: "")
+        model.engage(theme: .rainFog)
+
+        model.disengage()
+        XCTAssertEqual(stopCount, 1)
+        XCTAssertEqual(model.environment.scene, .live)
+    }
+
     func testPassiveTouchIDUnlockAndEscalationHelpers() {
         let model = PrivacyShieldModel(maxFailedUnlocksBeforeEscalation: 2)
         var escalated = false
@@ -133,7 +171,7 @@ final class PrivacyShieldTests: XCTestCase {
         let created = try grantStore.create(
             deviceId: deviceId,
             name: "iPhone 16 Pro",
-            commands: ["status", "privacy_shield_enable", "test_run_start"],
+            commands: ["status", "privacy_shield_enable", "lock"],
             ttlMs: ClientGrantStore.defaultTtlMs
         )
 
@@ -158,9 +196,9 @@ final class PrivacyShieldTests: XCTestCase {
         XCTAssertEqual(model.leaseMinutes, 240)
         XCTAssertEqual(model.formattedLeaseDuration, "04:00")
 
-        model.xcodebuildEnabled = true
+        model.autoLockOnLeaseExpiry = true
         model.persistLocalPolicy()
-        XCTAssertTrue(policyStore.load().xcodebuildEnabled)
+        XCTAssertTrue(policyStore.load().autoLockOnLeaseExpiry)
         XCTAssertEqual(policyStore.load().defaultLeaseMinutes, 240)
 
         let qr = model.pairingQRPayload(deviceId: deviceId, relayURL: "https://relay.cicada.app")

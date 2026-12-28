@@ -24,6 +24,47 @@ enum AlarmEngine {
         return deviceID
     }
 
+    static func hasBuiltInSpeaker() -> Bool {
+        var aopa = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var propSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &aopa, 0, nil, &propSize) == noErr,
+              propSize > 0
+        else { return false }
+        let count = Int(propSize) / MemoryLayout<AudioDeviceID>.size
+        let devices = UnsafeMutablePointer<AudioDeviceID>.allocate(capacity: count)
+        defer { devices.deallocate() }
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &aopa, 0, nil, &propSize, devices) == noErr else {
+            return false
+        }
+        for i in 0 ..< count {
+            let id = devices[i]
+            var transport: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            var tAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyTransportType,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            guard AudioObjectGetPropertyData(id, &tAddr, 0, nil, &size, &transport) == noErr,
+                  transport == kAudioDeviceTransportTypeBuiltIn
+            else { continue }
+            var streamSize: UInt32 = 0
+            var sAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectGetPropertyDataSize(id, &sAddr, 0, nil, &streamSize) == noErr, streamSize > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     static func defaultSpeakerDevice() -> AudioDeviceID {
         var aopa = AudioObjectPropertyAddress()
         aopa.mSelector = kAudioHardwarePropertyDevices
@@ -56,10 +97,21 @@ enum AlarmEngine {
             guard error == noErr else { continue }
             guard transportType == kAudioDeviceTransportTypeBuiltIn else { continue }
 
+            // 必须校验该内置设备存在输出声道，防止命中内置麦克风（BuiltInMicrophoneDevice）导致警报静音。
+            var streamAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var streamPropSize: UInt32 = 0
+            let streamErr = AudioObjectGetPropertyDataSize(deviceID, &streamAddress, 0, nil, &streamPropSize)
+            guard streamErr == noErr, streamPropSize > 0 else { continue }
+
             return deviceID
         }
 
-        return kAudioObjectUnknown
+        // 台式 Mac 若无内置扬声器，回退到系统默认输出设备。
+        return defaultDevice() ?? kAudioObjectUnknown
     }
 
     static func readSystemVolume() -> Float? {

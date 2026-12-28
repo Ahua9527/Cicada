@@ -23,6 +23,10 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
         self.onDevicesChanged = onDevicesChanged
     }
 
+    deinit {
+        stop()
+    }
+
     public var isScanning: Bool {
         lock.withLock { browser != nil }
     }
@@ -35,6 +39,11 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
         let newBrowser = NWBrowser(for: descriptor, using: params)
         newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
             self?.handleBrowseResults(results)
+        }
+        newBrowser.stateUpdateHandler = { [weak self] state in
+            if case .failed = state {
+                self?.stop()
+            }
         }
         lock.withLock {
             browser = newBrowser

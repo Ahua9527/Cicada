@@ -60,17 +60,16 @@ cicada advanced sleep install|uninstall|status|ping|create|extend|terminate
 cicada advanced doctor --json
 ```
 
-## Mac 命令边界（17 条收敛命令）
+## Mac 命令边界（13 条收敛命令）
 
 | 命令 | 能力边界 |
 |---|---|
-| `ping` / `status` | 连通性探测与结构化本机快照（在线态、电量、防合盖、Privacy Shield、哨兵、工作会话租约与测试会话）。 |
+| `ping` / `status` | 连通性探测与结构化本机快照（在线态、电量、防合盖、Privacy Shield、哨兵与工作会话租约）。 |
 | `lock` | 使用 CoreGraphics/Accessibility 触发系统锁屏；缺少辅助功能权限时失败关闭。 |
 | `wake` / `sleep_displays` | 使用 IOKit 唤醒屏幕或令显示器进入空闲睡眠。 |
 | `work_session_start` / `work_session_stop` | 开启/结束带租约计时的离开工作会话（IOPM no-sleep assertion + 可选 SleepHold 合盖防睡眠 + 可选 Privacy Shield），到期自动释放并按本机策略锁屏。 |
 | `privacy_shield_enable` / `privacy_shield_disable` | 开启/关闭全屏透光白纱隐私幕帘（支持 3 套材质主题，连续 3 次解锁失败自动升级系统锁屏）。 |
 | `sentry_start` / `sentry_stop` / `sentry_status` / `sentry_unlock` | 哨兵布防、撤防（高风险）、查询状态、解除告警（高风险）。 |
-| `test_run_start` / `test_run_status` / `test_run_logs` / `test_run_cancel` | 固定 Profile（`swiftpm` / `xcodebuild`）的 Headless Test 启停、状态查询与增量日志拉取，受 `LocalPolicyStore` 本机策略门禁控制，不提供任意 Shell。 |
 
 Mac 命令执行层不依赖外部二进制；不要求安装 Homebrew、MacPorts、shell 脚本或系统命令包装器。合盖防睡眠能力参考 `Lakr233/SleepHoldService` 的 MIT 许可实现，源码随 agent 编译为 `cicada-sleephold`。`lock` 受 macOS 辅助功能 TCC 权限控制，权限不足时按 fail-closed 返回明确错误。
 

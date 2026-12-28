@@ -411,9 +411,13 @@ describe('WebSocket Integration Tests', () => {
         })
       );
 
-      // 5xx 在 DO 出口统一脱敏，只保留状态码。
+      // 业务语义的 agent_unavailable 503 响应允许透出安全错误码供 iOS/MCP 识别离线态。
       expect(response.status).toBe(503);
-      expect(await response.json()).toMatchObject({ ok: false, error: 'Internal server error' });
+      expect(await response.json()).toMatchObject({
+        ok: false,
+        code: 'agent_unavailable',
+        request_id: 'req-1',
+      });
     });
 
     it('should drop stale stored sessions on the cleanup timer', async () => {

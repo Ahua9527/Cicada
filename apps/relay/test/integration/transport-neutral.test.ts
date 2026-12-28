@@ -203,12 +203,12 @@ describe('Controls-only relay transport', () => {
         request_id: fixture.data.requestId,
         command: fixture.data.command,
         message: fixture.data.message,
-        data: { ...fixture.data.data, latency_ms: expect.any(Number) },
+        data: fixture.data.data,
         latency_ms: expect.any(Number),
         timestamp: expect.any(Number),
         ...(name === 'failure' ? { code: fixture.data.code, error: fixture.data.error } : {}),
       });
-      expect(body.data.latency_ms).toBe(body.latency_ms);
+      expect(body.data.latency_ms).toBeUndefined();
     });
   }
 
@@ -621,10 +621,11 @@ describe('Controls-only relay transport', () => {
 
     expect(agent.send).toHaveBeenCalledWith(expect.stringContaining('"type":"control_command"'));
     expect(response.status).toBe(504);
+    expect(response.headers.get('X-Cicada-Public-Control-Error')).toBeNull();
     expect((await response.json()) as any).toMatchObject({
       ok: false,
-      error: 'Internal server error',
-      request_id: expect.any(String),
+      code: 'command_timeout',
+      request_id: 'req-timeout',
     });
   });
 
@@ -708,10 +709,11 @@ describe('Controls-only relay transport', () => {
     expect(((await (await post('token-hash', 'lock')).json()) as any).code).toBe('command_not_allowed');
     const offline = await post('token-hash');
     expect(offline.status).toBe(503);
+    expect(offline.headers.get('X-Cicada-Public-Control-Error')).toBeNull();
     expect((await offline.json()) as any).toMatchObject({
       ok: false,
-      error: 'Internal server error',
-      request_id: expect.any(String),
+      code: 'agent_unavailable',
+      request_id: 'token-hash',
     });
   });
 });

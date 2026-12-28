@@ -53,15 +53,7 @@ final class DaemonRuntime {
 
         let gateway = MacOSCommandGateway()
         commandGateway = gateway
-        let notifier = UdsNotifier(autoStart: true)
-
-        // 启动即进入默认工作会话防休眠（原生断言 + SleepHold 合盖租约），失败不阻塞启动。
-        let startupHoldResult = gateway.execute(command: RemoteCommand.workSessionStart.rawValue)
-        Logger.info(
-            "Daemon",
-            "启动自动防休眠",
-            data: ["success": "\(startupHoldResult.success)", "message": startupHoldResult.message]
-        )
+        let notifier = UdsNotifier(autoStart: false)
 
         let relayService = RelayDaemonService(config: config, commandGateway: gateway, notifier: notifier)
         service = relayService
@@ -112,6 +104,13 @@ final class DaemonRuntime {
             identity: identity,
             grantStore: grantStore,
             pairingCoordinator: coordinator,
+            relayURLProvider: {
+                guard let latest = try? ConfigStore().load(),
+                      !latest.isPlaceholderRelayURL
+                else { return nil }
+                return latest.relayURL
+            },
+            modelTag: Self.detectPairingModelTag(),
             commandExecutor: { command, params in
                 gateway.execute(command: command, params: params)
             }
@@ -146,7 +145,8 @@ final class DaemonRuntime {
                         let result = try relayService.createClientGrant(
                             name: request.name ?? "Client",
                             commands: request.commands ?? ["ping", "status"],
-                            ttlMs: request.ttlMs ?? ClientGrantStore.defaultTtlMs
+                            ttlMs: request.ttlMs ?? ClientGrantStore.defaultTtlMs,
+                            existingToken: request.existingToken
                         )
                         return DaemonControlResponse(
                             ok: true,
@@ -354,6 +354,21 @@ final class DaemonRuntime {
                         ok: true,
                         workSessionRemainingSeconds: remaining
                     )
+                case .relayConfigReload:
+                    do {
+                        let updatedConfig = try ConfigStore().load()
+                        relayService.reloadConfiguration(
+                            updatedConfig,
+                            enrollmentCode: request.enrollmentCode
+                        )
+                        return DaemonControlResponse(ok: true)
+                    } catch {
+                        return DaemonControlResponse(
+                            ok: false,
+                            code: "relay_config_reload_failed",
+                            error: String(describing: error)
+                        )
+                    }
                 }
             }
             controlServer = server
@@ -382,6 +397,22 @@ final class DaemonRuntime {
         termSource.resume()
 
         signalSources = [intSource, termSource]
+    }
+
+    private static func detectPairingModelTag() -> String {
+        var size = 0
+        sysctlbyname("hw.model", nil, &size, nil, 0)
+        guard size > 0 else { return "macbook_pro" }
+        var buf = [CChar](repeating: 0, count: size)
+        sysctlbyname("hw.model", &buf, &size, nil, 0)
+        let model = String(cString: buf).lowercased()
+        if model.contains("macstudio") || model.hasPrefix("mac13,1") || model.hasPrefix("mac13,2") || model.hasPrefix("mac14,13") || model.hasPrefix("mac14,14") {
+            return "mac_studio"
+        }
+        if model.contains("macmini") || model.hasPrefix("mac14,3") || model.hasPrefix("mac14,12") || model.hasPrefix("mac16,10") || model.hasPrefix("mac16,11") {
+            return "mac_mini"
+        }
+        return "macbook_pro"
     }
 
     private func shutdown() {

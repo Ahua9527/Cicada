@@ -71,63 +71,13 @@ public enum RemoteCommand: String, CaseIterable {
     case workSessionStop = "work_session_stop"
     case privacyShieldEnable = "privacy_shield_enable"
     case privacyShieldDisable = "privacy_shield_disable"
-    case testRunStart = "test_run_start"
-    case testRunStatus = "test_run_status"
-    case testRunLogs = "test_run_logs"
-    case testRunCancel = "test_run_cancel"
 }
 
 public enum ControlScope: String, Codable, CaseIterable, Sendable {
     case readStatus = "read:status"
     case controlWorkSession = "control:work_session"
     case controlPrivacyShield = "control:privacy_shield"
-    case runTests = "run:tests"
-    case readTestLogs = "read:test_logs"
     case systemHighRisk = "system:high_risk"
-}
-
-public enum HeadlessTestProfile: String, Codable, CaseIterable, Sendable {
-    case swiftpm
-    case xcodebuild
-}
-
-public enum HeadlessTestRunState: String, Codable, Equatable, Sendable {
-    case queued
-    case running
-    case passed
-    case failed
-    case cancelled
-}
-
-public struct HeadlessTestSessionSnapshot: Codable, Equatable, Sendable {
-    public let testSessionId: String
-    public let profile: HeadlessTestProfile
-    public let state: HeadlessTestRunState
-    public let startedAtMs: Int64
-    public let finishedAtMs: Int64?
-    public let exitCode: Int32?
-    public let totalLogLines: Int
-    public let filter: String?
-
-    public init(
-        testSessionId: String,
-        profile: HeadlessTestProfile,
-        state: HeadlessTestRunState,
-        startedAtMs: Int64,
-        finishedAtMs: Int64? = nil,
-        exitCode: Int32? = nil,
-        totalLogLines: Int = 0,
-        filter: String? = nil
-    ) {
-        self.testSessionId = testSessionId
-        self.profile = profile
-        self.state = state
-        self.startedAtMs = startedAtMs
-        self.finishedAtMs = finishedAtMs
-        self.exitCode = exitCode
-        self.totalLogLines = totalLogLines
-        self.filter = filter
-    }
 }
 
 public struct ControlRequest: Codable, Equatable, Sendable {
@@ -232,6 +182,19 @@ public struct CicadaConfig: Codable {
             heartbeatInterval: 30000,
             connectionTimeout: 10000
         )
+    }
+
+    /// 是否为未配置的占位 Relay 地址（空值或 example.com），避免后台无效重连与二维码泄露占位域名。
+    public var isPlaceholderRelayURL: Bool {
+        let trimmed = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let host = url.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return true
+        }
+        return host == "example.com"
     }
 
     public static func generateDeviceId() -> String {

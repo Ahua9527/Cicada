@@ -9,7 +9,7 @@ public final class MacOSCommandGateway {
     private let displayController: any NativeDisplayControlling
     private let sleepHoldLeaseController: any SleepHoldLeasing
     private let sentinelControlClient: any SentinelControlClienting
-    private let headlessTestRunner: any HeadlessTestRunning
+    private let passiveSentinelClient: any SentinelControlClienting
     private let localPolicyStore: LocalPolicyStore
     public let workSessionManager: WorkSessionManager
 
@@ -20,7 +20,7 @@ public final class MacOSCommandGateway {
             displayController: NativeDisplayController(),
             sleepHoldLeaseController: SleepHoldLeaseController(),
             sentinelControlClient: UdsSentinelControlClient(autoStart: true),
-            headlessTestRunner: HeadlessTestRunner(),
+            passiveSentinelClient: UdsSentinelControlClient(autoStart: false),
             localPolicyStore: LocalPolicyStore(),
             workSessionManager: WorkSessionManager()
         )
@@ -32,7 +32,7 @@ public final class MacOSCommandGateway {
         displayController: any NativeDisplayControlling,
         sleepHoldLeaseController: any SleepHoldLeasing,
         sentinelControlClient: any SentinelControlClienting = UdsSentinelControlClient(),
-        headlessTestRunner: any HeadlessTestRunning = HeadlessTestRunner(),
+        passiveSentinelClient: (any SentinelControlClienting)? = nil,
         localPolicyStore: LocalPolicyStore = LocalPolicyStore(),
         workSessionManager: WorkSessionManager = WorkSessionManager()
     ) {
@@ -41,7 +41,7 @@ public final class MacOSCommandGateway {
         self.displayController = displayController
         self.sleepHoldLeaseController = sleepHoldLeaseController
         self.sentinelControlClient = sentinelControlClient
-        self.headlessTestRunner = headlessTestRunner
+        self.passiveSentinelClient = passiveSentinelClient ?? sentinelControlClient
         self.localPolicyStore = localPolicyStore
         self.workSessionManager = workSessionManager
     }
@@ -82,14 +82,6 @@ public final class MacOSCommandGateway {
             return enablePrivacyShield(params: params)
         case .privacyShieldDisable:
             return disablePrivacyShield()
-        case .testRunStart:
-            return startTestRun(params: params)
-        case .testRunStatus:
-            return testRunStatus(params: params)
-        case .testRunLogs:
-            return testRunLogs(params: params)
-        case .testRunCancel:
-            return cancelTestRun(params: params)
         }
     }
 
@@ -195,12 +187,17 @@ public final class MacOSCommandGateway {
         }
 
         var awayMode = "awake"
-        if let sentinelResp = try? sentinelControlClient.request(SentinelControlRequest(action: .status)),
+        if let sentinelResp = try? passiveSentinelClient.request(SentinelControlRequest(action: .status)),
            let snap = sentinelResp.status
         {
             let lowerState = snap.state.lowercased()
             let sentryState: String
-            if lowerState.contains("alarm") || lowerState.contains("warning") || lowerState.contains("告警") {
+            if lowerState.contains("alarm")
+                || lowerState.contains("warning")
+                || lowerState.contains("activity detected")
+                || lowerState.contains("告警")
+                || lowerState.contains("异常")
+            {
                 sentryState = "warning"
                 awayMode = "system_lock"
             } else if lowerState.contains("running") || lowerState.contains("monitor") || lowerState.contains("守护") || lowerState.contains("布防") {
@@ -224,12 +221,6 @@ public final class MacOSCommandGateway {
             data["shield_active"] = "false"
         }
         data["away_mode"] = awayMode
-
-        if let latestTest = headlessTestRunner.latestSession() {
-            data["active_test_session_id"] = latestTest.testSessionId
-            data["active_test_state"] = latestTest.state.rawValue
-            data["active_test_profile"] = latestTest.profile.rawValue
-        }
 
         return CommandExecutionResult(
             success: true,
@@ -256,9 +247,13 @@ public final class MacOSCommandGateway {
         ) { [weak self] shouldLock in
             guard let self else { return }
             _ = self.stopNoSleepHold()
-            _ = self.disablePrivacyShield()
-            if shouldLock {
+            let shieldActive = (try? self.passiveSentinelClient.request(SentinelControlRequest(action: .status)))?.status?.privacyShieldActive == true
+            // 安全顺序：若隐私幕帘处于开启态或策略开启了到期锁屏，必须先锁屏再撤幕帘，严禁撤幕帘暴露未锁屏桌面。
+            if shouldLock || shieldActive {
                 _ = self.lockScreen()
+            }
+            if shieldActive {
+                _ = try? self.passiveSentinelClient.request(SentinelControlRequest(action: .privacyShieldDisable))
             }
         }
 
@@ -313,115 +308,6 @@ public final class MacOSCommandGateway {
 
     private func disablePrivacyShield() -> CommandExecutionResult {
         executeSentinelAction(.privacyShieldDisable)
-    }
-
-    private func startTestRun(params: [String: Any]) -> CommandExecutionResult {
-        guard let rawProfile = Self.stringParam(params, key: "profile"),
-              let profile = HeadlessTestProfile(rawValue: rawProfile)
-        else {
-            return CommandExecutionResult(
-                success: false,
-                message: "test_run_start 需要合法的 params.profile（swiftpm 或 xcodebuild）"
-            )
-        }
-        let policy = localPolicyStore.load()
-        guard policy.isTestProfileAllowed(profile) else {
-            return CommandExecutionResult(
-                success: false,
-                message: "本机策略未开放 \(profile.rawValue) 测试配置，请在 Mac 控制仪开启后重试"
-            )
-        }
-        let filter = Self.stringParam(params, key: "filter")
-        let workspace = Self.stringParam(params, key: "workspace")
-        let profileConfig = policy.profileConfig(for: profile)
-
-        switch headlessTestRunner.start(profile: profile, filter: filter, workspacePath: workspace, profileConfig: profileConfig) {
-        case let .success(snapshot):
-            return CommandExecutionResult(
-                success: true,
-                message: "测试已启动（\(profile.rawValue) · \(snapshot.testSessionId)）",
-                data: Self.testSessionData(snapshot)
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func testRunStatus(params: [String: Any]) -> CommandExecutionResult {
-        guard let sessionId = Self.stringParam(params, key: "test_session_id") else {
-            return CommandExecutionResult(success: false, message: "test_run_status 需要 params.test_session_id")
-        }
-        switch headlessTestRunner.status(sessionId: sessionId) {
-        case let .success(snapshot):
-            return CommandExecutionResult(
-                success: true,
-                message: "测试状态：\(snapshot.state.rawValue)",
-                data: Self.testSessionData(snapshot)
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func testRunLogs(params: [String: Any]) -> CommandExecutionResult {
-        guard let sessionId = Self.stringParam(params, key: "test_session_id") else {
-            return CommandExecutionResult(success: false, message: "test_run_logs 需要 params.test_session_id")
-        }
-        let cursor = max(0, Self.intParam(params, key: "cursor") ?? 0)
-        let limit = min(max(1, Self.intParam(params, key: "limit") ?? 80), 500)
-        switch headlessTestRunner.logs(sessionId: sessionId, cursor: cursor, limit: limit) {
-        case let .success(page):
-            return CommandExecutionResult(
-                success: true,
-                message: "已返回 \(page.lines.count) 行日志",
-                data: [
-                    "test_session_id": page.testSessionId,
-                    "state": page.state.rawValue,
-                    "cursor": String(page.cursor),
-                    "next_cursor": String(page.nextCursor),
-                    "has_more": page.hasMore ? "true" : "false",
-                    "logs": page.lines.joined(separator: "\n"),
-                ]
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func cancelTestRun(params: [String: Any]) -> CommandExecutionResult {
-        guard let sessionId = Self.stringParam(params, key: "test_session_id") else {
-            return CommandExecutionResult(success: false, message: "test_run_cancel 需要 params.test_session_id")
-        }
-        switch headlessTestRunner.cancel(sessionId: sessionId) {
-        case let .success(snapshot):
-            return CommandExecutionResult(
-                success: true,
-                message: "测试已取消（\(snapshot.testSessionId)）",
-                data: Self.testSessionData(snapshot)
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private static func testSessionData(_ snapshot: HeadlessTestSessionSnapshot) -> [String: String] {
-        var data: [String: String] = [
-            "test_session_id": snapshot.testSessionId,
-            "profile": snapshot.profile.rawValue,
-            "state": snapshot.state.rawValue,
-            "started_at_ms": String(snapshot.startedAtMs),
-            "total_log_lines": String(snapshot.totalLogLines),
-        ]
-        if let finishedAtMs = snapshot.finishedAtMs {
-            data["finished_at_ms"] = String(finishedAtMs)
-        }
-        if let exitCode = snapshot.exitCode {
-            data["exit_code"] = String(exitCode)
-        }
-        if let filter = snapshot.filter {
-            data["filter"] = filter
-        }
-        return data
     }
 
     private static func stringParam(_ params: [String: Any], key: String) -> String? {

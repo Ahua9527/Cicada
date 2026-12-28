@@ -119,3 +119,23 @@ export async function handleMcpRoute(context: MiddlewareContext): Promise<Respon
     createRegistryMcpBridge(context)
   );
 }
+
+export async function handleMcpUnsupportedMethodRoute(): Promise<Response> {
+  return Response.json(
+    {
+      jsonrpc: '2.0',
+      id: null,
+      error: {
+        code: -32600,
+        message: 'Method Not Allowed: use POST /mcp for JSON-RPC requests.',
+      },
+    },
+    {
+      status: 405,
+      headers: {
+        Allow: 'POST, OPTIONS',
+        'MCP-Protocol-Version': '2025-03-26',
+      },
+    }
+  );
+}

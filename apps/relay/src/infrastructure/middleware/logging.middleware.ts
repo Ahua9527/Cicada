@@ -3,7 +3,7 @@
  */
 
 import type { Middleware } from './types';
-import { extractResponse, isControlResult } from './types';
+import { extractResponse, isControlResult, isWebSocketUpgradeResponse } from './types';
 import { sanitizeRequestUrl } from '../../presentation/request-url-sanitizer';
 
 /**
@@ -28,7 +28,20 @@ export function requestIdMiddleware(): Middleware {
       tags: ['request', 'start'],
     });
 
-    return next();
+    const result = await next();
+    const response = extractResponse(result);
+    if (!response || isWebSocketUpgradeResponse(response) || response.headers.has('X-Request-ID')) {
+      return result;
+    }
+
+    const headers = new Headers(response.headers);
+    headers.set('X-Request-ID', context.requestId);
+    const decorated = new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+    return isControlResult(result) ? { ...result, response: decorated } : decorated;
   };
 }
 

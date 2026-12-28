@@ -119,6 +119,7 @@ final class Sentry: NSObject, ObservableObject {
         status = .running
         clearAlarmState()
         stopAlarm()
+        stopRecording()
 
         let runtime = runtime
         Task {
@@ -138,6 +139,9 @@ final class Sentry: NSObject, ObservableObject {
     private func executeAlarmActions(reason: String) {
         playAlarmSoundIfNeeded()
         sendAlarmNotificationIfNeeded(message: reason)
+        if configuration.sentryRecordingEnabled {
+            startRecording()
+        }
     }
 
     private func playAlarmSound() {
@@ -151,7 +155,9 @@ final class Sentry: NSObject, ObservableObject {
             self.audioPlayer = audioPlayer
             audioPlayer.numberOfLoops = -1 // 无限循环
             audioPlayer.volume = 0.1 // 开始时 10% 音量
-            audioPlayer.currentDevice = "BuiltInSpeakerDevice"
+            if AlarmEngine.hasBuiltInSpeaker() {
+                audioPlayer.currentDevice = "BuiltInSpeakerDevice"
+            }
             audioPlayer.play()
 
             startVolumeTimer()
@@ -274,9 +280,6 @@ final class Sentry: NSObject, ObservableObject {
         status = .running
         clearAlarmState()
         windowController = makeWindowController(self)
-        if configuration.sentryRecordingEnabled {
-            startRecording()
-        }
         initialSpeakerVolume = readSystemVolume() ?? 0
     }
 

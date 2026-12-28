@@ -14,10 +14,6 @@ export const COMMANDS = [
   'work_session_stop',
   'privacy_shield_enable',
   'privacy_shield_disable',
-  'test_run_start',
-  'test_run_status',
-  'test_run_logs',
-  'test_run_cancel',
 ] as const;
 
 /**

@@ -2,7 +2,7 @@
 import CicadaClientCore
 import UIKit
 
-/// 单台 Mac 深度控制页（支持流体开关防休眠、哨兵守护、Privacy Shield 材质、屏幕唤醒/息屏、Headless Test 日志入口与熔岩琥珀滑动锁屏）。
+/// 单台 Mac 深度控制页（支持流体开关防休眠、哨兵守护、远程消警、Privacy Shield 材质、屏幕唤醒/息屏与熔岩琥珀滑动锁屏）。
 public final class DeviceDetailViewController: UIViewController {
     private let deviceId: String
     private let client: CicadaControlClient
@@ -11,6 +11,7 @@ public final class DeviceDetailViewController: UIViewController {
     private let stackView = UIStackView()
     private let lidGuardSwitch = CicadaFluidToggleView()
     private let sentrySwitch = CicadaFluidToggleView()
+    private let unlockAlarmButton = UIButton(type: .system)
     private let shieldThemeSegment = GallerySegmentedControl(
         items: [
             GallerySegmentItem(title: "日照白纱", symbolName: "sun.horizon.fill"),
@@ -70,6 +71,7 @@ public final class DeviceDetailViewController: UIViewController {
                     }
                     if let sentry = data["sentry_state"] {
                         record.sentryArmed = (sentry == "running" || sentry == "warning")
+                        record.sentryAlarming = (sentry == "warning")
                     }
                     if let rawTheme = data["shield_theme"], let theme = ShieldMaterialTheme(rawValue: rawTheme) {
                         record.shieldTheme = theme
@@ -84,30 +86,7 @@ public final class DeviceDetailViewController: UIViewController {
     }
 
     private func buildUI() {
-        let scroll = UIScrollView()
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.delaysContentTouches = false
-        scroll.keyboardDismissMode = .interactive
-        scroll.showsVerticalScrollIndicator = false
-        view.addSubview(scroll)
-
-        stackView.axis = .vertical
-        stackView.spacing = GalleryMetrics.Spacing.s3
-        stackView.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(stackView)
-
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
-            stackView.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: GalleryMetrics.Spacing.s4),
-            stackView.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: GalleryMetrics.screenMargin),
-            stackView.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -GalleryMetrics.screenMargin),
-            stackView.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -GalleryMetrics.Spacing.s8),
-        ])
-
+        statusBannerContainer.translatesAutoresizingMaskIntoConstraints = false
         statusBannerContainer.backgroundColor = GalleryPalette.recessedTrack
         statusBannerContainer.layer.cornerRadius = GalleryMetrics.Radius.sm
         statusBannerContainer.layer.cornerCurve = .continuous
@@ -134,7 +113,39 @@ public final class DeviceDetailViewController: UIViewController {
             bannerRow.trailingAnchor.constraint(equalTo: statusBannerContainer.trailingAnchor, constant: -14),
             bannerRow.bottomAnchor.constraint(equalTo: statusBannerContainer.bottomAnchor, constant: -10),
         ])
-        stackView.addArrangedSubview(statusBannerContainer)
+
+        let topBannerHost = UIStackView(arrangedSubviews: [statusBannerContainer])
+        topBannerHost.axis = .vertical
+        topBannerHost.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(topBannerHost)
+
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.delaysContentTouches = false
+        scroll.keyboardDismissMode = .interactive
+        scroll.showsVerticalScrollIndicator = false
+        view.addSubview(scroll)
+
+        stackView.axis = .vertical
+        stackView.spacing = GalleryMetrics.Spacing.s3
+        stackView.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stackView)
+
+        NSLayoutConstraint.activate([
+            topBannerHost.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: GalleryMetrics.Spacing.s2),
+            topBannerHost.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: GalleryMetrics.screenMargin),
+            topBannerHost.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -GalleryMetrics.screenMargin),
+
+            scroll.topAnchor.constraint(equalTo: topBannerHost.bottomAnchor, constant: GalleryMetrics.Spacing.s2),
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            stackView.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: GalleryMetrics.Spacing.s2),
+            stackView.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: GalleryMetrics.screenMargin),
+            stackView.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -GalleryMetrics.screenMargin),
+            stackView.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -GalleryMetrics.Spacing.s8),
+        ])
 
         let formFactor = client.directory.device(for: deviceId)?.formFactor ?? .macBookPro
         let isDesktop = (formFactor == .macStudio || formFactor == .macMini)
@@ -148,9 +159,28 @@ public final class DeviceDetailViewController: UIViewController {
             subtitle: "立即锁屏并监测合盖、断电与断网异常",
             control: sentrySwitch
         )
+        var unlockConfig = UIButton.Configuration.filled()
+        var unlockTitle = AttributedString("解除离席告警")
+        unlockTitle.font = .systemFont(ofSize: 15, weight: .semibold)
+        unlockConfig.attributedTitle = unlockTitle
+        unlockConfig.image = UIImage(systemName: "bell.slash.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold))
+        unlockConfig.imagePadding = 8
+        unlockConfig.baseForegroundColor = .white
+        unlockConfig.baseBackgroundColor = GalleryPalette.crimson
+        unlockConfig.cornerStyle = .fixed
+        unlockConfig.background.cornerRadius = GalleryMetrics.Radius.md
+        unlockAlarmButton.configuration = unlockConfig
+        unlockAlarmButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        unlockAlarmButton.isHidden = true
+        unlockAlarmButton.addAction(UIAction { [weak self] _ in
+            self?.confirmUnlockAlarm()
+        }, for: .touchUpInside)
+        GalleryStyle.attachTactileFeedback(to: unlockAlarmButton, pressedScale: 0.96, hapticStyle: .medium)
+
         stackView.addArrangedSubview(lidRow)
         stackView.addArrangedSubview(sentryRow)
-        stackView.setCustomSpacing(GalleryMetrics.Spacing.s6, after: sentryRow)
+        stackView.addArrangedSubview(unlockAlarmButton)
+        stackView.setCustomSpacing(GalleryMetrics.Spacing.s6, after: unlockAlarmButton)
 
         let shieldHeader = makeSectionHeader("幕帘材质")
         stackView.addArrangedSubview(shieldHeader)
@@ -175,27 +205,6 @@ public final class DeviceDetailViewController: UIViewController {
         displayRow.spacing = GalleryMetrics.Spacing.s3
         stackView.addArrangedSubview(displayRow)
         stackView.setCustomSpacing(GalleryMetrics.Spacing.s6, after: displayRow)
-
-        let testHeader = makeSectionHeader("远程测试")
-        stackView.addArrangedSubview(testHeader)
-        stackView.setCustomSpacing(GalleryMetrics.Spacing.s2, after: testHeader)
-
-        let testRow = UIStackView(arrangedSubviews: [
-            makeActionButton(title: "快速测试", symbol: "terminal.fill") { [weak self] in
-                self?.startHeadlessTest(profile: "swiftpm")
-            },
-            makeActionButton(title: "完整测试", symbol: "hammer.fill") { [weak self] in
-                self?.startHeadlessTest(profile: "xcodebuild")
-            },
-        ])
-        testRow.axis = .horizontal
-        testRow.distribution = .fillEqually
-        testRow.spacing = GalleryMetrics.Spacing.s3
-        stackView.addArrangedSubview(testRow)
-
-        let logCard = makeLiveLogEntryCard()
-        stackView.addArrangedSubview(logCard)
-        stackView.setCustomSpacing(GalleryMetrics.Spacing.s6, after: logCard)
 
         stackView.addArrangedSubview(slideToLockView)
         stackView.setCustomSpacing(GalleryMetrics.Spacing.s6, after: slideToLockView)
@@ -240,70 +249,6 @@ public final class DeviceDetailViewController: UIViewController {
         slideToLockView.onConfirmed = { [weak self] in
             self?.triggerCommand("lock", isHighRisk: true)
         }
-    }
-
-    private func makeLiveLogEntryCard() -> UIView {
-        let card = UIControl()
-        GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.lg)
-
-        let iconWell = UIView()
-        iconWell.backgroundColor = GalleryPalette.jadeMid.withAlphaComponent(0.12)
-        iconWell.layer.cornerRadius = GalleryMetrics.Radius.sm
-        iconWell.layer.cornerCurve = .continuous
-        iconWell.translatesAutoresizingMaskIntoConstraints = false
-        iconWell.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        iconWell.heightAnchor.constraint(equalToConstant: 36).isActive = true
-
-        let icon = UIImageView(
-            image: UIImage(systemName: "doc.text.magnifyingglass", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
-        )
-        icon.tintColor = GalleryPalette.jadeText
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        iconWell.addSubview(icon)
-        NSLayoutConstraint.activate([
-            icon.centerXAnchor.constraint(equalTo: iconWell.centerXAnchor),
-            icon.centerYAnchor.constraint(equalTo: iconWell.centerYAnchor),
-        ])
-
-        let titleLbl = UILabel()
-        titleLbl.text = "运行日志"
-        titleLbl.font = GalleryTypography.cardTitle
-        titleLbl.textColor = GalleryPalette.inkPrimary
-
-        let subLbl = UILabel()
-        subLbl.text = "实时查看远程测试进度与输出"
-        subLbl.font = GalleryTypography.caption
-        subLbl.textColor = GalleryPalette.inkSecondary
-
-        let textCol = UIStackView(arrangedSubviews: [titleLbl, subLbl])
-        textCol.axis = .vertical
-        textCol.spacing = 2
-
-        let chevron = UIImageView(
-            image: UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
-        )
-        chevron.tintColor = GalleryPalette.inkTertiary
-
-        let row = UIStackView(arrangedSubviews: [iconWell, textCol, UIView(), chevron])
-        row.axis = .horizontal
-        row.alignment = .center
-        row.spacing = GalleryMetrics.Spacing.s3
-        row.isUserInteractionEnabled = false
-        row.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(row)
-
-        NSLayoutConstraint.activate([
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: GalleryMetrics.Spacing.s4),
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
-        ])
-
-        GalleryStyle.attachTactileFeedback(to: card, pressedScale: 0.97)
-        card.addAction(UIAction { [weak self] _ in
-            self?.presentLiveLogs(sessionId: self?.client.directory.device(for: self?.deviceId ?? "")?.activeTestSessionId)
-        }, for: .touchUpInside)
-        return card
     }
 
     private func makeSectionHeader(_ text: String) -> UILabel {
@@ -376,32 +321,96 @@ public final class DeviceDetailViewController: UIViewController {
         guard let device = client.directory.device(for: deviceId) else { return }
         lidGuardSwitch.setOn(device.lidCloseGuardEnabled, animated: false)
         sentrySwitch.setOn(device.sentryArmed, animated: false)
+        unlockAlarmButton.isHidden = !device.sentryAlarming
+        if device.sentryAlarming {
+            showBanner("电脑正在触发离席警报，请及时检查或点击下方解除告警", isError: true)
+        }
         let idx = ShieldMaterialTheme.allCases.firstIndex(of: device.shieldTheme) ?? 0
         shieldThemeSegment.setSelectedIndex(idx, animated: false)
     }
 
-    private func lidGuardChanged(on: Bool) {
-        client.directory.update(deviceId: deviceId) { $0.lidCloseGuardEnabled = on }
-        triggerCommand(
-            on ? "work_session_start" : "work_session_stop",
-            params: on ? [:] : ["disable_privacy_shield": "false"]
-        ) { [weak self] in
+    private func confirmUnlockAlarm() {
+        let alert = UIAlertController(
+            title: "解除离席告警",
+            message: "确认已排查现场，远程静音并解除当前告警吗？",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "解除告警", style: .destructive) { [weak self] _ in
             guard let self else { return }
-            self.client.directory.update(deviceId: self.deviceId) { $0.lidCloseGuardEnabled = !on }
-            self.lidGuardSwitch.setOn(!on, animated: true)
+            self.triggerCommand("sentry_unlock", isHighRisk: true) {
+                self.syncState()
+            }
+            self.client.directory.update(deviceId: self.deviceId) { $0.sentryAlarming = false }
+            self.unlockAlarmButton.isHidden = true
+        })
+        present(alert, animated: true)
+    }
+
+    private func lidGuardChanged(on: Bool) {
+        let device = client.directory.device(for: deviceId)
+        let leaseMinutes = max(15, device?.leaseMinutes ?? 120)
+        client.directory.update(deviceId: deviceId) { $0.lidCloseGuardEnabled = on }
+        let req = ControlCommandRequest(
+            deviceId: deviceId,
+            command: on ? "work_session_start" : "work_session_stop",
+            params: on ? ["lease_minutes": String(leaseMinutes)] : ["disable_privacy_shield": "false"]
+        )
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await self.client.execute(req)
+            await MainActor.run {
+                switch result {
+                case let .success(output):
+                    if output.response.ok {
+                        if on, output.response.data?["sleep_hold_state"] == "unavailable",
+                           device?.formFactor == .macBookPro
+                        {
+                            self.showBanner("原生防休眠已开启，但合盖防休眠服务未就绪（请在电脑端开启）", isError: true)
+                        } else {
+                            self.showBanner(output.response.message ?? "已完成", isError: false)
+                        }
+                    } else {
+                        self.client.directory.update(deviceId: self.deviceId) { $0.lidCloseGuardEnabled = !on }
+                        self.lidGuardSwitch.setOn(!on, animated: true)
+                        self.showBanner(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
+                    }
+                case let .failure(error):
+                    self.client.directory.update(deviceId: self.deviceId) { $0.lidCloseGuardEnabled = !on }
+                    self.lidGuardSwitch.setOn(!on, animated: true)
+                    self.showBanner(error.localizedChineseDescription, isError: true)
+                }
+            }
         }
     }
 
     private func sentryChanged(on: Bool) {
-        client.directory.update(deviceId: deviceId) { $0.sentryArmed = on }
         guard on else {
-            triggerCommand("sentry_stop", isHighRisk: true) { [weak self] in
+            let alert = UIAlertController(
+                title: "关闭离席守护",
+                message: "关闭后将停止防盗异常监测，确认关闭吗？",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { [weak self] _ in
+                self?.sentrySwitch.setOn(true, animated: true)
+            })
+            alert.addAction(UIAlertAction(title: "关闭守护", style: .destructive) { [weak self] _ in
                 guard let self else { return }
-                self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = true }
-                self.sentrySwitch.setOn(true, animated: true)
-            }
+                self.client.directory.update(deviceId: self.deviceId) {
+                    $0.sentryArmed = false
+                    $0.sentryAlarming = false
+                }
+                self.unlockAlarmButton.isHidden = true
+                self.triggerCommand("sentry_stop", isHighRisk: true) { [weak self] in
+                    guard let self else { return }
+                    self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = true }
+                    self.sentrySwitch.setOn(true, animated: true)
+                }
+            })
+            present(alert, animated: true)
             return
         }
+        client.directory.update(deviceId: deviceId) { $0.sentryArmed = true }
 
         // 开启「离席守护」前先锁定电脑屏幕，再启动异常监测：
         // 避免电脑未锁屏时桌面直接弹出锁屏守护浮层，同时确保回到座位 Touch ID 解锁后自动解除守护。
@@ -469,41 +478,6 @@ public final class DeviceDetailViewController: UIViewController {
             self.client.directory.update(deviceId: self.deviceId) { $0.shieldTheme = previous }
             let prevIdx = themes.firstIndex(of: previous) ?? 0
             self.shieldThemeSegment.setSelectedIndex(prevIdx, animated: true)
-        }
-    }
-
-    private func presentLiveLogs(sessionId: String?) {
-        let logSheet = LiveLogSheetViewController(client: client, testSessionId: sessionId)
-        let nav = UINavigationController(rootViewController: logSheet)
-        nav.modalPresentationStyle = .pageSheet
-        if let sheet = nav.sheetPresentationController {
-            sheet.detents = [.medium(), .large()]
-            sheet.prefersGrabberVisible = true
-            sheet.preferredCornerRadius = 30
-        }
-        present(nav, animated: true)
-    }
-
-    private func startHeadlessTest(profile: String) {
-        let req = ControlCommandRequest(deviceId: deviceId, command: "test_run_start", params: ["profile": profile])
-        let testLabel = (profile == "xcodebuild") ? "完整测试" : "快速测试"
-        showBanner("正在启动\(testLabel)…", isError: false)
-        Task { [weak self] in
-            guard let self else { return }
-            let res = await self.client.execute(req)
-            await MainActor.run {
-                switch res {
-                case let .success(output):
-                    if output.response.ok, let sessionId = output.response.data?["test_session_id"] {
-                        self.showBanner("\(testLabel)已开始", isError: false)
-                        self.presentLiveLogs(sessionId: sessionId)
-                    } else {
-                        self.showBanner(output.response.error ?? output.response.message ?? "测试启动未成功", isError: true)
-                    }
-                case let .failure(error):
-                    self.showBanner(error.localizedChineseDescription, isError: true)
-                }
-            }
         }
     }
 
@@ -575,8 +549,13 @@ public final class PairingRadarSheetViewController: UIViewController {
     private let advancedContainer = UIStackView()
     private let uriField = UITextField()
     private let statusLabel = UILabel()
+    private let pairingSpinner = UIActivityIndicatorView(style: .medium)
     private let discoveredStack = UIStackView()
     private var browser: BonjourDeviceBrowser?
+    private var pairingTask: Task<Void, Never>?
+    private var isPairingInFlight = false
+    private var otpSubmitButton: UIButton?
+    private var uriSubmitButton: UIButton?
 
     public init(
         pairingManager: PairingManager,
@@ -603,6 +582,12 @@ public final class PairingRadarSheetViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = GalleryPalette.canvas
         title = "添加电脑"
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "关闭",
+            style: .plain,
+            target: self,
+            action: #selector(dismissSelf)
+        )
 
         let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -636,7 +621,13 @@ public final class PairingRadarSheetViewController: UIViewController {
         statusLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
         statusLabel.textColor = GalleryPalette.inkSecondary
         statusLabel.numberOfLines = 0
-        stack.addArrangedSubview(statusLabel)
+        pairingSpinner.hidesWhenStopped = true
+        pairingSpinner.color = GalleryPalette.jadeMid
+        let statusRow = UIStackView(arrangedSubviews: [pairingSpinner, statusLabel])
+        statusRow.axis = .horizontal
+        statusRow.alignment = .center
+        statusRow.spacing = 8
+        stack.addArrangedSubview(statusRow)
 
         discoveredStack.axis = .vertical
         discoveredStack.spacing = 10
@@ -680,6 +671,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         let pairBtn = UIButton(configuration: btnConfig, primaryAction: UIAction { [weak self] _ in
             self?.submitPairingURI()
         })
+        uriSubmitButton = pairBtn
         pairBtn.heightAnchor.constraint(equalToConstant: 46).isActive = true
         GalleryStyle.applyCardElevation(pairBtn, cornerRadius: GalleryMetrics.Radius.md)
         GalleryStyle.attachTactileFeedback(to: pairBtn, pressedScale: 0.96)
@@ -705,6 +697,19 @@ public final class PairingRadarSheetViewController: UIViewController {
         }
         browser = liveBrowser
         liveBrowser.start()
+
+        if let prefilled = prefilledURI, !prefilled.isEmpty {
+            navigationController?.sheetPresentationController?.selectedDetentIdentifier = .large
+            DispatchQueue.main.async { [weak self] in
+                self?.submitPairingURI()
+            }
+        }
+    }
+
+    @objc private func dismissSelf() {
+        pairingTask?.cancel()
+        pairingTask = nil
+        dismiss(animated: true)
     }
 
     private func buildOTPCard() {
@@ -728,6 +733,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         let submitBtn = GalleryStyle.makePrimaryJadeButton(title: "请求连接", height: 46) { [weak self] in
             self?.submitOTPForSelectedDevice()
         }
+        otpSubmitButton = submitBtn
 
         let vbox = UIStackView(arrangedSubviews: [otpTargetLabel, otpField, submitBtn])
         vbox.axis = .vertical
@@ -745,6 +751,8 @@ public final class PairingRadarSheetViewController: UIViewController {
 
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        pairingTask?.cancel()
+        pairingTask = nil
         browser?.stop()
     }
 
@@ -803,8 +811,9 @@ public final class PairingRadarSheetViewController: UIViewController {
                 self.selectedDiscoveredDevice = item
                 self.otpTargetLabel.text = "输入「\(item.displayName)」上的 6 位配对码"
                 self.otpField.text = ""
-                UIView.animate(withDuration: 0.24) {
-                    self.otpCard.isHidden = false
+                self.otpCard.isHidden = false
+                self.navigationController?.sheetPresentationController?.animateChanges {
+                    self.navigationController?.sheetPresentationController?.selectedDetentIdentifier = .large
                 }
                 self.otpField.becomeFirstResponder()
                 self.reloadDiscoveredList()
@@ -858,14 +867,25 @@ public final class PairingRadarSheetViewController: UIViewController {
     }
 
     private func executePairing(pass: PairingPassPayload, fallbackEndpoint: URL?) {
+        guard !isPairingInFlight else { return }
+        isPairingInFlight = true
+        otpSubmitButton?.isEnabled = false
+        uriSubmitButton?.isEnabled = false
+        pairingSpinner.startAnimating()
         statusLabel.text = "请在电脑上点击「允许连接」…"
         statusLabel.textColor = GalleryPalette.inkPrimary
 
-        Task { @MainActor [weak self] in
+        pairingTask?.cancel()
+        pairingTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = await self.pairingManager.completePairing(pass: pass) { payload in
-                await self.pairingClient.confirm(pass: payload, fallbackEndpoint: fallbackEndpoint)
+            let result = await self.pairingManager.completePairingWithMetadata(pass: pass) { payload in
+                await self.pairingClient.confirmWithMetadata(pass: payload, fallbackEndpoint: fallbackEndpoint)
             }
+            self.isPairingInFlight = false
+            self.otpSubmitButton?.isEnabled = true
+            self.uriSubmitButton?.isEnabled = true
+            self.pairingSpinner.stopAnimating()
+            guard !Task.isCancelled else { return }
             switch result {
             case let .success(record):
                 self.statusLabel.text = "已连接 \(record.displayName)"
@@ -873,6 +893,10 @@ public final class PairingRadarSheetViewController: UIViewController {
                 self.otpCard.isHidden = true
                 self.reloadDiscoveredList()
                 self.onPaired()
+                try? await Task.sleep(nanoseconds: 550_000_000)
+                if !Task.isCancelled {
+                    self.dismiss(animated: true)
+                }
             case let .failure(error):
                 self.statusLabel.text = error.localizedChineseDescription
                 self.statusLabel.textColor = GalleryPalette.crimson
@@ -918,6 +942,12 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         super.viewDidLoad()
         view.backgroundColor = GalleryPalette.canvas
         title = "连接方式"
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "关闭",
+            style: .plain,
+            target: self,
+            action: #selector(dismissSelf)
+        )
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.alwaysBounceVertical = true
@@ -1041,6 +1071,10 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         bar.items = [dismissItem, flex, saveItem]
         bar.sizeToFit()
         return bar
+    }
+
+    @objc private func dismissSelf() {
+        dismiss(animated: true)
     }
 
     @objc private func saveRelayFromKeyboard() {
@@ -1175,6 +1209,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
 
     private func reprobeActiveDevice() {
         guard let device = client.directory.activeDevice else { return }
+        client.routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
         probeStatusLabel.text = "正在检测连接…"
         probeStatusLabel.textColor = GalleryPalette.inkSecondary
         Task { [weak self] in
@@ -1203,275 +1238,25 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             client.routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
             probeStatusLabel.text = "已清除远程地址"
             probeStatusLabel.textColor = GalleryPalette.inkSecondary
-        } else if let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
+        } else if let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "https",
+                  let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !host.isEmpty,
+                  host.lowercased() != "example.com"
+        {
             client.directory.update(deviceId: device.deviceId) { $0.relayEndpoint = url }
             client.routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
             probeStatusLabel.text = "远程地址已保存"
             probeStatusLabel.textColor = GalleryPalette.jadeText
         } else {
-            probeStatusLabel.text = "请输入有效的 https:// 地址"
+            probeStatusLabel.text = "请输入有效的 https:// 远程地址（iOS 远程连接需使用 HTTPS）"
             probeStatusLabel.textColor = GalleryPalette.crimson
             return
         }
         relayField.resignFirstResponder()
         renderChannels()
         onUpdated?()
-    }
-}
-
-// MARK: - Headless Test 实时增量日志 Sheet
-
-public final class LiveLogSheetViewController: UIViewController {
-    private let client: CicadaControlClient
-    private var testSessionId: String?
-    private let textView = UITextView()
-    private let statusLabel = UILabel()
-    private let actionButton = UIButton(type: .system)
-    private var cursor = 0
-    private var pollTask: Task<Void, Never>?
-
-    public init(client: CicadaControlClient, testSessionId: String? = nil) {
-        self.client = client
-        self.testSessionId = testSessionId
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    public override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = GalleryPalette.canvas
-        title = "运行日志"
-
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            title: "复制",
-            style: .plain,
-            target: self,
-            action: #selector(copyLogs)
-        )
-
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = GalleryTypography.caption
-        statusLabel.textColor = GalleryPalette.inkSecondary
-        view.addSubview(statusLabel)
-
-        textView.translatesAutoresizingMaskIntoConstraints = false
-        textView.isEditable = false
-        textView.font = GalleryTypography.code
-        textView.backgroundColor = GalleryPalette.elevatedCard
-        textView.textColor = GalleryPalette.inkPrimary
-        textView.layer.cornerRadius = GalleryMetrics.Radius.lg
-        textView.layer.cornerCurve = .continuous
-        let updateLogBorder: (UITextView) -> Void = { tv in
-            let traits = tv.traitCollection
-            tv.layer.borderWidth = 1 / max(1, traits.displayScale)
-            tv.layer.borderColor = GalleryPalette.hairline.resolvedColor(with: traits).cgColor
-        }
-        updateLogBorder(textView)
-        textView.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (tv: UITextView, _) in
-            updateLogBorder(tv)
-        }
-        textView.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        textView.text = "暂无测试输出，开始测试后在此实时显示。\n"
-        view.addSubview(textView)
-
-        actionButton.translatesAutoresizingMaskIntoConstraints = false
-        actionButton.addTarget(self, action: #selector(handlePrimaryAction), for: .touchUpInside)
-        GalleryStyle.attachTactileFeedback(to: actionButton, pressedScale: 0.96, hapticStyle: .medium)
-        view.addSubview(actionButton)
-
-        NSLayoutConstraint.activate([
-            statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: GalleryMetrics.Spacing.s3),
-            statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: GalleryMetrics.screenMargin),
-            statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -GalleryMetrics.screenMargin),
-
-            textView.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: GalleryMetrics.Spacing.s3),
-            textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: GalleryMetrics.screenMargin),
-            textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -GalleryMetrics.screenMargin),
-            textView.bottomAnchor.constraint(equalTo: actionButton.topAnchor, constant: -GalleryMetrics.Spacing.s4),
-
-            actionButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: GalleryMetrics.screenMargin),
-            actionButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -GalleryMetrics.screenMargin),
-            actionButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
-            actionButton.heightAnchor.constraint(equalToConstant: 48),
-        ])
-
-        refreshActionButton()
-        if testSessionId != nil {
-            startPollingLogs()
-        } else {
-            attachLatestSessionIfPresent()
-        }
-    }
-
-    private func attachLatestSessionIfPresent() {
-        guard let deviceId = client.directory.activeDevice?.deviceId else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let res = await self.client.execute(ControlCommandRequest(deviceId: deviceId, command: "status"))
-            guard case let .success(output) = res,
-                  output.response.ok,
-                  let sid = output.response.data?["active_test_session_id"],
-                  !sid.isEmpty
-            else {
-                return
-            }
-            self.testSessionId = sid
-            self.cursor = 0
-            self.textView.text = ""
-            self.refreshActionButton()
-            self.startPollingLogs()
-        }
-    }
-
-    public override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
-        pollTask?.cancel()
-        pollTask = nil
-    }
-
-    private func refreshActionButton() {
-        var config = UIButton.Configuration.filled()
-        config.cornerStyle = .fixed
-        config.background.cornerRadius = GalleryMetrics.Radius.md
-        if testSessionId != nil {
-            statusLabel.text = "正在运行 · 实时同步中"
-            var title = AttributedString("停止测试")
-            title.font = .systemFont(ofSize: 14.5, weight: .semibold)
-            config.attributedTitle = title
-            config.baseForegroundColor = GalleryPalette.crimson
-            config.baseBackgroundColor = GalleryPalette.crimson.withAlphaComponent(0.12)
-        } else {
-            statusLabel.text = "当前没有运行中的测试"
-            var title = AttributedString("快速测试")
-            title.font = .systemFont(ofSize: 14.5, weight: .semibold)
-            config.attributedTitle = title
-            config.image = UIImage(systemName: "play.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
-            config.imagePadding = 8
-            config.baseForegroundColor = .white
-            config.baseBackgroundColor = GalleryPalette.jadeMid
-        }
-        actionButton.configuration = config
-    }
-
-    @objc private func copyLogs() {
-        UIPasteboard.general.string = textView.text
-        statusLabel.text = "已复制全部日志"
-    }
-
-    @objc private func handlePrimaryAction() {
-        if testSessionId != nil {
-            cancelActiveSession()
-        } else {
-            quickStartSwiftPM()
-        }
-    }
-
-    private func quickStartSwiftPM() {
-        guard let deviceId = client.directory.activeDevice?.deviceId else {
-            statusLabel.text = "请先添加电脑"
-            return
-        }
-        statusLabel.text = "正在启动快速测试…"
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let res = await self.client.execute(ControlCommandRequest(deviceId: deviceId, command: "test_run_start", params: ["profile": "swiftpm"]))
-            switch res {
-            case let .success(output):
-                if output.response.ok, let sid = output.response.data?["test_session_id"] {
-                    self.testSessionId = sid
-                    self.cursor = 0
-                    self.textView.text = ""
-                    self.refreshActionButton()
-                    self.startPollingLogs()
-                } else {
-                    self.statusLabel.text = output.response.error ?? output.response.message ?? "测试启动未成功"
-                }
-            case let .failure(err):
-                self.statusLabel.text = err.localizedChineseDescription
-            }
-        }
-    }
-
-    private func startPollingLogs() {
-        guard let sessionId = testSessionId,
-              let deviceId = client.directory.activeDevice?.deviceId
-        else { return }
-
-        pollTask?.cancel()
-        pollTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled {
-                let req = ControlCommandRequest(
-                    deviceId: deviceId,
-                    command: "test_run_logs",
-                    params: [
-                        "test_session_id": sessionId,
-                        "cursor": String(self.cursor),
-                        "limit": "80",
-                    ]
-                )
-                let res = await self.client.execute(req)
-                switch res {
-                case let .success(output):
-                    if let next = output.response.data?["next_cursor"].flatMap(Int.init) {
-                        self.cursor = next
-                    }
-                    if let chunk = output.response.data?["logs"], !chunk.isEmpty {
-                        self.textView.text += chunk + "\n"
-                        let bottom = NSRange(location: max(0, self.textView.text.count - 1), length: 1)
-                        self.textView.scrollRangeToVisible(bottom)
-                    }
-                    let state = output.response.data?["state"] ?? "running"
-                    self.statusLabel.text = "正在运行 · 实时同步中"
-                    if state == "passed" || state == "failed" || state == "cancelled" {
-                        self.testSessionId = nil
-                        self.refreshActionButton()
-                        let endText: String
-                        switch state {
-                        case "passed": endText = "测试已通过"
-                        case "failed": endText = "测试未通过"
-                        default: endText = "测试已停止"
-                        }
-                        self.statusLabel.text = endText
-                        return
-                    }
-                case let .failure(error):
-                    self.statusLabel.text = error.localizedChineseDescription
-                    return
-                }
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-            }
-        }
-    }
-
-    private func cancelActiveSession() {
-        guard let sessionId = testSessionId,
-              let deviceId = client.directory.activeDevice?.deviceId
-        else { return }
-        statusLabel.text = "正在停止测试…"
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let res = await self.client.execute(
-                ControlCommandRequest(
-                    deviceId: deviceId,
-                    command: "test_run_cancel",
-                    params: ["test_session_id": sessionId]
-                )
-            )
-            switch res {
-            case let .success(output):
-                if output.response.ok {
-                    self.statusLabel.text = output.response.message ?? "测试已停止"
-                } else {
-                    self.statusLabel.text = output.response.error ?? output.response.message ?? "停止未成功"
-                }
-            case let .failure(error):
-                self.statusLabel.text = error.localizedChineseDescription
-            }
-        }
     }
 }
 

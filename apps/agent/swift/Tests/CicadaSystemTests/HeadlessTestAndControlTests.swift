@@ -5,23 +5,6 @@ import XCTest
 @testable import CicadaIPC
 @testable import CicadaSystem
 
-private final class StubProcessHandle: HeadlessTestProcessHandle, @unchecked Sendable {
-    private let lock = NSLock()
-    private var _cancelled = false
-
-    var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _cancelled
-    }
-
-    func cancel() {
-        lock.lock()
-        _cancelled = true
-        lock.unlock()
-    }
-}
-
 private final class StubSentinelClient: SentinelControlClienting {
     private(set) var requests: [SentinelControlRequest] = []
 
@@ -79,75 +62,6 @@ private final class StubSleepHold: SleepHoldLeasing {
 }
 
 final class HeadlessTestAndControlTests: XCTestCase {
-    func testFixedProfileCommandSpecsAndFilterValidation() {
-        let swiftSpec = HeadlessTestRunner.commandSpec(
-            profile: .swiftpm,
-            filter: "CicadaUITests",
-            workspacePath: "/tmp/repo"
-        )
-        XCTAssertEqual(swiftSpec.executablePath, "/usr/bin/swift")
-        XCTAssertEqual(swiftSpec.arguments, ["test", "--package-path", "/tmp/repo/apps/agent/swift", "--filter", "CicadaUITests"])
-
-        let xcodeSpec = HeadlessTestRunner.commandSpec(
-            profile: .xcodebuild,
-            filter: "SentryTests/SentryStabilityTests",
-            workspacePath: "/tmp/repo"
-        )
-        XCTAssertEqual(xcodeSpec.executablePath, "/usr/bin/xcodebuild")
-        XCTAssertTrue(xcodeSpec.arguments.contains("-only-testing:SentryTests/SentryStabilityTests"))
-
-        XCTAssertTrue(HeadlessTestRunner.isValidFilter("CicadaUITests.PrivacyShieldTests"))
-        XCTAssertFalse(HeadlessTestRunner.isValidFilter("foo; rm -rf /"))
-        XCTAssertFalse(HeadlessTestRunner.isValidFilter("$(whoami)"))
-        XCTAssertFalse(HeadlessTestRunner.isValidFilter("foo bar"))
-    }
-
-    func testHeadlessTestRunnerLifecyclePaginationAndCancel() throws {
-        final class CallbackBox: @unchecked Sendable {
-            var onLine: (@Sendable (String) -> Void)?
-            var onFinish: (@Sendable (Int32, Bool) -> Void)?
-        }
-        let callbacks = CallbackBox()
-        let stubHandle = StubProcessHandle()
-
-        let runner = HeadlessTestRunner(
-            defaultWorkspaceProvider: { "/tmp/repo" },
-            executor: { _, _, _, onLine, onFinish in
-                callbacks.onLine = onLine
-                callbacks.onFinish = onFinish
-                return .success(stubHandle)
-            }
-        )
-
-        let started = try runner.start(profile: .swiftpm, filter: "PrivacyShieldTests").get()
-        XCTAssertEqual(started.profile, .swiftpm)
-        XCTAssertEqual(started.state, .running)
-
-        callbacks.onLine?("line-1")
-        callbacks.onLine?("line-2")
-        callbacks.onLine?("line-3")
-
-        let page1 = try runner.logs(sessionId: started.testSessionId, cursor: 0, limit: 2).get()
-        XCTAssertEqual(page1.lines, ["line-1", "line-2"])
-        XCTAssertEqual(page1.nextCursor, 2)
-        XCTAssertTrue(page1.hasMore)
-
-        let page2 = try runner.logs(sessionId: started.testSessionId, cursor: page1.nextCursor, limit: 10).get()
-        XCTAssertEqual(page2.lines, ["line-3"])
-        XCTAssertEqual(page2.nextCursor, 3)
-        XCTAssertFalse(page2.hasMore)
-
-        callbacks.onFinish?(0, false)
-        let done = try runner.status(sessionId: started.testSessionId).get()
-        XCTAssertEqual(done.state, .passed)
-        XCTAssertEqual(done.exitCode, 0)
-
-        let second = try runner.start(profile: .xcodebuild).get()
-        let cancelled = try runner.cancel(sessionId: second.testSessionId).get()
-        XCTAssertEqual(cancelled.state, .cancelled)
-        XCTAssertTrue(stubHandle.isCancelled)
-    }
-
     func testBonjourAdvertisementMetadataNeverAutoAuthorizes() {
         let meta = BonjourAdvertisementMetadata(
             deviceId: "MAC_0123456789ABCDEF0123456789ABCDEF",
@@ -163,19 +77,11 @@ final class HeadlessTestAndControlTests: XCTestCase {
         XCTAssertEqual(txt["auth"], "required")
     }
 
-    func testGatewayExecutesWorkSessionPrivacyShieldAndHeadlessTestCommands() {
+    func testGatewayExecutesWorkSessionAndPrivacyShieldCommands() {
         let sentinel = StubSentinelClient()
-        let runner = HeadlessTestRunner(
-            defaultWorkspaceProvider: { "/tmp/repo" },
-            executor: { _, _, _, onLine, onFinish in
-                onLine("Test Suite 'All tests' passed")
-                onFinish(0, false)
-                return .success(StubProcessHandle())
-            }
-        )
         let policyDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-policy-\(UUID().uuidString)")
         let policyStore = LocalPolicyStore(path: policyDir.appendingPathComponent("local-policy.json").path)
-        try? policyStore.save(LocalPolicy(bonjourEnabled: true, swiftpmEnabled: true, xcodebuildEnabled: false, defaultLeaseMinutes: 150))
+        try? policyStore.save(LocalPolicy(bonjourEnabled: true, defaultLeaseMinutes: 150))
 
         let gateway = MacOSCommandGateway(
             lockController: StubLock(),
@@ -183,7 +89,6 @@ final class HeadlessTestAndControlTests: XCTestCase {
             displayController: StubDisplay(),
             sleepHoldLeaseController: StubSleepHold(),
             sentinelControlClient: sentinel,
-            headlessTestRunner: runner,
             localPolicyStore: policyStore
         )
 
@@ -200,29 +105,11 @@ final class HeadlessTestAndControlTests: XCTestCase {
         XCTAssertTrue(wsStop.success)
         XCTAssertEqual(sentinel.requests.last, SentinelControlRequest(action: .privacyShieldDisable, theme: nil))
 
-        let badProfile = gateway.execute(command: "test_run_start", params: ["profile": "bash"])
-        XCTAssertFalse(badProfile.success)
-
-        // Local policy disables xcodebuild by default.
-        let blockedXcode = gateway.execute(command: "test_run_start", params: ["profile": "xcodebuild"])
-        XCTAssertFalse(blockedXcode.success)
-        XCTAssertTrue(blockedXcode.message.contains("本机策略未开放"))
-
-        let runStart = gateway.execute(command: "test_run_start", params: ["profile": "swiftpm"])
-        XCTAssertTrue(runStart.success)
-        let sessionId = runStart.data?["test_session_id"] ?? ""
-        XCTAssertTrue(sessionId.hasPrefix("tst_"))
-
-        let runLogs = gateway.execute(command: "test_run_logs", params: ["test_session_id": sessionId, "cursor": 0])
-        XCTAssertTrue(runLogs.success)
-        XCTAssertTrue(runLogs.data?["logs"]?.contains("All tests") == true)
-
-        // Rich structured status snapshot includes away_mode, shield_theme, lid_guard_active & active_test_session_id.
+        // Rich structured status snapshot includes away_mode & shield_theme.
         let statusRes = gateway.execute(command: "status")
         XCTAssertTrue(statusRes.success)
         XCTAssertEqual(statusRes.data?["away_mode"], "privacy_shield")
         XCTAssertEqual(statusRes.data?["shield_theme"], "fluted_glass")
-        XCTAssertEqual(statusRes.data?["active_test_session_id"], sessionId)
     }
 
     func testLocalControlServerExplicitPairingAndBearerCommandAuth() throws {
@@ -488,7 +375,7 @@ final class HeadlessTestAndControlTests: XCTestCase {
         XCTAssertEqual(replayResp.status, 401)
     }
 
-    func testWorkSessionTimerExpiresAutomaticallyAndCustomTestProfileSpec() {
+    func testWorkSessionTimerExpiresAutomatically() {
         final class ExpiryBox: @unchecked Sendable {
             private let lock = NSLock()
             private var value: Bool?
@@ -506,21 +393,5 @@ final class HeadlessTestAndControlTests: XCTestCase {
         wait(for: [exp], timeout: 1.5)
         XCTAssertEqual(box.get(), true)
         XCTAssertNil(manager.currentSnapshot())
-
-        let customProfile = LocalTestProfileConfig(
-            id: "swiftpm",
-            kind: .swiftpm,
-            enabled: true,
-            workspacePath: "/Users/dev/MyOtherRepo",
-            packageSubpath: "."
-        )
-        let spec = HeadlessTestRunner.commandSpec(
-            profile: .swiftpm,
-            filter: "SmokeTests",
-            workspacePath: "/Users/dev/MyOtherRepo",
-            profileConfig: customProfile
-        )
-        XCTAssertEqual(spec.executablePath, "/usr/bin/swift")
-        XCTAssertEqual(spec.arguments, ["test", "--package-path", "/Users/dev/MyOtherRepo", "--filter", "SmokeTests"])
     }
 }

@@ -123,6 +123,7 @@ export class SessionController {
       headers.set('X-Device-ID', deviceId);
       headers.set('X-Agent-Identity-Public-Key', publicKey);
       for (const [source, targetHeader] of [
+        ['x-device-name', 'X-Device-Name'],
         ['x-agent-registration-timestamp', 'X-Agent-Registration-Timestamp'],
         ['x-agent-registration-nonce', 'X-Agent-Registration-Nonce'],
         ['x-agent-registration-signature', 'X-Agent-Registration-Signature'],
