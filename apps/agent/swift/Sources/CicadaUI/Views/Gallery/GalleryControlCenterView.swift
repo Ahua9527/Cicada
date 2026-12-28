@@ -76,9 +76,8 @@ struct GalleryControlCenterView: View {
     // 远程连接保存反馈
     @State private var connectionSaveBanner: (ok: Bool, text: String)?
     @State private var relayURLDraft: String = ""
-    @State private var enrollmentCodeInput: String = ""
+    @State private var invitationCode: String?
     @FocusState private var relayURLFocused: Bool
-    @FocusState private var enrollmentCodeFocused: Bool
 
     // Bark 推送测试状态
     @State private var isTestingBarkPush = false
@@ -102,9 +101,7 @@ struct GalleryControlCenterView: View {
     private var activeTab: NavSection { router.selection ?? .overview }
 
     private var currentAwayMode: AwayProtectionMode {
-        if appModel.sentinels.state == .running || appModel.sentinels.state == .warning {
-            return .systemLock
-        }
+        if MacSession.isScreenLocked == true { return .systemLock }
         return appModel.privacyShield.isEngaged ? .privacyShield : .awake
     }
 
@@ -139,7 +136,17 @@ struct GalleryControlCenterView: View {
         return error
     }
 
+    // 邀请链接中的一次性凭据只交给本机后台，输入框和配置中只保留服务地址。
+    private var relayAddress: Binding<String> {
+        Binding(get: { relayURLDraft }, set: { value in
+            let invitation = CicadaConfig.parseRelayAddress(value)
+            relayURLDraft = invitation.address
+            invitationCode = invitation.code
+        })
+    }
+
     private func syncRelayURLDraftFromConfig() {
+        invitationCode = nil
         let raw = config.draft.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
         relayURLDraft = (raw.lowercased() == "https://example.com") ? "" : raw
     }
@@ -251,13 +258,10 @@ struct GalleryControlCenterView: View {
         .task(id: appModel.localInstrument.isLocalDaemonReady) {
             while !Task.isCancelled && !appModel.localInstrument.isLocalDaemonReady {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if !relayURLFocused && !enrollmentCodeFocused && !barkURLFocused && activeTab != .settings {
+                if !relayURLFocused && !barkURLFocused && activeTab != .settings {
                     appModel.config.load()
                 }
                 await appModel.localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
-                if appModel.localInstrument.isLocalDaemonReady {
-                    appModel.localInstrument.ensurePairingChallenge()
-                }
             }
         }
     }
@@ -384,7 +388,7 @@ struct GalleryControlCenterView: View {
                                 }
                                 .menuStyle(.borderlessButton)
                                 .fixedSize()
-                                .help("切换本机幕帘材质")
+                                .help("切换幕帘材质")
                             } else {
                                 heroHeading
                             }
@@ -427,24 +431,8 @@ struct GalleryControlCenterView: View {
 
             // 右区：三档离开保护切换 + 2×2 核心开关微便当（充裕留白与基线对齐）
             VStack(spacing: DesignMetrics.Spacing.s4) {
-                HStack(spacing: DesignMetrics.Spacing.s2) {
-                    awayModeSegmentedBar
-                        .help(privacyShield.isEngaged ? privacyShield.inputMode.statusText : "开启幕帘后，可拨开查看桌面，不能操作下方窗口")
-                    if currentAwayMode == .awake {
-                        Button {
-                            privacyShield.startRemoteShield()
-                        } label: {
-                            Label("远程幕帘", systemImage: "desktopcomputer")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(inkPrimary)
-                                .frame(width: 108, height: 46)
-                                .background(recessedWell, in: Capsule())
-                                .overlay(Capsule().strokeBorder(hairline, lineWidth: 1))
-                        }
-                        .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
-                        .help("远端可操作桌面，本机只能拨开幕帘查看")
-                    }
-                }
+                awayModeSegmentedBar
+                    .help(privacyShield.isEngaged ? privacyShield.inputMode.statusText : "开启幕帘后，可拨开查看桌面，不能操作下方窗口")
 
                 VStack(spacing: DesignMetrics.Spacing.s4) {
                     HStack(spacing: DesignMetrics.Spacing.s4) {
@@ -527,8 +515,8 @@ struct GalleryControlCenterView: View {
                 ),
                 CicadaSegmentOption(
                     value: AwayProtectionMode.privacyShield,
-                    title: privacyShield.inputMode == .remote ? "远程幕帘" : "幕帘",
-                    systemImage: privacyShield.inputMode == .remote ? "desktopcomputer" : "sparkles",
+                    title: "幕帘",
+                    systemImage: "sparkles",
                     tintOverride: CicadaPalette.jadeAccent(isDark: isDark)
                 ),
                 CicadaSegmentOption(
@@ -633,7 +621,7 @@ struct GalleryControlCenterView: View {
                                 .monospacedDigit()
                                 .tracking(3.2)
                                 .foregroundStyle(.white)
-                            Text(copiedPairCode ? "已复制配对码 ✓" : "点击复制，手机输入后需在此确认")
+                            Text(copiedPairCode ? "已复制配对码 ✓" : "手机扫码，或输入上方 6 位数字")
                                 .font(CicadaTypography.caption)
                                 .foregroundStyle(copiedPairCode ? CicadaPalette.jadeDarkBright : Color.white.opacity(0.64))
                         }
@@ -655,7 +643,6 @@ struct GalleryControlCenterView: View {
                         Button {
                             appModel.localInstrument.bonjourEnabled = true
                             appModel.localInstrument.persistLocalPolicy()
-                            appModel.localInstrument.ensurePairingChallenge()
                         } label: {
                             Text("开启同网直连")
                                 .frame(maxWidth: .infinity)
@@ -665,35 +652,9 @@ struct GalleryControlCenterView: View {
                     }
                     .padding(.vertical, DesignMetrics.Spacing.s2)
                 } else if appModel.localInstrument.isLocalDaemonReady {
-                    VStack(spacing: DesignMetrics.Spacing.s3) {
-                        Image(systemName: "qrcode")
-                            .font(.system(size: 36, weight: .light))
-                            .foregroundStyle(CicadaPalette.jadeDarkBright)
-                        Text("配对码已使用或已过期")
-                            .font(CicadaTypography.cardTitle)
-                            .foregroundStyle(.white)
-                        Text("后台服务正常运行，点击重新生成 3 分钟有效的新二维码")
-                            .font(CicadaTypography.caption)
-                            .foregroundStyle(Color.white.opacity(0.68))
-                            .multilineTextAlignment(.center)
-                            .lineSpacing(3)
-                            .padding(.horizontal, DesignMetrics.Spacing.s2)
-
-                        Button {
-                            copiedPairCode = false
-                            appModel.localInstrument.rotatePairingCode()
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text("生成新配对码")
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 40))
-                        .padding(.top, DesignMetrics.Spacing.s1)
-                    }
-                    .padding(.vertical, DesignMetrics.Spacing.s2)
+                    Text("等待配对")
+                        .font(CicadaTypography.body)
+                        .foregroundStyle(Color.white.opacity(0.82))
                 } else {
                     VStack(spacing: DesignMetrics.Spacing.s3) {
                         Image(systemName: "bolt.horizontal.circle")
@@ -727,25 +688,27 @@ struct GalleryControlCenterView: View {
 
                 Spacer()
 
-                Button {
-                    copiedPairCode = false
-                    appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
-                    appModel.localInstrument.rotatePairingCode()
-                } label: {
-                    Text(appModel.localInstrument.hasActiveDaemonChallenge ? "换个新码" : "重新检测")
-                        .font(CicadaTypography.bodyStrong)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(Color.white.opacity(0.10))
-                        .foregroundStyle(.white)
-                        .clipShape(Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                if localInstrument.isLocalNetworkReady {
+                    Button {
+                        copiedPairCode = false
+                        localInstrument.rotatePairingCode()
+                    } label: {
+                        Text(localInstrument.hasActiveDaemonChallenge ? "换个新码" : "重试")
+                            .font(CicadaTypography.bodyStrong)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(Color.white.opacity(0.10))
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                    }
+                    .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.015))
                 }
-                .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.015))
             }
-            .onAppear {
-                appModel.localInstrument.ensurePairingChallenge()
+            .task(id: localInstrument.pairingSessionID) {
+                await localInstrument.showPairingCode()
             }
+            .onChange(of: localInstrument.pairingCode) { _ in copiedPairCode = false }
             .padding(DesignMetrics.Spacing.s6)
             .frame(width: 328)
             .frame(maxHeight: .infinity)
@@ -1003,14 +966,14 @@ struct GalleryControlCenterView: View {
                         .font(CicadaTypography.sectionTitle)
                         .tracking(-0.3)
                         .foregroundStyle(inkPrimary)
-                    Text("不在同一 Wi-Fi 时，通过自部署 Relay 安全控制这台电脑")
+                    Text("仅在跨网络控制时需要。同一 Wi-Fi 下直接配对即可。")
                         .font(CicadaTypography.body)
                         .foregroundStyle(inkSecondary)
                 }
 
                 VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
                     HStack(spacing: DesignMetrics.Spacing.s3) {
-                        TextField("https://relay.cicada.app", text: $relayURLDraft)
+                        TextField("服务地址或邀请链接", text: relayAddress)
                             .textFieldStyle(.plain)
                             .font(CicadaTypography.code)
                             .foregroundStyle(inkPrimary)
@@ -1036,12 +999,10 @@ struct GalleryControlCenterView: View {
                             guard !isSavingConnection else { return }
                             Task {
                                 config.draft.relayURL = relayURLDraft
-                                let code = enrollmentCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                await appModel.config.saveConnection(enrollmentCode: code.isEmpty ? nil : code)
+                                await appModel.config.saveConnection(enrollmentCode: invitationCode)
                                 switch appModel.config.connectionSaveState {
                                 case .ok:
                                     syncRelayURLDraftFromConfig()
-                                    enrollmentCodeInput = ""
                                     let message = appModel.config.draft.isPlaceholderRelayURL
                                         ? "已关闭远程转发，仅使用同网直连"
                                         : "远程地址已保存，正在自动连接"
@@ -1068,23 +1029,6 @@ struct GalleryControlCenterView: View {
                         .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 42, cornerRadius: DesignMetrics.Radius.md))
                         .disabled(isSavingConnection)
                     }
-
-                    SecureField("首次注册码（新设备首次绑定 Relay 时填写，用后即清、不落盘）", text: $enrollmentCodeInput)
-                        .textFieldStyle(.plain)
-                        .font(CicadaTypography.code)
-                        .foregroundStyle(inkPrimary)
-                        .focused($enrollmentCodeFocused)
-                        .padding(.horizontal, DesignMetrics.Spacing.s4)
-                        .frame(height: 38)
-                        .background(recessedWell)
-                        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: DesignMetrics.Radius.md, style: .continuous)
-                                .strokeBorder(
-                                    enrollmentCodeFocused ? CicadaPalette.jadeMid : hairline,
-                                    lineWidth: enrollmentCodeFocused ? 1.5 : 1
-                                )
-                        )
 
                     if let banner = connectionSaveBanner {
                         HStack(spacing: 5) {
@@ -1858,7 +1802,6 @@ struct GalleryControlCenterView: View {
             case .enabled:
                 appModel.localInstrument.toastMessage = "后台服务已开启，正在同步状态…"
                 await appModel.localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
-                appModel.localInstrument.ensurePairingChallenge()
             case .requiresApproval:
                 appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
             case .failed:

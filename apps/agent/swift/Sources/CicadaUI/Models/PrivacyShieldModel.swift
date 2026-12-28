@@ -21,14 +21,18 @@ public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sen
 
     public var shortSubtitle: String {
         switch self {
-        case .sheerSilk: return "左右拖动，最多拉开半屏"
-        case .flutedGlass: return "滑动鼠标，逐片拨动玻璃"
-        case .rainFog: return "拖动擦雾，稍后自动复原"
+        case .sheerSilk: return "柔光微风白纱，持续遮蔽桌面内容"
+        case .flutedGlass: return "竖纹长虹棱镜，持续防窥保护"
+        case .rainFog: return "水雾雨窗遮挡，擦拭雾面自动复原"
         }
     }
 
     public var unlockPrompt: String {
-        "轻触指纹解除幕帘"
+        switch self {
+        case .sheerSilk: return "轻触指纹即可解除幕帘"
+        case .flutedGlass: return "轻触指纹即可恢复清晰"
+        case .rainFog: return "轻触指纹即可散去水雾"
+        }
     }
 }
 
@@ -209,8 +213,7 @@ public enum PrivacyShieldInputMode: Equatable, Sendable {
     var statusText: String {
         switch self {
         case .inactive: return "正在开启幕帘"
-        case .localInteractive: return "本机幕帘 · 仅可查看"
-        case .remote: return "远程幕帘 · 本机仅可查看"
+        case .localInteractive, .remote: return "幕帘已开启"
         case .localOnly: return "仅本机遮挡"
         case .authenticating: return "正在验证身份"
         case .suspended: return "远程操作已暂停"
@@ -229,12 +232,12 @@ public enum PrivacyShieldAuthOutcome: Equatable, Sendable {
 @MainActor
 public final class PrivacyShieldModel: ObservableObject {
     @Published public private(set) var isEngaged: Bool = false
-    public private(set) var prefersLocalInteraction = false
+    public var prefersLocalInteraction: Bool { inputMode == .localInteractive }
     @Published public var inputMode: PrivacyShieldInputMode = .inactive
     @Published public var activeTheme: PrivacyShieldTheme = .sheerSilk
     @Published public var isThemeHubOpen: Bool = false
 
-    /// 只决定是否可以透过材质查看；远程期间仍禁止点击底层窗口或触发本机控件。
+    /// 是否可以穿过材质查看。底层桌面始终不接收本机输入。
     public var allowsDesktopReveal: Bool {
         guard isEngaged, !isUnlocking, !isThemeHubOpen else { return false }
         return inputMode == .localInteractive || inputMode == .remote
@@ -270,8 +273,6 @@ public final class PrivacyShieldModel: ObservableObject {
         clearWipes()
     }
 
-    /// 仅在 Mac 主动选择远程幕帘时引导辅助功能授权。远程命令直接调用 engage。
-    public var onPrepareLocalEngagement: (() -> Bool)?
     /// 宿主挂载钩子：开启/关闭全屏无边框窗口。
     public var onEngageChanged: ((Bool) -> Void)?
     /// 宿主挂载钩子：带细粒度结果的 Touch ID / 系统认证（优先于 `onAuthenticateUnlock`，取消不计入失败次数）。
@@ -290,17 +291,8 @@ public final class PrivacyShieldModel: ObservableObject {
         self.maxFailedUnlocksBeforeEscalation = max(1, maxFailedUnlocksBeforeEscalation)
     }
 
-    /// IPC 沿用远程模式。切换输入来源时先结束上一笔交互。
+    /// 所有入口共用同一幕帘，宿主根据系统权限接管本机输入。
     public func engage(theme: PrivacyShieldTheme? = nil) {
-        engage(theme: theme, local: false)
-    }
-
-    private func engage(theme: PrivacyShieldTheme?, local: Bool) {
-        if prefersLocalInteraction != local {
-            prefersLocalInteraction = local
-            clearWipes()
-            isThemeHubOpen = false
-        }
         if let theme {
             activeTheme = theme
         }
@@ -318,7 +310,6 @@ public final class PrivacyShieldModel: ObservableObject {
     /// 解除 Privacy Shield（停止后台天气轮询但保留未过期的实况缓存，避免每次重新开启重复请求定位与 WeatherKit）。
     public func disengage() {
         cancelUnlock()
-        prefersLocalInteraction = false
         inputMode = .inactive
         if environment.scene == .live {
             onStopWeather?()
@@ -337,13 +328,8 @@ public final class PrivacyShieldModel: ObservableObject {
         if isEngaged {
             Task { await requestUnlock() }
         } else {
-            engage(theme: nil, local: true)
+            engage()
         }
-    }
-
-    public func startRemoteShield() {
-        guard !isEngaged, onPrepareLocalEngagement?() != false else { return }
-        engage()
     }
 
     /// 生物识别或系统密码鉴权成功后立即解除幕帘。

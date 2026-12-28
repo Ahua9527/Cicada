@@ -1,3 +1,4 @@
+import CicadaCore
 import CicadaUI
 import SwiftUI
 
@@ -43,6 +44,7 @@ struct NotchNotificationPayload: Equatable {
     let title: String
     let message: String?
     let durationMs: Int
+    var pairingRequest: PendingPairingRequest? = nil
 }
 
 @MainActor
@@ -61,7 +63,7 @@ struct NotchNotificationCardView: View {
 
     var body: some View {
         HStack(spacing: DesignMetrics.Spacing.s3) {
-            Image(systemName: payload.level.symbolName)
+            Image(systemName: payload.pairingRequest == nil ? payload.level.symbolName : "iphone")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(payload.level.accent)
                 .frame(width: 34, height: 34)
@@ -77,6 +79,7 @@ struct NotchNotificationCardView: View {
                     .font(CicadaTypography.cardTitle)
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .truncationMode(payload.pairingRequest == nil ? .tail : .middle)
 
                 if let message = payload.message, !message.isEmpty {
                     Text(message)
@@ -86,6 +89,25 @@ struct NotchNotificationCardView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let request = payload.pairingRequest {
+                HStack(spacing: DesignMetrics.Spacing.s2) {
+                    Button {
+                        vm.onPairingDecision?(request, false)
+                    } label: {
+                        Text("拒绝").padding(.horizontal, DesignMetrics.Spacing.s3)
+                    }
+                    .buttonStyle(CicadaSoftPillButtonStyle(isDark: true, height: 30))
+                    Button {
+                        vm.onPairingDecision?(request, true)
+                    } label: {
+                        Text("允许连接").padding(.horizontal, DesignMetrics.Spacing.s4)
+                    }
+                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 30))
+                }
+                .fixedSize()
+                .id(request.requestId)
+            }
         }
         .padding(.horizontal, DesignMetrics.Spacing.s4)
         .padding(.vertical, DesignMetrics.Spacing.s3)

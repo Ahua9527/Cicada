@@ -367,8 +367,9 @@ public final class CicadaControlClient: @unchecked Sendable {
             }
         }
 
-        guard var route = await routeSelector.selectRoute(for: device),
-              var transport = transports[route.channel]
+        let selectedRoute = await routeSelector.selectRoute(for: device)
+        guard !Task.isCancelled else { return .failure(.noAvailableRoute) }
+        guard var route = selectedRoute, var transport = transports[route.channel]
         else {
             directory.update(deviceId: device.deviceId) { record in
                 record.isOnline = false
@@ -391,9 +392,11 @@ public final class CicadaControlClient: @unchecked Sendable {
             shouldAttemptFailover = false
         }
         var failoverExhausted = false
-        if shouldAttemptFailover {
+        // 主动取消的旧查询不应引发通道切换或将设备标记为离线。
+        if shouldAttemptFailover && !Task.isCancelled {
             routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
             if let fallbackRoute = await routeSelector.selectRoute(for: device, forceReprobe: true),
+               !Task.isCancelled,
                fallbackRoute.endpoint != route.endpoint || fallbackRoute.channel != route.channel,
                let fallbackTransport = transports[fallbackRoute.channel]
             {
@@ -438,6 +441,7 @@ public final class CicadaControlClient: @unchecked Sendable {
             }
             return .success(ControlExecutionOutput(response: response, route: route))
         case let .failure(error):
+            guard !Task.isCancelled else { return .failure(error) }
             switch error {
             case .unauthorizedDevice:
                 directory.update(deviceId: device.deviceId) { record in

@@ -151,8 +151,10 @@ public final class LocalInstrumentModel: ObservableObject {
     private let lanAddressProvider: () -> String?
     private let cachedHostName: String = Host.current().localizedName ?? "Mac"
     private var isRefreshingHost = false
+    private var isPreparingPairingCode = false
     private var lastSyncedPolicyLeaseMinutes: Int?
     private var policyMutationGeneration: UInt64 = 0
+    @Published private var pairingMutationGeneration: UInt64 = 0
     private var lastObservedDaemonStateUpdatedAt: Int64?
 
     public init(
@@ -171,7 +173,7 @@ public final class LocalInstrumentModel: ObservableObject {
         self.daemonClient = daemonClient
         self.daemonStatePath = daemonStatePath
         self.lanAddressProvider = lanAddressProvider
-        self.pairingCode = pairingCode ?? Self.generatePairingCode()
+        self.pairingCode = pairingCode ?? ""
         self.authorizedClients = authorizedClients ?? []
 
         if let policyStore {
@@ -234,6 +236,7 @@ public final class LocalInstrumentModel: ObservableObject {
         let grantStore = self.grantStore
 
         let startPolicyGeneration = policyMutationGeneration
+        let startPairingGeneration = pairingMutationGeneration
 
         let snapshot = await Task.detached(priority: .utility) { () -> HostRefreshSnapshot in
             var fullFp: String?
@@ -369,19 +372,22 @@ public final class LocalInstrumentModel: ObservableObject {
         if let policy = snapshot.policy, policyMutationGeneration == startPolicyGeneration {
             applyPolicy(policy)
         }
-        if let grants = snapshot.grants {
-            authorizedClients = grants
-        }
-        if let pending = snapshot.pendingRequests {
-            pendingPairingRequests = pending
-        }
-        if let activeCode = snapshot.activePairingCode {
-            pairingCode = activeCode
+        // 审批前发出的轮询可能更晚返回，不能把已处理的卡片重新放回待批列表。
+        if pairingMutationGeneration == startPairingGeneration {
+            if let grants = snapshot.grants {
+                authorizedClients = grants
+            }
+            if let pending = snapshot.pendingRequests {
+                pendingPairingRequests = pending
+            }
+            if let activeCode = snapshot.activePairingCode {
+                pairingCode = activeCode
+            }
+            hasActiveDaemonChallenge = snapshot.hasActiveChallenge
         }
         if daemonClient != nil {
             isDaemonReachable = snapshot.daemonReachable
             localControlPort = snapshot.localControlPort
-            hasActiveDaemonChallenge = snapshot.hasActiveChallenge
             if let remaining = snapshot.activeLeaseRemainingSeconds {
                 activeLeaseRemainingSeconds = remaining
             }
@@ -472,46 +478,45 @@ public final class LocalInstrumentModel: ObservableObject {
         }
     }
 
-    /// 刷新一次性 6 位配对短码（异步在 daemon 中激活 3 分钟真实一次性挑战）。
-    public func rotatePairingCode() {
-        guard let daemonClient else {
-            hasActiveDaemonChallenge = false
-            pairingCode = Self.generatePairingCode()
-            toastMessage = "后台服务未开启，请先开启服务"
-            return
-        }
-        Task { [weak self] in
-            let resp = await Task.detached(priority: .userInitiated) {
-                try? daemonClient.pairingChallengeCreate()
-            }.value
-            guard let self else { return }
-            if let resp, resp.ok, let code = resp.pairingCode {
-                self.isDaemonReachable = true
-                self.pairingCode = code
-                self.hasActiveDaemonChallenge = true
-                self.localControlPort = resp.localControlPort ?? self.localControlPort
-                self.toastMessage = "已生成新配对码，3 分钟内有效"
-            } else {
-                self.hasActiveDaemonChallenge = false
-                self.pairingCode = Self.generatePairingCode()
-                self.toastMessage = "后台服务未开启，请先开启服务"
-            }
+    /// 授权会消耗当前验证码，仍在显示的配对卡片应立即取得下一份。
+    public var pairingSessionID: UInt64? {
+        isLocalNetworkReady ? pairingMutationGeneration : nil
+    }
+
+    /// 只在配对卡片显示期间续期。扫码与手输共用同一份后台验证码。
+    public func showPairingCode() async {
+        while isLocalNetworkReady && !Task.isCancelled {
+            guard let expiry = await preparePairingCode(replace: false) else { return }
+            let wait = Date(timeIntervalSince1970: Double(expiry) / 1000).timeIntervalSinceNow
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
         }
     }
 
-    /// 打开配对页时确保 daemon 中已有真实生效的一次性挑战，避免扫码遇到 403。
-    public func ensurePairingChallenge() {
-        guard !hasActiveDaemonChallenge, let daemonClient else { return }
-        Task { [weak self] in
-            let resp = await Task.detached(priority: .userInitiated) {
-                try? daemonClient.pairingChallengeCreate()
-            }.value
-            guard let self, let resp, resp.ok, let code = resp.pairingCode else { return }
-            self.isDaemonReachable = true
-            self.pairingCode = code
-            self.hasActiveDaemonChallenge = true
-            self.localControlPort = resp.localControlPort ?? self.localControlPort
+    public func rotatePairingCode() {
+        Task {
+            if await preparePairingCode(replace: true) != nil { pairingMutationGeneration &+= 1 }
         }
+    }
+
+    private func preparePairingCode(replace: Bool) async -> Int64? {
+        guard let daemonClient, !isPreparingPairingCode else { return nil }
+        isPreparingPairingCode = true
+        defer { isPreparingPairingCode = false }
+        let response = await Task.detached(priority: .userInitiated) { () -> DaemonControlResponse? in
+            if !replace, let current = try? daemonClient.pairingPendingList(), current.pairingCode != nil {
+                return current
+            }
+            return try? daemonClient.pairingChallengeCreate()
+        }.value
+        guard let response, response.ok, let code = response.pairingCode else {
+            hasActiveDaemonChallenge = false
+            toastMessage = "暂时无法获取配对码，请重试"
+            return nil
+        }
+        pairingCode = code
+        hasActiveDaemonChallenge = true
+        localControlPort = response.localControlPort ?? localControlPort
+        return response.pairingExpiresAtMs
     }
 
     /// 切换真实防合盖/防休眠电源断言（通过 daemon IPC 驱动原生断言与 SleepHold 租约）。
@@ -632,35 +637,44 @@ public final class LocalInstrumentModel: ObservableObject {
 
     /// 批准一条等待确认的远程配对请求（异步经 daemon 签发，不阻塞主线程）。
     public func approvePendingPairing(requestId: String, scopes: [ControlScope]? = nil) {
-        guard let daemonClient else {
-            toastMessage = "连接失败，请确认后台服务已开启"
-            return
-        }
-        Task { [weak self] in
-            let resp = await Task.detached(priority: .userInitiated) {
-                try? daemonClient.pairingApprove(requestId: requestId, scopes: scopes)
-            }.value
-            guard let self else { return }
-            if let resp, resp.ok {
-                if let grant = resp.clientGrant {
-                    self.approveClient(AuthorizedClientRecord.fromGrant(grant))
-                }
-                self.pendingPairingRequests.removeAll { $0.requestId == requestId }
-                await self.refreshFromHostAsync()
-            } else {
-                self.toastMessage = "连接失败，请确认后台服务已开启"
-            }
-        }
+        Task { await resolvePendingPairing(requestId: requestId, allow: true, scopes: scopes) }
     }
 
     /// 拒绝一条等待确认的远程配对请求。
     public func rejectPendingPairing(requestId: String) {
-        pendingPairingRequests.removeAll { $0.requestId == requestId }
-        toastMessage = "已拒绝连接请求"
-        guard let daemonClient else { return }
-        Task.detached(priority: .userInitiated) {
-            _ = try? daemonClient.pairingReject(requestId: requestId)
+        Task { await resolvePendingPairing(requestId: requestId, allow: false) }
+    }
+
+    /// 灵动岛、引导页和控制中心共用同一条审批路径，收到后台确认后再移除请求。
+    @discardableResult
+    public func resolvePendingPairing(requestId: String, allow: Bool, scopes: [ControlScope]? = nil) async -> Bool {
+        guard let daemonClient else {
+            toastMessage = "连接失败，请确认后台服务已开启"
+            return false
         }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        guard pendingPairingRequests.contains(where: { $0.requestId == requestId && $0.expiresAtMs > now }) else { return false }
+        let response = await Task.detached(priority: .userInitiated) {
+            if allow {
+                return try? daemonClient.pairingApprove(requestId: requestId, scopes: scopes)
+            }
+            return try? daemonClient.pairingReject(requestId: requestId)
+        }.value
+        guard let response, response.ok else {
+            toastMessage = response?.error ?? "连接失败，请确认后台服务已开启"
+            refreshFromHost()
+            return false
+        }
+        pairingMutationGeneration &+= 1
+        if let grant = response.clientGrant {
+            hasActiveDaemonChallenge = false
+            approveClient(AuthorizedClientRecord.fromGrant(grant))
+        } else if !allow {
+            toastMessage = "已拒绝连接请求"
+        }
+        pendingPairingRequests.removeAll { $0.requestId == requestId }
+        refreshFromHost()
+        return true
     }
 
     /// 撤销指定远程客户端对本机的访问授权（同步通知 daemon 与 Relay 立即失效）。
@@ -796,12 +810,6 @@ public final class LocalInstrumentModel: ObservableObject {
             preferred.append((priority, ip))
         }
         return preferred.sorted { $0.priority < $1.priority }.first?.ip
-    }
-
-    public static func generatePairingCode() -> String {
-        let a = Int.random(in: 100 ... 999)
-        let b = Int.random(in: 100 ... 999)
-        return "\(a) · \(b)"
     }
 
     private func applyPolicy(_ policy: LocalPolicy) {

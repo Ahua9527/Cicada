@@ -742,14 +742,14 @@ struct OnboardingPermissionsSheet: View {
                     Image(systemName: "qrcode")
                         .font(.system(size: 38, weight: .ultraLight))
                         .foregroundStyle(CicadaPalette.jadeDarkBright)
-                    Text("配对码已过期或已使用")
+                    Text("等待配对")
                         .font(CicadaTypography.body)
                         .foregroundStyle(Color.white.opacity(0.82))
                     Button {
                         copiedPairCode = false
                         localInstrument.rotatePairingCode()
                     } label: {
-                        Text("生成新配对码").padding(.horizontal, DesignMetrics.Spacing.s5)
+                        Text("重试").padding(.horizontal, DesignMetrics.Spacing.s5)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 36))
                 }
@@ -814,9 +814,10 @@ struct OnboardingPermissionsSheet: View {
                 )
         )
         .shadow(color: .black.opacity(isDark ? 0.45 : 0.18), radius: 22, y: 10)
-        .onAppear {
-            localInstrument.ensurePairingChallenge()
+        .task(id: localInstrument.pairingSessionID) {
+            await localInstrument.showPairingCode()
         }
+        .onChange(of: localInstrument.pairingCode) { _ in copiedPairCode = false }
     }
 
     // MARK: - Fixed 92pt Bottom Navigation Dock（按钮位置完全锁死，零跳动）
@@ -951,9 +952,6 @@ struct OnboardingPermissionsSheet: View {
         }
         sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
         await localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
-        if localInstrument.isLocalDaemonReady {
-            localInstrument.ensurePairingChallenge()
-        }
         isDaemonPortReachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 18787))
         let candidateSockets = [RuntimePaths.systemSleepHoldSocketPath, RuntimePaths.sleepHoldSocketPath]
         isSleepHoldSocketReady = await Task.detached(priority: .utility) {

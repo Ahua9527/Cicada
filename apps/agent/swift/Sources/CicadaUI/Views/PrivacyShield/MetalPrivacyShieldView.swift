@@ -1150,9 +1150,7 @@ struct MetalPrivacyShieldView: NSViewRepresentable {
                 case .rainFog:
                     renderer.stampWipe(from: lastWipe ?? position, to: position)
                     lastWipe = position
-                    if inputMode == .localInteractive {
-                        model.appendWipePoint(normalizedX: Double(position.x), normalizedY: Double(position.y))
-                    }
+                    model.appendWipePoint(normalizedX: Double(position.x), normalizedY: Double(position.y))
                 }
             case .released, .exited:
                 dragOrigin = nil
@@ -1218,7 +1216,7 @@ struct MetalPrivacyShieldView: NSViewRepresentable {
     }
 
     private func syncRenderer(_ renderer: MetalPrivacyShieldRenderer, coordinator: Coordinator) {
-        // 本机切到远程时，两边都允许透视，但不能带走上一段会话的开口、擦痕或拖动。
+        // 输入途径变化时，结束上一段手势。
         if coordinator.inputMode != model.inputMode {
             coordinator.inputMode = model.inputMode
             renderer.allowsDesktopReveal = false

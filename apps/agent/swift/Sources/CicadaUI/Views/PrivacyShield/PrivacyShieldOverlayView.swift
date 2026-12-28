@@ -10,11 +10,71 @@ public enum ShieldPointerEvent {
     case released, exited
 }
 
-/// 本机与远程幕帘都能拨开查看。远程期间本机手势只作用于材质。
+private struct ShieldControl {
+    let frame: CGRect
+    let action: () -> Void
+}
+
+private struct ShieldControlsKey: PreferenceKey {
+    static var defaultValue: [ShieldControl] { [] }
+
+    static func reduce(value: inout [ShieldControl], nextValue: () -> [ShieldControl]) {
+        value += nextValue()
+    }
+}
+
+extension View {
+    /// 在不接管远程窗口焦点的情况下，按实际布局接收本机指针。绝不向系统重放点击。
+    func shieldPointerAction(enabled: Bool = true, _ action: @escaping () -> Void) -> some View {
+        background(GeometryReader { geometry in
+            Color.clear.preference(
+                key: ShieldControlsKey.self,
+                value: enabled ? [ShieldControl(frame: geometry.frame(in: .named("curtain")), action: action)] : []
+            )
+        })
+    }
+}
+
+func shieldButton<Label: View>(
+    enabled: Bool = true, action: @escaping () -> Void, @ViewBuilder label: () -> Label
+) -> some View {
+    Button(action: action, label: label).shieldPointerAction(enabled: enabled, action)
+}
+
+/// 每块屏幕各自接收事件。按下和松开都在同一个控件内才触发，擦过按钮不会误触。
+private final class ShieldPointerRouter {
+    let surface = PassthroughSubject<ShieldPointerEvent, Never>()
+    private var pressed: CGRect?
+
+    func route(_ event: ShieldPointerEvent, controls: [ShieldControl]) {
+        switch event {
+        case let .pressed(point):
+            pressed = controls.last { $0.frame.contains(point) }?.frame
+            if pressed != nil { return }
+        case let .dragged(point):
+            if let pressed {
+                if !pressed.contains(point) { self.pressed = nil }
+                return
+            }
+        case .released:
+            if let pressed {
+                self.pressed = nil
+                controls.last { $0.frame == pressed }?.action()
+                return
+            }
+        case .exited: pressed = nil
+        case .moved: break
+        }
+        surface.send(event)
+    }
+}
+
+/// 幕帘只接收本机手势，远程桌面保留自己的指针和键盘焦点。
 public struct PrivacyShieldOverlayView: View {
     @ObservedObject public var model: PrivacyShieldModel
     public let enablePassiveTouchID: Bool
     private let pointer: PassthroughSubject<ShieldPointerEvent, Never>
+    @State private var router = ShieldPointerRouter()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isRevealing = false
@@ -54,14 +114,12 @@ public struct PrivacyShieldOverlayView: View {
             let isDark = atmosphere.isDark
 
             ZStack {
-                PrivacyShieldSurface(model: model, isRevealing: $isRevealing, recondenseNonce: recondenseNonce, pointer: pointer)
+                PrivacyShieldSurface(model: model, isRevealing: $isRevealing, recondenseNonce: recondenseNonce, pointer: router.surface)
                     .allowsHitTesting(model.inputMode.allowsLocalControls)
-                if let weather = model.environment.currentWeather(at: timeline.date) {
-                    WeatherCredit(weather: weather, shield: model, isDark: isDark)
-                        .allowsHitTesting(model.inputMode.allowsLocalControls)
-                        .padding(DesignMetrics.Spacing.s6)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                }
+                WeatherCredit(environment: model.environment, date: timeline.date, isDark: isDark)
+                    .allowsHitTesting(model.inputMode.allowsLocalControls)
+                    .padding(DesignMetrics.Spacing.s6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
 
                 // ========== LAYER 2：极净居中时刻与状态胶囊 ==========
                 Group {
@@ -129,27 +187,23 @@ public struct PrivacyShieldOverlayView: View {
                 .opacity(isRevealing ? 0 : 1)
                 .animation(captionFade, value: isRevealing)
 
-                if model.inputMode.allowsLocalControls {
+                if model.inputMode.allowsLocalControls || model.inputMode == .remote || model.inputMode == .authenticating {
                     localControls(isDark: isDark)
-                } else if model.inputMode == .remote || model.inputMode == .authenticating {
-                    Label(
-                        model.inputMode == .remote ? "本机仅可查看 · 按 Esc 验证并解除幕帘" : "正在验证机主身份…",
-                        systemImage: model.inputMode == .remote ? "lock.fill" : "touchid"
-                    )
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(isDark ? Color.white : Color.black)
-                    .padding(.horizontal, 20)
-                    .frame(height: 46)
-                    .background(glassBackground(isDark: isDark))
-                    .clipShape(Capsule())
-                    .overlay(glassBorder(isDark: isDark, shape: Capsule()))
-                    .padding(.bottom, 30)
-                    .frame(maxHeight: .infinity, alignment: .bottom)
-                    .opacity(isRevealing && model.inputMode == .remote ? 0 : 1)
-                    .animation(captionFade, value: isRevealing)
+                        .allowsHitTesting(model.inputMode.allowsLocalControls)
+                }
+                if model.inputMode == .remote {
+                    LocalCurtainCursor(pointer: pointer).allowsHitTesting(false)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .coordinateSpace(name: "curtain")
+            .overlayPreferenceValue(ShieldControlsKey.self) { controls in
+                Color.clear
+                    .allowsHitTesting(false)
+                    .onReceive(pointer) { event in
+                        router.route(event, controls: model.inputMode == .remote ? controls : [])
+                    }
+            }
             .ignoresSafeArea()
         }
     }
@@ -160,11 +214,8 @@ public struct PrivacyShieldOverlayView: View {
         let showUnlockPill = !model.isThemeHubOpen && (!isRevealing || model.activeTheme == .flutedGlass)
         VStack {
             Spacer()
-            Button {
-                guard !model.isUnlocking else { return }
-                Task {
-                    await model.requestUnlock()
-                }
+            shieldButton(enabled: showUnlockPill) {
+                Task { await model.requestUnlock() }
             } label: {
                 HStack(spacing: 10) {
                     if enablePassiveTouchID {
@@ -215,11 +266,8 @@ public struct PrivacyShieldOverlayView: View {
         if model.isThemeHubOpen {
             Color.black.opacity(0.001)
                 .ignoresSafeArea()
-                .onTapGesture {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                        model.isThemeHubOpen = false
-                    }
-                }
+                .onTapGesture { model.isThemeHubOpen = false }
+                .shieldPointerAction { model.isThemeHubOpen = false }
 
             VStack {
                 Spacer()
@@ -268,7 +316,7 @@ public struct PrivacyShieldOverlayView: View {
     // MARK: - Bottom Corner Icon-Only Liquid Glass Orbs (42×42)
 
     private func bottomLeftThemeOrb(isDark: Bool) -> some View {
-        Button {
+        shieldButton {
             withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.34, dampingFraction: 0.84)) {
                 model.isThemeHubOpen.toggle()
             }
@@ -306,7 +354,7 @@ public struct PrivacyShieldOverlayView: View {
     private func bottomRightActionOrbs(isDark: Bool) -> some View {
         HStack(spacing: 10) {
             if model.activeTheme == .rainFog && !model.wipePoints.isEmpty {
-                Button {
+                shieldButton {
                     model.clearWipes()
                     recondenseNonce += 1
                 } label: {
@@ -325,7 +373,7 @@ public struct PrivacyShieldOverlayView: View {
                 .transition(.scale.combined(with: .opacity))
             }
 
-            Button {
+            shieldButton {
                 model.onEscalateToSystemLock?()
             } label: {
                 Image(systemName: "lock.fill")
@@ -369,10 +417,14 @@ public struct PrivacyShieldOverlayView: View {
             }
             return "\(model.activeTheme.displayName) · \(cond) \(temp)"
         }
-        if model.allowsDesktopReveal {
-            return model.activeTheme.shortSubtitle + " · 仅可查看"
+        switch model.activeTheme {
+        case .sheerSilk:
+            return atmosphere.goldenFactor > 0.45 ? "日照白纱 · 暖阳柔光" : "日照白纱 · 自然光影"
+        case .flutedGlass:
+            return "长虹玻璃 · 屏幕防窥中"
+        case .rainFog:
+            return model.wipePoints.isEmpty ? "擦雾雨窗 · 屏幕防窥中" : "水雾正在自动恢复"
         }
-        return model.activeTheme.displayName + " · 屏幕防窥中"
     }
 
     private func glassBackground(isDark: Bool) -> some View {
@@ -450,9 +502,6 @@ struct PrivacyShieldSurface: View {
                                 }
                         )
                         .onDisappear { dragging = false }
-                } else if model.allowsDesktopReveal && model.inputMode == .remote {
-                    LocalCurtainCursor(pointer: pointer)
-                        .allowsHitTesting(false)
                 }
             }
         }
@@ -507,7 +556,7 @@ struct PrivacyShieldThemeHubView: View {
                     .font(CicadaTypography.sectionTitle)
                     .tracking(-0.3)
                     .foregroundStyle(inkPrimary)
-                Text(model.inputMode == .localInteractive ? "拨开幕帘可查看真实桌面，无法操作下方窗口。" : "远程操作已暂停，屏幕保持遮挡。")
+                Text("光影随所在时间与天气自动变化，点选即切换。")
                     .font(CicadaTypography.caption)
                     .foregroundStyle(inkSecondary)
             }
@@ -560,7 +609,7 @@ struct PrivacyShieldThemeHubView: View {
             ? jade.opacity(isDark ? 0.82 : 0.72)
             : (isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
 
-        return Button {
+        return shieldButton {
             CicadaHaptics.tick()
             withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
                 model.activeTheme = theme

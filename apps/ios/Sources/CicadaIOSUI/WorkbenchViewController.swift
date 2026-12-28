@@ -2,6 +2,98 @@
 import CicadaClientCore
 import UIKit
 
+/// 只有当前可见页面才刷新。手动切换时优先复核系统锁，慢速连接上的轮询不抢占用户操作。
+@MainActor
+final class DeviceStatusSync {
+    var isVisible = false {
+        didSet { if !isVisible { stop() } }
+    }
+
+    private var timer: Timer?
+    private var request: Task<Void, Never>?
+    private var target: String?
+
+    deinit {
+        timer?.invalidate()
+        request?.cancel()
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        cancelRequest()
+    }
+
+    func cancelRequest() {
+        request?.cancel()
+        request = nil
+    }
+
+    func updatePolling(for device: MacDeviceRecord?, refresh: @escaping () -> Void) {
+        if target != device?.deviceId {
+            stop()
+            target = device?.deviceId
+        }
+        guard isVisible, UIApplication.shared.applicationState != .background,
+              let device, !device.authorizationExpired else {
+            stop()
+            return
+        }
+        let interval: TimeInterval
+        switch device.protectionMode {
+        case .systemLock: interval = 3
+        case .privacyShield: interval = 5
+        case .awake where device.sentryArmed || device.sentryAlarming: interval = 10
+        case .awake:
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer?.timeInterval != interval else { return }
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in refresh() }
+    }
+
+    func refresh(
+        _ client: CicadaControlClient, deviceId: String, userInitiated: Bool = false,
+        completion: @escaping (Result<ControlExecutionOutput, ControlTransportError>) -> Void
+    ) {
+        guard isVisible, UIApplication.shared.applicationState != .background else { return }
+        if userInitiated || target != deviceId { cancelRequest() }
+        guard request == nil else { return }
+        target = deviceId
+        request = Task { [weak self] in
+            let result = await client.execute(ControlCommandRequest(deviceId: deviceId, command: "status"))
+            guard let self, !Task.isCancelled else { return }
+            self.request = nil
+            completion(result)
+        }
+    }
+
+    func recheckLock(
+        _ client: CicadaControlClient, deviceId: String,
+        completion: @escaping (String?) -> Void
+    ) {
+        refresh(client, deviceId: deviceId, userInitiated: true) { result in
+            switch result {
+            case .failure(let error):
+                completion(error.localizedChineseDescription)
+            case .success(let output):
+                let response = output.response
+                guard response.ok else {
+                    completion(response.error ?? response.message ?? "暂时无法确认电脑状态，请重试")
+                    return
+                }
+                guard let raw = response.data?["away_mode"], let mode = ProtectionVisualMode(rawValue: raw) else {
+                    completion("暂时无法确认电脑状态，请重试")
+                    return
+                }
+                completion(mode == .systemLock ? "电脑处于系统锁屏状态，需在电脑端验证身份解锁" : nil)
+            }
+        }
+    }
+}
+
 /// Cicada iOS 画廊空间硬件工作台主界面（原生 UIKit · 蝉翼翡翠青品牌色系 · 无底部调试 Dock 干扰）。
 public final class WorkbenchViewController: UIViewController, UIAdaptivePresentationControllerDelegate {
     private let client: CicadaControlClient
@@ -56,9 +148,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private var foregroundObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
     private var showingLockConfirmation = false
-    private var statusSyncTask: Task<Void, Never>?
-    private var alarmPollTimer: Timer?
-    private var mutationEpoch: UInt64 = 0
+    private let statusSync = DeviceStatusSync()
     private var domainEpochs: [String: UInt64] = [:]
 
     public init(client: CicadaControlClient, pairingManager: PairingManager) {
@@ -68,7 +158,6 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     deinit {
-        alarmPollTimer?.invalidate()
         bonjourBrowser?.stop()
         if let foregroundObserver {
             NotificationCenter.default.removeObserver(foregroundObserver)
@@ -91,7 +180,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         bindActions()
         startBonjourEndpointRefresher()
         foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
+            forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -104,8 +193,8 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.alarmPollTimer?.invalidate()
-            self?.alarmPollTimer = nil
+            MainActor.assumeIsolated { self?.statusSync.stop() }
+            self?.refreshControl.endRefreshing()
             self?.bonjourBrowser?.stop()
             self?.bonjourBrowser = nil
         }
@@ -150,28 +239,15 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         navigationController?.setNavigationBarHidden(true, animated: animated)
+        statusSync.isVisible = true
         reloadFromDirectory()
         syncActiveDeviceStatusSilently()
     }
 
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        alarmPollTimer?.invalidate()
-        alarmPollTimer = nil
-    }
-
-    private func updateAlarmPollTimer() {
-        let shouldPoll = client.directory.activeDevice.map { $0.sentryArmed || $0.sentryAlarming } ?? false
-        if shouldPoll {
-            if alarmPollTimer == nil {
-                alarmPollTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
-                    self?.syncActiveDeviceStatusSilently()
-                }
-            }
-        } else {
-            alarmPollTimer?.invalidate()
-            alarmPollTimer = nil
-        }
+        statusSync.isVisible = false
+        refreshControl.endRefreshing()
     }
 
     private func buildHierarchy() {
@@ -733,7 +809,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         }
 
         rebuildFleetGrid()
-        updateAlarmPollTimer()
+        statusSync.updatePolling(for: active) { [weak self] in self?.syncActiveDeviceStatusSilently() }
     }
 
     private func rebuildFleetGrid() {
@@ -891,6 +967,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             } else {
                 self.showingLockConfirmation = false
                 self.slideToLockView.reset(animated: false)
+                self.refreshControl.endRefreshing()
                 self.client.directory.select(deviceId: device.deviceId)
                 self.reloadFromDirectory()
                 self.syncActiveDeviceStatusSilently()
@@ -924,6 +1001,21 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         let actualMode = device.protectionMode
         let selected = modes[index]
 
+        if actualMode == .systemLock, selected != .systemLock {
+            // 不用缓存的锁屏状态拒绝切换。确认刚刚在 Mac 解锁后，继续完成这一次点选。
+            reloadFromDirectory()
+            refreshControl.endRefreshing()
+            statusSync.recheckLock(client, deviceId: device.deviceId) { [weak self] error in
+                guard let self, self.client.directory.activeDevice?.deviceId == device.deviceId else { return }
+                self.reloadFromDirectory()
+                if let error {
+                    self.showToast(error, isError: true)
+                } else if self.client.directory.activeDevice?.protectionMode != .systemLock {
+                    self.handleProtectionModeSelection(index)
+                }
+            }
+            return
+        }
         switch selected {
         case .awake:
             showingLockConfirmation = false
@@ -933,14 +1025,10 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             }
             if actualMode == .privacyShield {
                 client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .awake }
-                dispatchCommand("privacy_shield_disable", domain: "protection") { [weak self] in
+                protectionSegment.setSelectedIndex(index, animated: true)
+                dispatchCommand("privacy_shield_disable", domain: "protection", rollback: { [weak self] in
                     self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = actualMode }
-                }
-            } else if actualMode == .systemLock {
-                // 系统锁屏无法从远端免密解锁，恢复选中态并给出明确提示。
-                let lockIdx = ProtectionVisualMode.allCases.firstIndex(of: .systemLock) ?? 2
-                protectionSegment.setSelectedIndex(lockIdx, animated: true)
-                showToast("电脑处于系统锁屏状态，需在电脑端验证身份解锁", isError: false)
+                })
             }
         case .privacyShield:
             showingLockConfirmation = false
@@ -948,17 +1036,15 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 self.slideToLockView.isHidden = true
                 self.contentStack.layoutIfNeeded()
             }
-            if actualMode == .systemLock {
-                let lockIdx = ProtectionVisualMode.allCases.firstIndex(of: .systemLock) ?? 2
-                protectionSegment.setSelectedIndex(lockIdx, animated: true)
-                showToast("电脑处于系统锁屏状态，需先在电脑端解锁后再开启幕帘", isError: false)
-                return
-            }
+            if actualMode == .privacyShield { return }
+            protectionSegment.setSelectedIndex(index, animated: true)
             client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .privacyShield }
             dispatchCommand("privacy_shield_enable", params: ["theme": device.shieldTheme.rawValue], domain: "protection", rollback: { [weak self] in
                 self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = actualMode }
             })
         case .systemLock:
+            statusSync.cancelRequest()
+            refreshControl.endRefreshing()
             // 仅展开滑动锁屏确认条，绝不提前改写设备真实保护状态（避免未滑动就显示「已锁屏」或切回常亮漏发解除幕帘）。
             showingLockConfirmation = true
             UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4) {
@@ -981,12 +1067,12 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             onComplete?()
             return
         }
-        mutationEpoch &+= 1
         let targetDeviceId = device.deviceId
         let domainKey = "\(targetDeviceId)|\(domain)"
         let nextDomainEpoch = (domainEpochs[domainKey] ?? 0) &+ 1
         domainEpochs[domainKey] = nextDomainEpoch
-        statusSyncTask?.cancel()
+        statusSync.stop()
+        refreshControl.endRefreshing()
         let request = ControlCommandRequest(deviceId: targetDeviceId, command: command, params: params)
         Task { [weak self] in
             guard let self else { return }
@@ -1027,17 +1113,8 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
     private func syncActiveDeviceStatusSilently() {
         guard let device = client.directory.activeDevice else { return }
-        statusSyncTask?.cancel()
-        let startEpoch = mutationEpoch
-        let req = ControlCommandRequest(deviceId: device.deviceId, command: "status")
-        statusSyncTask = Task { [weak self] in
-            guard let self else { return }
-            _ = await self.client.execute(req)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard self.mutationEpoch == startEpoch else { return }
-                self.reloadFromDirectory()
-            }
+        statusSync.refresh(client, deviceId: device.deviceId) { [weak self] _ in
+            self?.reloadFromDirectory()
         }
     }
 
@@ -1046,20 +1123,16 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             refreshControl.endRefreshing()
             return
         }
-        let req = ControlCommandRequest(deviceId: device.deviceId, command: "status")
-        Task { [weak self] in
+        statusSync.refresh(client, deviceId: device.deviceId, userInitiated: true) { [weak self] result in
             guard let self else { return }
-            let result = await self.client.execute(req)
-            await MainActor.run {
-                self.refreshControl.endRefreshing()
-                switch result {
-                case let .success(output):
-                    self.showToast(output.response.message ?? "状态已更新", isError: !output.response.ok)
-                case let .failure(error):
-                    self.showToast(Self.describe(error), isError: true)
-                }
-                self.reloadFromDirectory()
+            self.refreshControl.endRefreshing()
+            switch result {
+            case let .success(output):
+                self.showToast(output.response.message ?? "状态已更新", isError: !output.response.ok)
+            case let .failure(error):
+                self.showToast(Self.describe(error), isError: true)
             }
+            self.reloadFromDirectory()
         }
     }
 

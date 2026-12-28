@@ -226,7 +226,6 @@ public final class MacOSCommandGateway {
             data["lease_remaining_sec"] = "0"
         }
 
-        var awayMode = "awake"
         if let sentinelResp = try? passiveSentinelClient.request(SentinelControlRequest(action: .status)),
            let snap = sentinelResp.status
         {
@@ -239,19 +238,14 @@ public final class MacOSCommandGateway {
                 || lowerState.contains("异常")
             {
                 sentryState = "warning"
-                awayMode = "system_lock"
             } else if lowerState.contains("running") || lowerState.contains("monitor") || lowerState.contains("守护") || lowerState.contains("布防") {
                 sentryState = "running"
-                awayMode = "system_lock"
             } else {
                 sentryState = "idle"
             }
             data["sentry_state"] = sentryState
             if let shieldActive = snap.privacyShieldActive {
                 data["shield_active"] = shieldActive ? "true" : "false"
-                if shieldActive, awayMode == "awake" {
-                    awayMode = "privacy_shield"
-                }
             }
             if let theme = snap.privacyShieldTheme, !theme.isEmpty {
                 data["shield_theme"] = theme
@@ -260,7 +254,10 @@ public final class MacOSCommandGateway {
             data["sentry_state"] = "idle"
             data["shield_active"] = "false"
         }
-        data["away_mode"] = awayMode
+        // 离席守护可在解锁时运行，也可能晚于 Touch ID 更新。只有系统会话能确认锁屏。
+        if let locked = lockController.isScreenLocked {
+            data["away_mode"] = locked ? "system_lock" : (data["shield_active"] == "true" ? "privacy_shield" : "awake")
+        }
 
         return CommandExecutionResult(
             success: true,

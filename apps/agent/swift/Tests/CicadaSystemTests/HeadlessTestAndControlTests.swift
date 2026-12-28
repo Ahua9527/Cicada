@@ -27,6 +27,7 @@ private final class StubSentinelClient: SentinelControlClienting {
 }
 
 private final class StubLock: NativeLockControlling {
+    var isScreenLocked: Bool? = false
     func lockScreen() -> Result<Void, NativeCommandError> { .success(()) }
     func isAccessibilityTrusted() -> Bool { true }
 }

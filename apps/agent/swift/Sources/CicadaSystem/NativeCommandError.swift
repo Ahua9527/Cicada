@@ -12,6 +12,7 @@ enum NativeCommandError: Error {
 }
 
 protocol NativeLockControlling {
+    var isScreenLocked: Bool? { get }
     func lockScreen() -> Result<Void, NativeCommandError>
     func isAccessibilityTrusted() -> Bool
 }

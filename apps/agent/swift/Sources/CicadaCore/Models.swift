@@ -184,6 +184,15 @@ public struct CicadaConfig: Codable {
         )
     }
 
+    /// 邀请链接只把服务地址写入配置，一次性凭据由设置页或命令行交给后台。
+    public static func parseRelayAddress(_ input: String) -> (address: String, code: String?) {
+        let address = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var url = URLComponents(string: address),
+              let code = url.fragment, code.hasPrefix("cicada_enroll_") else { return (address, nil) }
+        url.fragment = nil
+        return (url.string ?? "", url.scheme == "https" ? code : nil)
+    }
+
     /// 是否为未配置的占位 Relay 地址（空值或 example.com），避免后台无效重连与二维码泄露占位域名。
     public var isPlaceholderRelayURL: Bool {
         let trimmed = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)

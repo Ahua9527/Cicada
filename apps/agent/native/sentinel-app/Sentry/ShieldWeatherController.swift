@@ -38,6 +38,7 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
 
     private func unavailable(_ reason: String) {
         stop()
+        lastLocation = nil
         model?.environment = ShieldEnvironment(.live, status: reason)
     }
 
@@ -47,15 +48,20 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
 
     /// 若用户已在引导页或系统设置中授予过定位权限，静默启动或恢复本地日照与天气定时刷新（绝不触发系统弹窗）。
     func beginIfAlreadyAuthorized() {
-        guard Self.isAuthorized(CLLocationManager().authorizationStatus) else { return }
-        if let model,
-           model.environment.scene == .live,
+        guard let model else { return }
+        guard Self.isAuthorized(CLLocationManager().authorizationStatus) else {
+            unavailable("定位未授权或服务已关闭")
+            return
+        }
+        // 开幕帘或切换材质时，复用正在进行的定位与实况请求。
+        if manager != nil, model.environment.scene == .live { return }
+        if model.environment.scene == .live,
            let location = lastLocation,
            let weather = model.environment.weather,
            Date() < weather.expires
         {
             if refresh == nil || refresh?.isCancelled == true {
-                startWeatherRefreshLoop(for: location, initialDelay: min(1800, max(60, weather.expires.timeIntervalSinceNow)))
+                startWeatherRefreshLoop(for: location, initialDelay: Self.refreshDelay(for: weather))
             }
             return
         }
@@ -158,18 +164,28 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
                 do {
                     let sample = try await Self.fetch(for: location, previousRain: lastRain)
                     guard !Task.isCancelled, self != nil else { return }
-                    lastRain = sample?.lastRain ?? lastRain
-                    model?.environment.weather = sample
-                    model?.environment.status = sample == nil ? "天气数据无效或已过期" : ""
+                    if let sample {
+                        lastRain = sample.lastRain
+                        model?.environment.weather = sample
+                        model?.environment.status = ""
+                    } else {
+                        model?.environment.status = "天气数据无效或已过期"
+                    }
                 } catch {
                     guard !Task.isCancelled, self != nil else { return }
                     // 错误详情可能带有位置或服务请求信息，不输出。
                     model?.environment.status = "天气服务不可用或离线"
                 }
-                let wait = model?.environment.weather?.expires.timeIntervalSinceNow ?? 600
-                try? await Task.sleep(for: .seconds(min(1800, max(300, wait))))
+                let wait = Self.refreshDelay(for: model?.environment.weather)
+                try? await Task.sleep(for: .seconds(wait))
             } while !Task.isCancelled && self != nil && model != nil
         }
+    }
+
+    // 过期前先更新；若服务仍返回同一份观测，等它到期再取，避免循环请求。
+    private static func refreshDelay(for weather: ShieldWeather?) -> TimeInterval {
+        guard let remaining = weather?.expires.timeIntervalSinceNow, remaining > 0 else { return 120 }
+        return remaining > 60 ? min(1800, remaining - 60) : remaining
     }
 
     private static func fetch(for location: CLLocation, previousRain: Date?) async throws -> ShieldWeather? {
@@ -177,9 +193,23 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         let now = Date()
         let start = now.addingTimeInterval(-6 * 3600)
         async let attribution = service.attribution
-        let (current, hours) = try await service.weather(
-            for: location, including: .current, .hourly(startDate: start, endDate: now)
-        )
+        let current: CurrentWeather
+        let past: [HourWeather]
+        do {
+            let (conditions, hours) = try await service.weather(
+                for: location, including: .current, .hourly(startDate: start, endDate: now)
+            )
+            current = conditions
+            // 只用已经结束的整小时，不能把预报或降雨概率当作历史。
+            past = hours.filter { $0.date >= start && $0.date.addingTimeInterval(3600) <= now }
+        } catch WeatherError.permissionDenied {
+            throw WeatherError.permissionDenied
+        } catch {
+            // 历史降雨只用于模拟窗上残留水珠，缺失时单独请求实况。
+            try Task.checkCancellation()
+            current = try await service.weather(for: location, including: .current)
+            past = []
+        }
         // WeatherKit 的速度 Measurement 转为 mm/h，不能照搬 REST 响应的单位。
         let intensity = current.precipitationIntensity.converted(to: .metersPerSecond).value * 3_600_000
         let kind: ShieldWeather.Kind
@@ -190,8 +220,6 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         case .rain, .drizzle, .freezingDrizzle, .freezingRain, .heavyRain, .sunShowers: kind = .rain
         default: kind = intensity > 0 ? .rain : .dry
         }
-        // 仅使用已经结束的整小时，不拿当前小时的预报或降雨概率当作历史。
-        let past = hours.filter { $0.date >= start && $0.date.addingTimeInterval(3600) <= now }
         var lastRain = previousRain
         for hour in past where hour.precipitation == .rain || hour.precipitation == .mixed {
             guard hour.precipitationAmount.converted(to: .millimeters).value > 0 else { continue }
