@@ -5,8 +5,7 @@ public enum ClientScope: String, Codable, CaseIterable, Sendable {
     case readStatus = "read:status"
     case controlWorkSession = "control:work_session"
     case controlPrivacyShield = "control:privacy_shield"
-    case runTests = "run:tests"
-    case readTestLogs = "read:test_logs"
+    case systemHighRisk = "system:high_risk"
 }
 
 public struct DeviceAuthorizationGrant: Codable, Equatable, Sendable {
@@ -52,6 +51,11 @@ public protocol KeychainStoring: AnyObject, Sendable {
     func save(data: Data, for account: String) throws
     func load(account: String) throws -> Data?
     func delete(account: String) throws
+    func listAccounts() -> [String]
+}
+
+public extension KeychainStoring {
+    func listAccounts() -> [String] { [] }
 }
 
 public enum KeychainStoreError: Error, Equatable {
@@ -61,35 +65,71 @@ public enum KeychainStoreError: Error, Equatable {
 /// 生产环境 Apple Keychain 存储（iOS/macOS 通用，kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly）。
 public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
     private let service: String
+    private let lock = NSLock()
 
     public init(service: String = "com.cicada.ios.client.grants") {
         self.service = service
     }
 
     public func save(data: Data, for account: String) throws {
-        do {
-            try delete(account: account)
-            let query: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: service,
-                kSecAttrAccount as String: account,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-                kSecValueData as String: data,
-            ]
-            let status = SecItemAdd(query as CFDictionary, nil)
-            guard status == errSecSuccess else {
-                throw KeychainStoreError.osStatus(status)
-            }
-        } catch KeychainStoreError.osStatus(errSecMissingEntitlement) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let matchQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let updateAttributes: [String: Any] = [
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: data,
+        ]
+
+        // 优先使用原子 SecItemUpdate 覆写，避免 delete-then-add 窗口内异常或并发读导致有效授权永久丢失。
+        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        if updateStatus == errSecMissingEntitlement {
             #if targetEnvironment(simulator)
             try saveSimulatorFallback(data: data, for: account)
+            return
             #else
             throw KeychainStoreError.osStatus(errSecMissingEntitlement)
             #endif
         }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = matchQuery
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            addQuery[kSecValueData as String] = data
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            if addStatus == errSecSuccess {
+                return
+            }
+            if addStatus == errSecDuplicateItem {
+                let retryStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttributes as CFDictionary)
+                if retryStatus == errSecSuccess {
+                    return
+                }
+                throw KeychainStoreError.osStatus(retryStatus)
+            }
+            if addStatus == errSecMissingEntitlement {
+                #if targetEnvironment(simulator)
+                try saveSimulatorFallback(data: data, for: account)
+                return
+                #else
+                throw KeychainStoreError.osStatus(errSecMissingEntitlement)
+                #endif
+            }
+            throw KeychainStoreError.osStatus(addStatus)
+        }
+        throw KeychainStoreError.osStatus(updateStatus)
     }
 
     public func load(account: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -120,6 +160,9 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
     }
 
     public func delete(account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -140,6 +183,29 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
         #if targetEnvironment(simulator)
         deleteSimulatorFallback(account: account)
         #endif
+    }
+
+    public func listAccounts() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess, let rows = result as? [[String: Any]] {
+            return rows.compactMap { $0[kSecAttrAccount as String] as? String }
+        }
+        #if targetEnvironment(simulator)
+        if status == errSecMissingEntitlement || status == errSecItemNotFound {
+            return listSimulatorFallbackAccounts()
+        }
+        #endif
+        return []
     }
 
     #if targetEnvironment(simulator)
@@ -163,6 +229,21 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
 
     private func deleteSimulatorFallback(account: String) {
         try? FileManager.default.removeItem(at: simulatorFallbackURL(for: account))
+    }
+
+    private func listSimulatorFallbackAccounts() -> [String] {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("Cicada/sim-keychain", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [] }
+        let prefix = "\(service)."
+        let suffix = ".bin"
+        return items.compactMap { name in
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { return nil }
+            let start = name.index(name.startIndex, offsetBy: prefix.count)
+            let end = name.index(name.endIndex, offsetBy: -suffix.count)
+            return start < end ? String(name[start..<end]) : nil
+        }
     }
     #endif
 }
@@ -189,6 +270,12 @@ public final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
         lock.lock()
         storage.removeValue(forKey: account)
         lock.unlock()
+    }
+
+    public func listAccounts() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(storage.keys)
     }
 }
 
@@ -234,7 +321,13 @@ public final class AuthorizationStore: @unchecked Sendable {
     }
 
     public func authorizedDeviceIds() -> [String] {
+        let prefix = "grant."
+        let persisted = keychain.listAccounts().compactMap { account -> String? in
+            guard account.hasPrefix(prefix) else { return nil }
+            return String(account.dropFirst(prefix.count))
+        }
         lock.lock()
+        index.formUnion(persisted)
         let snapshot = Array(index)
         lock.unlock()
         return snapshot.filter { activeGrant(for: $0) != nil }.sorted()

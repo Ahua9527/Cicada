@@ -5,6 +5,8 @@
 From the monorepo root:
 
 ```bash
+bun run protocol:check
+bun run check:invariants
 bun run build:relay
 bun run lint:relay
 bun run test:relay
@@ -66,9 +68,19 @@ the Mac agent for its first connection; afterwards the device ID stays bound to 
 later connections need no code. Devices bound before this release are not affected. Failure codes
 and the wire format are in [Agent Registration](../../packages/shared/COMMANDS.md#agent-registration).
 
-The Mac agent does not send enrollment codes yet; that support ships separately. Until it does, only
-devices bound before this release can connect, and a device that is reset cannot register again, so
-do not reset devices in the meantime.
+Pass the one-time enrollment code to the Mac agent via **Cicada.app → 设置 → 连接** (the enrollment
+code field is cleared immediately after connecting and never written to disk) or via CLI:
+
+```bash
+cicada setup --relay-url 'https://relay.example.com' --enrollment-code 'cicada_enroll_...'
+```
+
+For MCP clients (e.g. Claude Code / Cursor), create an MCP capability grant on each Mac (pass
+`--token <same_cicada_tk>` on additional Macs to manage multiple Macs from one MCP config):
+
+```bash
+cicada grant create --mcp --name "Claude MCP"
+```
 
 ## Administrator device recovery
 
@@ -152,8 +164,22 @@ Content-Type: application/json
 7. Revoke the token with `cicada grant revoke <grantId>` and confirm the same request returns `grant_revoked`.
 8. Stop the agent and confirm the request returns `agent_unavailable`; commands must not be queued.
 
-9. Send a request with a caller-supplied `X-Request-ID`. Confirm the response and structured
-   completion log use the same ID. Do not deliberately generate a production 5xx.
+9. Verify Streamable HTTP MCP gateway (`initialize`, `tools/list`, and `device.list` with a valid
+   `cicada_tk_*` token):
+
+```bash
+curl -X POST 'https://relay.example.com/mcp' \
+  -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+
+curl -X POST 'https://relay.example.com/mcp' \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer cicada_tk_<token>' \
+  --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"device.list","arguments":{}}}'
+```
+
+10. Send a request with a caller-supplied `X-Request-ID`. Confirm the response and structured
+    completion log use the same ID. Do not deliberately generate a production 5xx.
 
 ## Log and alert checks
 
@@ -173,10 +199,10 @@ bun run --cwd apps/relay wrangler versions list
 bun run --cwd apps/relay wrangler rollback <LAST_KNOWN_GOOD_VERSION_ID>
 ```
 
-Repeat the smoke and log checks after rollback. Stages 1–6 preserve the Durable Object class name,
-binding, storage keys, and serialized schema, so they require no reverse data migration. If a future
-release changes Durable Object storage, stop here and follow its dedicated migration and dual-read
-rollback plan instead of using an unconditional Worker rollback.
+Repeat the smoke and log checks after rollback. Current Relay releases preserve the Durable Object
+class name, binding, storage keys, and serialized schema, so they require no reverse data migration.
+If a future release changes Durable Object storage, stop here and follow its dedicated migration
+and dual-read rollback plan instead of using an unconditional Worker rollback.
 
 The enrollment-code release only adds the registry key `enrollment_codes`; earlier versions ignore
 it and keep every existing binding, so rolling back needs no migration. A rolled-back Relay accepts

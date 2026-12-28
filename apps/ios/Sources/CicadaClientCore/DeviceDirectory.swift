@@ -103,8 +103,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
     public var leaseMinutes: Int
     public var lidCloseGuardEnabled: Bool
     public var sentryArmed: Bool
-    public var activeTestSessionId: String?
-    public var testProgressFraction: Double
+    public var sentryAlarming: Bool
     public var lastSeenAt: Date
 
     public init(
@@ -124,8 +123,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         leaseMinutes: Int = 120,
         lidCloseGuardEnabled: Bool = true,
         sentryArmed: Bool = false,
-        activeTestSessionId: String? = nil,
-        testProgressFraction: Double = 0,
+        sentryAlarming: Bool = false,
         lastSeenAt: Date = Date()
     ) {
         self.deviceId = deviceId
@@ -144,8 +142,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.leaseMinutes = leaseMinutes
         self.lidCloseGuardEnabled = lidCloseGuardEnabled
         self.sentryArmed = sentryArmed
-        self.activeTestSessionId = activeTestSessionId
-        self.testProgressFraction = testProgressFraction
+        self.sentryAlarming = sentryAlarming
         self.lastSeenAt = lastSeenAt
     }
 
@@ -154,8 +151,8 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         case lanEndpoint, vpnEndpoint, relayEndpoint
         case isOnline, authorizationExpired, activeRoute, latencyMs
         case protectionMode, shieldTheme, leaseMinutes
-        case lidCloseGuardEnabled, sentryArmed
-        case activeTestSessionId, testProgressFraction, lastSeenAt
+        case lidCloseGuardEnabled, sentryArmed, sentryAlarming
+        case lastSeenAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -176,8 +173,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.leaseMinutes = try c.decodeIfPresent(Int.self, forKey: .leaseMinutes) ?? 120
         self.lidCloseGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .lidCloseGuardEnabled) ?? true
         self.sentryArmed = try c.decodeIfPresent(Bool.self, forKey: .sentryArmed) ?? false
-        self.activeTestSessionId = try c.decodeIfPresent(String.self, forKey: .activeTestSessionId)
-        self.testProgressFraction = try c.decodeIfPresent(Double.self, forKey: .testProgressFraction) ?? 0
+        self.sentryAlarming = try c.decodeIfPresent(Bool.self, forKey: .sentryAlarming) ?? false
         self.lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt) ?? Date()
     }
 }
@@ -191,6 +187,7 @@ public final class DeviceDirectory: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let ioLock = NSLock()
     private let storageURL: URL?
     private var records: [String: MacDeviceRecord] = [:]
     private var orderedIds: [String] = []
@@ -248,6 +245,8 @@ public final class DeviceDirectory: @unchecked Sendable {
     }
 
     public func upsert(_ device: MacDeviceRecord) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         lock.lock()
         if records[device.deviceId] == nil {
             orderedIds.append(device.deviceId)
@@ -262,6 +261,8 @@ public final class DeviceDirectory: @unchecked Sendable {
     }
 
     public func remove(deviceId: String) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         lock.lock()
         records.removeValue(forKey: deviceId)
         orderedIds.removeAll { $0 == deviceId }
@@ -275,6 +276,8 @@ public final class DeviceDirectory: @unchecked Sendable {
 
     @discardableResult
     public func select(deviceId: String) -> Bool {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         lock.lock()
         guard records[deviceId] != nil else {
             lock.unlock()
@@ -288,6 +291,8 @@ public final class DeviceDirectory: @unchecked Sendable {
     }
 
     public func update(deviceId: String, _ mutate: (inout MacDeviceRecord) -> Void) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         lock.lock()
         guard var current = records[deviceId] else {
             lock.unlock()

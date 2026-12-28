@@ -5,7 +5,7 @@
  */
 
 import type { MiddlewareContext } from '../../types';
-import { isValidDeviceId } from '@cicada/shared';
+import { isValidDeviceId, normalizeDeviceId } from '@cicada/shared';
 import { SESSION_CONSTANTS } from '../../config/constants';
 import { toDurableObjectRequest } from '../../infrastructure/cloudflare/worker-fetch-adapter';
 import { rejectUnlessAdmin } from '../admin-auth';
@@ -32,11 +32,18 @@ export async function handleAdminDeviceResetRoute(context: MiddlewareContext): P
       { status: 400 }
     );
   }
-  const deviceId = body.device_id;
+  const deviceId = typeof body.device_id === 'string' ? normalizeDeviceId(body.device_id) : '';
   if (!deviceId || !isValidDeviceId(deviceId)) {
     return Response.json(
       { ok: false, error: 'Valid device_id is required', code: 'invalid_device_id' },
       { status: 400 }
+    );
+  }
+
+  if (!env.CICADA_SESSIONS) {
+    return Response.json(
+      { ok: false, error: 'Session registry service is unavailable.', code: 'service_unavailable' },
+      { status: 503 }
     );
   }
 
@@ -52,12 +59,25 @@ export async function handleAdminDeviceResetRoute(context: MiddlewareContext): P
         })
       )
     );
-    const payload = (await response.json()) as Record<string, unknown>;
-    logger.info('Admin device reset', {
-      requestId,
-      context: { deviceId, existed: payload.existed === true },
-      tags: ['admin', 'device-reset'],
-    });
+    let payload: Record<string, unknown>;
+    try {
+      payload = (await response.json()) as Record<string, unknown>;
+    } catch {
+      payload = { ok: false, error: 'Registry returned non-JSON response', code: 'registry_error' };
+    }
+    if (response.ok) {
+      logger.info('Admin device reset', {
+        requestId,
+        context: { deviceId, existed: payload.existed === true },
+        tags: ['admin', 'device-reset'],
+      });
+    } else {
+      logger.warn('Admin device reset rejected', {
+        requestId,
+        context: { deviceId, status: response.status },
+        tags: ['admin', 'device-reset', 'warning'],
+      });
+    }
     return Response.json(payload, { status: response.status });
   } catch (error) {
     logger.error('Admin device reset failed', {
@@ -84,6 +104,13 @@ export async function handleAdminEnrollmentCodeRoute(
     return rejected;
   }
 
+  if (!env.CICADA_SESSIONS) {
+    return Response.json(
+      { ok: false, error: 'Session registry service is unavailable.', code: 'service_unavailable' },
+      { status: 503 }
+    );
+  }
+
   try {
     const registryId = env.CICADA_SESSIONS.idFromName(SESSION_CONSTANTS.REGISTRY_DO_NAME);
     const registry = env.CICADA_SESSIONS.get(registryId);
@@ -95,13 +122,26 @@ export async function handleAdminEnrollmentCodeRoute(
         })
       )
     );
-    const payload = (await response.json()) as Record<string, unknown>;
+    let payload: Record<string, unknown>;
+    try {
+      payload = (await response.json()) as Record<string, unknown>;
+    } catch {
+      payload = { ok: false, error: 'Registry returned non-JSON response', code: 'registry_error' };
+    }
     // 只记状态和过期时间，明文注册码不进日志。
-    logger.info('Admin enrollment code issued', {
-      requestId,
-      context: { status: response.status, expiresAt: payload.expiresAt },
-      tags: ['admin', 'enrollment-code'],
-    });
+    if (response.ok) {
+      logger.info('Admin enrollment code issued', {
+        requestId,
+        context: { status: response.status, expiresAt: payload.expiresAt },
+        tags: ['admin', 'enrollment-code'],
+      });
+    } else {
+      logger.warn('Admin enrollment code issue rejected', {
+        requestId,
+        context: { status: response.status },
+        tags: ['admin', 'enrollment-code', 'warning'],
+      });
+    }
     // 明文注册码只出现这一次，不允许任何缓存保存。
     return Response.json(payload, {
       status: response.status,

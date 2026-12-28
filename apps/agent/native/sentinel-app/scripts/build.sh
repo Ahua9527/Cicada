@@ -27,7 +27,7 @@ xcodebuild \
   -destination "platform=macOS" \
   -derivedDataPath "$BUILD_DIR/DerivedData" \
   CODE_SIGNING_ALLOWED=NO \
-  SWIFT_ACTIVE_COMPILATION_CONDITIONS=CICADA_DISABLE_SIGNATURE_VALIDATION \
+  SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) CICADA_DISABLE_SIGNATURE_VALIDATION' \
   build
 
 APP_PATH="$BUILD_DIR/DerivedData/Build/Products/$CONFIGURATION/$APP_NAME.app"
@@ -66,7 +66,10 @@ if [ -d "$HELPERS_SOURCE_DIR" ]; then
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+  </dict>
 </dict>
 </plist>
 EOF
@@ -91,7 +94,10 @@ EOF
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+  </dict>
 </dict>
 </plist>
 EOF

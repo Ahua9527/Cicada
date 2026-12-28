@@ -14,6 +14,7 @@ final class PrivacyShieldWindowController: NSObject {
     private weak var boundModel: PrivacyShieldModel?
     private var weatherController: ShieldWeatherController?
     private var savedPresentationOptions: NSApplication.PresentationOptions?
+    private var savedActivationPolicy: NSApplication.ActivationPolicy?
     private var previousApp: NSRunningApplication?
     private weak var previousKeyWindow: NSWindow?
     private var authentication: LAContext?
@@ -46,7 +47,7 @@ final class PrivacyShieldWindowController: NSObject {
         model.onEngageChanged = { [weak self, weak model] engaged in
             guard let self, let model else { return }
             if engaged {
-                if model.environment.scene == .clock || (model.environment.scene == .live && model.environment.weather == nil) {
+                if model.environment.scene == .clock || model.environment.scene == .live {
                     self.weatherController?.beginIfAlreadyAuthorized()
                 }
                 self.screensChanged()
@@ -55,13 +56,27 @@ final class PrivacyShieldWindowController: NSObject {
                 self.dismissAllScreens()
             }
         }
+        model.onAuthenticateUnlockOutcome = { [weak self] in
+            await self?.authenticateOwnerOutcome() ?? .failed(nil)
+        }
         model.onAuthenticateUnlock = { [weak self] in
-            await self?.authenticateOwner() ?? false
+            await self?.authenticateOwnerOutcome() == .authenticated
         }
         model.onEscalateToSystemLock = { [weak self] in
-            self?.boundModel?.disengage()
-            _ = SentinelController.shared.start()
+            if SentryConfigurationManager.shared.hasTriggerEnabled {
+                _ = SentinelController.shared.start()
+            }
+            // 先触发系统锁屏，待 loginwindow 锁屏帷幕真正覆盖后再撤除隐私幕帘，严禁闪现未保护桌面。
             Self.triggerImmediateScreenLock()
+            Task { @MainActor [weak self] in
+                for _ in 0 ..< 12 {
+                    try? await Task.sleep(nanoseconds: 40_000_000)
+                    if DeviceCheck.isMacLocked() == true {
+                        break
+                    }
+                }
+                self?.boundModel?.disengage()
+            }
         }
     }
 
@@ -227,6 +242,14 @@ final class PrivacyShieldWindowController: NSObject {
         } else if let keyWindow = NSApp.keyWindow, !(keyWindow is PrivacyShieldOverlayWindow) {
             previousKeyWindow = keyWindow
         }
+        // 菜单栏常驻模式默认使用 .accessory；临时切为 .regular 才能让 presentationOptions 生效并拦截 Cmd+Tab/Dock。
+        if savedActivationPolicy == nil {
+            let currentPolicy = NSApp.activationPolicy()
+            if currentPolicy != .regular {
+                savedActivationPolicy = currentPolicy
+                NSApp.setActivationPolicy(.regular)
+            }
+        }
         if NSApp.activationPolicy() == .regular && savedPresentationOptions == nil {
             savedPresentationOptions = NSApp.presentationOptions
             NSApp.presentationOptions = [.autoHideDock, .autoHideMenuBar, .disableHideApplication, .disableProcessSwitching]
@@ -242,6 +265,10 @@ final class PrivacyShieldWindowController: NSObject {
                 NSApp.presentationOptions = saved
             }
             savedPresentationOptions = nil
+        }
+        if let savedPolicy = savedActivationPolicy {
+            NSApp.setActivationPolicy(savedPolicy)
+            savedActivationPolicy = nil
         }
         if NSApp.isActive && !workspacePaused && boundModel?.inputMode != .suspended {
             if let previousApp {
@@ -267,30 +294,45 @@ final class PrivacyShieldWindowController: NSObject {
         restorePresentation()
     }
 
-    private func authenticateOwner() async -> Bool {
-        guard let model = boundModel, model.isEngaged, model.inputMode != .suspended else { return false }
+    private func authenticateOwnerOutcome() async -> PrivacyShieldAuthOutcome {
+        guard let model = boundModel, model.isEngaged, model.inputMode != .suspended else {
+            return .cancelled
+        }
         let context = LAContext()
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
             takeLocalFocus(.localOnly("暂时无法验证机主身份，请使用右下角的系统锁屏。"))
-            return false
+            return .failed("系统身份验证不可用")
         }
         authentication = context
         takeLocalFocus(.authenticating)
         do {
-            let success = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "验证身份以解除 Cicada 隐私幕帘")
-            guard authentication === context else { return false }
+            let success = try await context.evaluatePolicy(
+                .deviceOwnerAuthentication,
+                localizedReason: "验证身份以解除 Cicada 隐私幕帘"
+            )
+            guard authentication === context else { return .cancelled }
             authentication = nil
-            if success { return true }
+            if success { return .authenticated }
+            model.inputMode = .inactive
+            checkSession(retry: true)
+            return .failed(nil)
         } catch {
-            guard authentication === context else { return false }
+            guard authentication === context else { return .cancelled }
             authentication = nil
-            if let code = (error as? LAError)?.code, [.appCancel, .userCancel, .systemCancel].contains(code) {
+            let code = (error as? LAError)?.code
+            if let code, [.appCancel, .userCancel, .systemCancel].contains(code) {
                 model.cancelUnlock()
+                model.inputMode = .inactive
+                checkSession(retry: true)
+                return .cancelled
             }
+            model.inputMode = .inactive
+            checkSession(retry: true)
+            if code == .biometryLockout {
+                return .failed("生物识别已锁定，请使用系统密码")
+            }
+            return .failed(nil)
         }
-        model.inputMode = .inactive
-        checkSession(retry: true)
-        return false
     }
 }
 

@@ -9,6 +9,7 @@ export interface CorsOptions {
   allowedOrigins?: string[];
   allowedMethods?: string[];
   allowedHeaders?: string[];
+  exposedHeaders?: string[];
   maxAge?: number;
   enabled?: boolean;
 }
@@ -21,6 +22,7 @@ export function corsMiddleware(options: CorsOptions = {}): Middleware {
     allowedOrigins = [],
     allowedMethods = ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders = ['Content-Type', 'Authorization', 'X-Request-ID'],
+    exposedHeaders = [],
     maxAge = 86400,
     enabled = true,
   } = options;
@@ -30,13 +32,18 @@ export function corsMiddleware(options: CorsOptions = {}): Middleware {
       return next();
     }
 
-    // 如果是OPTIONS请求，直接返回预检响应
-    if (context.method === 'OPTIONS') {
+    // OPTIONS 请求处理：
+    // - `/mcp` 的 OPTIONS 由路由返回 204 + Allow + MCP-Protocol-Version，再叠加 CORS 头，避免启用 CORS 时吞掉 MCP 能力发现头；
+    // - 无 Origin 头的普通 OPTIONS 也透传给下游路由；
+    // - 其余带 Origin 的浏览器 CORS 预检直接返回 200 + CORS 头。
+    const requestOrigin = context.request.headers.get('Origin') ?? '';
+    if (context.method === 'OPTIONS' && requestOrigin !== '' && context.url.pathname !== '/mcp') {
       const corsHeaders = getCorsHeaders(
-        context.request.headers.get('Origin') ?? '',
+        requestOrigin,
         allowedOrigins,
         allowedMethods,
         allowedHeaders,
+        exposedHeaders,
         maxAge
       );
       return new Response(null, {
@@ -62,6 +69,7 @@ export function corsMiddleware(options: CorsOptions = {}): Middleware {
       allowedOrigins,
       allowedMethods,
       allowedHeaders,
+      exposedHeaders,
       maxAge
     );
 
@@ -80,6 +88,7 @@ function getCorsHeaders(
   allowedOrigins: string[],
   allowedMethods: string[],
   allowedHeaders: string[],
+  exposedHeaders: string[],
   maxAge: number
 ): Record<string, string> {
   const headers: Record<string, string> = {};
@@ -89,10 +98,17 @@ function getCorsHeaders(
   }
 
   // 检查是否允许该源
-  if (allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
-    headers['Access-Control-Allow-Origin'] = allowedOrigins.includes('*') ? '*' : origin;
+  const allowsWildcard = allowedOrigins.includes('*');
+  if (allowsWildcard || (origin !== '' && allowedOrigins.includes(origin))) {
+    headers['Access-Control-Allow-Origin'] = allowsWildcard ? '*' : origin;
+    if (!allowsWildcard) {
+      headers['Vary'] = 'Origin';
+    }
     headers['Access-Control-Allow-Methods'] = allowedMethods.join(', ');
     headers['Access-Control-Allow-Headers'] = allowedHeaders.join(', ');
+    if (exposedHeaders.length > 0) {
+      headers['Access-Control-Expose-Headers'] = exposedHeaders.join(', ');
+    }
     headers['Access-Control-Max-Age'] = maxAge.toString();
   }
 

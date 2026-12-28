@@ -27,6 +27,40 @@ public struct BonjourDiscoveredDevice: Equatable, Identifiable, Sendable {
     }
 }
 
+/// 统一的 Relay URL 规范化器：
+/// - 接受 `https://host[:port]`、`wss://host[:port]` 或裸主机名 `host[:port]`；
+/// - 统一改写为纯 origin（`https://host[:port]`），剥离 `/health`、`/v1/control/command` 等多余路径与查询串；
+/// - 拒绝非 HTTPS（受 iOS ATS 拦截）与 `example.com` / `*.example.com` 占位域名。
+public enum RelayEndpointNormalizer {
+    public static func normalize(_ raw: String?) -> URL? {
+        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            return nil
+        }
+        let lower = text.lowercased()
+        if lower.hasPrefix("wss://") {
+            text = "https://" + text.dropFirst("wss://".count)
+        } else if !lower.contains("://") {
+            text = "https://" + text
+        }
+        guard let parsed = URLComponents(string: text),
+              parsed.scheme?.lowercased() == "https",
+              let host = parsed.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty
+        else {
+            return nil
+        }
+        let lowerHost = host.lowercased()
+        if lowerHost == "example.com" || lowerHost.hasSuffix(".example.com") {
+            return nil
+        }
+        var origin = URLComponents()
+        origin.scheme = "https"
+        origin.host = host
+        origin.port = parsed.port
+        return origin.url
+    }
+}
+
 /// 扫描 Mac 本机展示的二维码 / 粘贴短码得到的配对凭证载荷。
 public struct PairingPassPayload: Equatable, Sendable {
     public let deviceId: String
@@ -67,10 +101,11 @@ public struct PairingPassPayload: Equatable, Sendable {
             return nil
         }
         let items = Dictionary(
-            uniqueKeysWithValues: (components.queryItems ?? []).compactMap { item -> (String, String)? in
+            (components.queryItems ?? []).compactMap { item -> (String, String)? in
                 guard let value = item.value, !value.isEmpty else { return nil }
                 return (item.name, value)
-            }
+            },
+            uniquingKeysWith: { _, last in last }
         )
         guard let deviceId = items["device"],
               deviceId.range(of: #"^MAC_[A-Fa-f0-9]{32}$"#, options: .regularExpression) != nil,
@@ -82,7 +117,7 @@ public struct PairingPassPayload: Equatable, Sendable {
 
         let name = items["name"] ?? "Mac"
         let formFactor = items["model"].flatMap(MacFormFactor.init(rawValue:)) ?? .macBookPro
-        let relayURL = items["relay"].flatMap(URL.init(string:))
+        let relayURL = RelayEndpointNormalizer.normalize(items["relay"])
         let lanURL = items["lan"].flatMap(URL.init(string:))
         let vpnURL = items["vpn"].flatMap(URL.init(string:))
 
@@ -101,25 +136,57 @@ public struct PairingPassPayload: Equatable, Sendable {
 
 public enum PairingError: Error, Equatable {
     case invalidPairingURI
+    case lanRequiredForFirstPairing
+    case wrongPairingCode
+    case rateLimited
+    case networkUnreachable
     case fingerprintMismatch
     case confirmationRejected
+    case approvalTimedOut
     case storageFailed
 
     public var localizedChineseDescription: String {
         switch self {
         case .invalidPairingURI:
             return "配对码无效，请重新扫码"
+        case .lanRequiredForFirstPairing:
+            return "首次配对需与电脑在同一 Wi-Fi，请确认网络后重新扫码"
+        case .wrongPairingCode:
+            return "配对码错误或已过期，请核对电脑端最新 6 位数字"
+        case .rateLimited:
+            return "尝试次数过多，请等待电脑端重新生成配对码后再试"
+        case .networkUnreachable:
+            return "无法连接到电脑，请确认手机与电脑在同一 Wi-Fi 且后台服务已开启"
         case .fingerprintMismatch:
             return "设备校验未通过，已停止连接"
         case .confirmationRejected:
-            return "连接未通过，请在电脑上点允许连接"
+            return "电脑端未通过本次连接请求，请在电脑上点「允许连接」"
+        case .approvalTimedOut:
+            return "等待电脑确认超时，请在电脑上点「允许连接」后重试"
         case .storageFailed:
             return "保存连接信息失败，请重试"
         }
     }
 }
 
+public struct PairingConfirmationOutcome: Equatable, Sendable {
+    public let grant: DeviceAuthorizationGrant
+    public let relayEndpoint: URL?
+    public let formFactor: MacFormFactor?
+
+    public init(
+        grant: DeviceAuthorizationGrant,
+        relayEndpoint: URL? = nil,
+        formFactor: MacFormFactor? = nil
+    ) {
+        self.grant = grant
+        self.relayEndpoint = relayEndpoint
+        self.formFactor = formFactor
+    }
+}
+
 public typealias PairingConfirmationHandler = @Sendable (PairingPassPayload) async -> Result<DeviceAuthorizationGrant, PairingError>
+public typealias RichPairingConfirmationHandler = @Sendable (PairingPassPayload) async -> Result<PairingConfirmationOutcome, PairingError>
 
 /// 配对管理器：严格隔离「局域网发现」与「显式配对授权」。
 public final class PairingManager: @unchecked Sendable {
@@ -140,6 +207,12 @@ public final class PairingManager: @unchecked Sendable {
         lock.unlock()
     }
 
+    public func removeDiscoveredDevice(deviceId: String) {
+        lock.lock()
+        discovered.removeValue(forKey: deviceId)
+        lock.unlock()
+    }
+
     public var discoveredDevices: [BonjourDiscoveredDevice] {
         lock.lock()
         defer { lock.unlock() }
@@ -147,7 +220,8 @@ public final class PairingManager: @unchecked Sendable {
     }
 
     public func isAuthorized(deviceId: String) -> Bool {
-        authorizationStore.activeGrant(for: deviceId) != nil
+        // 必须同时具备有效 Keychain 授权与本机设备目录记录，避免卸装重装后残留 Keychain 导致雷达页误显示「已连接」。
+        authorizationStore.activeGrant(for: deviceId) != nil && directory.device(for: deviceId) != nil
     }
 
     /// 只有经过短码/二维码 + Mac 侧确认返回有效 grant 后，才会写入 Keychain 与设备目录。
@@ -155,14 +229,24 @@ public final class PairingManager: @unchecked Sendable {
         pass: PairingPassPayload,
         confirm: PairingConfirmationHandler
     ) async -> Result<MacDeviceRecord, PairingError> {
+        await completePairingWithMetadata(pass: pass) { payload in
+            let res = await confirm(payload)
+            return res.map { PairingConfirmationOutcome(grant: $0) }
+        }
+    }
+
+    public func completePairingWithMetadata(
+        pass: PairingPassPayload,
+        confirm: RichPairingConfirmationHandler
+    ) async -> Result<MacDeviceRecord, PairingError> {
         let result = await confirm(pass)
         switch result {
         case let .failure(error):
             return .failure(error)
-        case let .success(grant):
+        case let .success(outcome):
+            let grant = outcome.grant
             guard grant.deviceId == pass.deviceId,
-                  grant.publicKeyFingerprint.lowercased().hasPrefix(pass.publicKeyFingerprint.lowercased())
-                    || pass.publicKeyFingerprint.lowercased().hasPrefix(grant.publicKeyFingerprint.lowercased())
+                  RouteSelector.fingerprintMatches(expected: pass.publicKeyFingerprint, observed: grant.publicKeyFingerprint)
             else {
                 return .failure(.fingerprintMismatch)
             }
@@ -172,21 +256,33 @@ public final class PairingManager: @unchecked Sendable {
                 return .failure(.storageFailed)
             }
 
+            let existing = directory.device(for: pass.deviceId)
             let discoveredLan = lock.withLock { discovered[pass.deviceId]?.lanEndpoint }
+            let resolvedLan = pass.lanEndpoint ?? discoveredLan ?? existing?.lanEndpoint
+            let resolvedVpn = pass.vpnEndpoint ?? existing?.vpnEndpoint
+            let resolvedRelay = pass.relayEndpoint ?? outcome.relayEndpoint ?? existing?.relayEndpoint
+            let resolvedFormFactor = outcome.formFactor ?? existing?.formFactor ?? pass.formFactor
 
             let record = MacDeviceRecord(
                 deviceId: pass.deviceId,
                 displayName: pass.displayName,
-                formFactor: pass.formFactor,
+                formFactor: resolvedFormFactor,
                 publicKeyFingerprint: grant.publicKeyFingerprint,
-                lanEndpoint: pass.lanEndpoint ?? discoveredLan,
-                vpnEndpoint: pass.vpnEndpoint,
-                relayEndpoint: pass.relayEndpoint,
+                lanEndpoint: resolvedLan,
+                vpnEndpoint: resolvedVpn,
+                relayEndpoint: resolvedRelay,
                 isOnline: true,
-                activeRoute: (pass.lanEndpoint ?? discoveredLan) != nil ? .lan : (pass.vpnEndpoint != nil ? .vpn : .relay),
+                authorizationExpired: false,
+                activeRoute: resolvedLan != nil ? .lan : (resolvedVpn != nil ? .vpn : .relay),
+                protectionMode: existing?.protectionMode ?? .awake,
+                shieldTheme: existing?.shieldTheme ?? .sheerSilk,
+                leaseMinutes: existing?.leaseMinutes ?? 120,
+                lidCloseGuardEnabled: existing?.lidCloseGuardEnabled ?? true,
+                sentryArmed: existing?.sentryArmed ?? false,
                 lastSeenAt: Date()
             )
             directory.upsert(record)
+            directory.select(deviceId: record.deviceId)
             return .success(record)
         }
     }
@@ -221,7 +317,7 @@ public struct LocalHTTPPairingClient: Sendable {
         http: any HTTPPerforming = URLSessionHTTPPerformer(),
         clientId: String = LocalHTTPPairingClient.persistentClientId(),
         clientName: String = "iPhone",
-        maxPollAttempts: Int = 60,
+        maxPollAttempts: Int = 90,
         pollIntervalNanoseconds: UInt64 = 1_000_000_000
     ) {
         self.http = http
@@ -232,8 +328,16 @@ public struct LocalHTTPPairingClient: Sendable {
     }
 
     public func confirm(pass: PairingPassPayload, fallbackEndpoint: URL? = nil) async -> Result<DeviceAuthorizationGrant, PairingError> {
+        let outcome = await confirmWithMetadata(pass: pass, fallbackEndpoint: fallbackEndpoint)
+        return outcome.map(\.grant)
+    }
+
+    public func confirmWithMetadata(
+        pass: PairingPassPayload,
+        fallbackEndpoint: URL? = nil
+    ) async -> Result<PairingConfirmationOutcome, PairingError> {
         guard let baseURL = pass.lanEndpoint ?? pass.vpnEndpoint ?? fallbackEndpoint else {
-            return .failure(.invalidPairingURI)
+            return .failure(.lanRequiredForFirstPairing)
         }
 
         let ephemeralPrivateKey = Curve25519.KeyAgreement.PrivateKey()
@@ -255,8 +359,15 @@ public struct LocalHTTPPairingClient: Sendable {
         let requestId: String
         do {
             let (data, response) = try await http.perform(submitReq)
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if response.statusCode == 429 || (obj?["code"] as? String) == "pairing_rate_limited" {
+                return .failure(.rateLimited)
+            }
+            if response.statusCode == 403 || (obj?["code"] as? String) == "pairing_code_invalid" {
+                return .failure(.wrongPairingCode)
+            }
             guard (200 ... 202).contains(response.statusCode),
-                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let obj,
                   let id = obj["pairing_request_id"] as? String, !id.isEmpty
             else {
                 return .failure(.confirmationRejected)
@@ -268,14 +379,18 @@ public struct LocalHTTPPairingClient: Sendable {
             }
             requestId = id
         } catch {
-            return .failure(.confirmationRejected)
+            return .failure(.networkUnreachable)
         }
 
         let normalizedCode = pass.pairingCode.filter(\.isNumber)
         let effectivePairingCode = normalizedCode.isEmpty ? pass.pairingCode : normalizedCode
+        var consecutiveNetworkErrors = 0
 
         // Poll Mac local confirmation until approved, rejected, or timed out.
         for attempt in 0 ..< maxPollAttempts {
+            if Task.isCancelled {
+                return .failure(.confirmationRejected)
+            }
             var components = URLComponents(url: baseURL.appendingPathComponent("v1/local/pair/status"), resolvingAgainstBaseURL: false)
             components?.queryItems = [URLQueryItem(name: "request_id", value: requestId)]
             guard let pollURL = components?.url else { return .failure(.invalidPairingURI) }
@@ -287,6 +402,7 @@ public struct LocalHTTPPairingClient: Sendable {
 
             do {
                 let (data, response) = try await http.perform(pollReq)
+                consecutiveNetworkErrors = 0
                 if response.statusCode == 202 {
                     if attempt + 1 < maxPollAttempts, pollIntervalNanoseconds > 0 {
                         try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
@@ -299,6 +415,9 @@ public struct LocalHTTPPairingClient: Sendable {
                    let grantId = obj["grant_id"] as? String,
                    let observedFp = obj["public_key_fingerprint"] as? String
                 {
+                    guard RouteSelector.fingerprintMatches(expected: pass.publicKeyFingerprint, observed: observedFp) else {
+                        return .failure(.fingerprintMismatch)
+                    }
                     let resolvedToken: String?
                     if let encryptedB64 = obj["encrypted_token"] as? String,
                        let serverEphB64 = obj["server_ephemeral_public_key"] as? String
@@ -325,14 +444,29 @@ public struct LocalHTTPPairingClient: Sendable {
                         scopes: ClientScope.allCases,
                         expiresAt: Date(timeIntervalSince1970: expiresMs / 1000.0)
                     )
-                    return .success(grant)
+                    let serverRelay = RelayEndpointNormalizer.normalize(obj["relay_url"] as? String)
+                    let serverModel = (obj["model"] as? String).flatMap(MacFormFactor.init(rawValue:))
+                    return .success(PairingConfirmationOutcome(
+                        grant: grant,
+                        relayEndpoint: serverRelay,
+                        formFactor: serverModel
+                    ))
                 }
                 return .failure(.confirmationRejected)
             } catch {
-                return .failure(.confirmationRejected)
+                if Task.isCancelled {
+                    return .failure(.confirmationRejected)
+                }
+                consecutiveNetworkErrors += 1
+                if consecutiveNetworkErrors >= 3 {
+                    return .failure(.networkUnreachable)
+                }
+                if attempt + 1 < maxPollAttempts, pollIntervalNanoseconds > 0 {
+                    try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+                }
             }
         }
-        return .failure(.confirmationRejected)
+        return .failure(.approvalTimedOut)
     }
 
     public static func decryptToken(

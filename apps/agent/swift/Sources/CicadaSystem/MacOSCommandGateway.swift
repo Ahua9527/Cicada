@@ -9,9 +9,12 @@ public final class MacOSCommandGateway {
     private let displayController: any NativeDisplayControlling
     private let sleepHoldLeaseController: any SleepHoldLeasing
     private let sentinelControlClient: any SentinelControlClienting
-    private let headlessTestRunner: any HeadlessTestRunning
+    private let passiveSentinelClient: any SentinelControlClienting
     private let localPolicyStore: LocalPolicyStore
     public let workSessionManager: WorkSessionManager
+    private let holdLock = NSLock()
+    /// 按持有人隔离的独立电源防休眠租约集合（如 `"manual"` 与 `"sentry"`），避免离席守护解锁时误关用户的手动防合盖/常亮。
+    private var activePowerHoldOwners: Set<String> = []
 
     public convenience init() {
         self.init(
@@ -20,7 +23,7 @@ public final class MacOSCommandGateway {
             displayController: NativeDisplayController(),
             sleepHoldLeaseController: SleepHoldLeaseController(),
             sentinelControlClient: UdsSentinelControlClient(autoStart: true),
-            headlessTestRunner: HeadlessTestRunner(),
+            passiveSentinelClient: UdsSentinelControlClient(autoStart: false),
             localPolicyStore: LocalPolicyStore(),
             workSessionManager: WorkSessionManager()
         )
@@ -32,7 +35,7 @@ public final class MacOSCommandGateway {
         displayController: any NativeDisplayControlling,
         sleepHoldLeaseController: any SleepHoldLeasing,
         sentinelControlClient: any SentinelControlClienting = UdsSentinelControlClient(),
-        headlessTestRunner: any HeadlessTestRunning = HeadlessTestRunner(),
+        passiveSentinelClient: (any SentinelControlClienting)? = nil,
         localPolicyStore: LocalPolicyStore = LocalPolicyStore(),
         workSessionManager: WorkSessionManager = WorkSessionManager()
     ) {
@@ -41,7 +44,7 @@ public final class MacOSCommandGateway {
         self.displayController = displayController
         self.sleepHoldLeaseController = sleepHoldLeaseController
         self.sentinelControlClient = sentinelControlClient
-        self.headlessTestRunner = headlessTestRunner
+        self.passiveSentinelClient = passiveSentinelClient ?? sentinelControlClient
         self.localPolicyStore = localPolicyStore
         self.workSessionManager = workSessionManager
     }
@@ -82,14 +85,6 @@ public final class MacOSCommandGateway {
             return enablePrivacyShield(params: params)
         case .privacyShieldDisable:
             return disablePrivacyShield()
-        case .testRunStart:
-            return startTestRun(params: params)
-        case .testRunStatus:
-            return testRunStatus(params: params)
-        case .testRunLogs:
-            return testRunLogs(params: params)
-        case .testRunCancel:
-            return cancelTestRun(params: params)
         }
     }
 
@@ -118,6 +113,43 @@ public final class MacOSCommandGateway {
         case let .failure(error):
             return CommandExecutionResult(success: false, message: error.message)
         }
+    }
+
+    /// 独立电源防休眠租约（供离席守护 10s 心跳与本机常亮开关按持有人隔离使用，绝不互相覆盖或中止限时工作会话）。
+    public func acquirePowerHold(holder: String = "manual") -> CommandExecutionResult {
+        let normalizedHolder = holder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "manual" : holder
+        let result = startNoSleepHold()
+        if result.success {
+            holdLock.withLock { _ = activePowerHoldOwners.insert(normalizedHolder) }
+        }
+        return result
+    }
+
+    /// 释放指定持有人的电源防休眠租约；仅当所有独立持有人均已释放且无限时工作会话时才恢复系统休眠。
+    public func releasePowerHold(holder: String = "manual") -> CommandExecutionResult {
+        let normalizedHolder = holder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "manual" : holder
+        let remainingOwners: Set<String> = holdLock.withLock {
+            activePowerHoldOwners.remove(normalizedHolder)
+            return activePowerHoldOwners
+        }
+        if !remainingOwners.isEmpty || workSessionManager.currentSnapshot() != nil {
+            return CommandExecutionResult(
+                success: true,
+                message: "独立电源断言已释放，仍有其他防休眠保护运行中",
+                data: [
+                    "no_sleep_state": powerController.noSleepAssertionActive ? "active" : "not_running",
+                    "sleep_hold_state": sleepHoldLeaseController.isActive ? "active" : "not_running",
+                ]
+            )
+        }
+        return stopNoSleepHold()
+    }
+
+    /// 守护进程退出时立即清理所有工作会话与合盖防休眠租约，避免残留系统级 `SleepDisabled = true`。
+    public func shutdown() {
+        workSessionManager.stop()
+        holdLock.withLock { activePowerHoldOwners.removeAll() }
+        _ = stopNoSleepHold()
     }
 
     private func startNoSleepHold() -> CommandExecutionResult {
@@ -195,12 +227,17 @@ public final class MacOSCommandGateway {
         }
 
         var awayMode = "awake"
-        if let sentinelResp = try? sentinelControlClient.request(SentinelControlRequest(action: .status)),
+        if let sentinelResp = try? passiveSentinelClient.request(SentinelControlRequest(action: .status)),
            let snap = sentinelResp.status
         {
             let lowerState = snap.state.lowercased()
             let sentryState: String
-            if lowerState.contains("alarm") || lowerState.contains("warning") || lowerState.contains("告警") {
+            if lowerState.contains("alarm")
+                || lowerState.contains("warning")
+                || lowerState.contains("activity detected")
+                || lowerState.contains("告警")
+                || lowerState.contains("异常")
+            {
                 sentryState = "warning"
                 awayMode = "system_lock"
             } else if lowerState.contains("running") || lowerState.contains("monitor") || lowerState.contains("守护") || lowerState.contains("布防") {
@@ -224,12 +261,6 @@ public final class MacOSCommandGateway {
             data["shield_active"] = "false"
         }
         data["away_mode"] = awayMode
-
-        if let latestTest = headlessTestRunner.latestSession() {
-            data["active_test_session_id"] = latestTest.testSessionId
-            data["active_test_state"] = latestTest.state.rawValue
-            data["active_test_profile"] = latestTest.profile.rawValue
-        }
 
         return CommandExecutionResult(
             success: true,
@@ -255,10 +286,22 @@ public final class MacOSCommandGateway {
             autoLockOnExpiry: autoLock
         ) { [weak self] shouldLock in
             guard let self else { return }
-            _ = self.stopNoSleepHold()
-            _ = self.disablePrivacyShield()
-            if shouldLock {
-                _ = self.lockScreen()
+            // 若到期瞬间已开启新会话，绝不误释放新会话的防休眠或误锁屏。
+            guard self.workSessionManager.currentSnapshot() == nil else { return }
+            let keepPowerHold = self.holdLock.withLock { !self.activePowerHoldOwners.isEmpty }
+            if !keepPowerHold {
+                _ = self.stopNoSleepHold()
+            }
+            let shieldActive = (try? self.passiveSentinelClient.request(SentinelControlRequest(action: .status)))?.status?.privacyShieldActive == true
+            // 安全顺序：若隐私幕帘处于开启态或策略开启了到期锁屏，必须先锁屏并确认成功后再撤幕帘，严禁锁屏失败时暴露桌面。
+            var lockSucceeded = true
+            if shouldLock || shieldActive {
+                lockSucceeded = self.lockScreen().success
+            }
+            if shieldActive && lockSucceeded {
+                // 等待 loginwindow 完成锁屏覆盖后再撤幕帘，避免瞬间露底。
+                usleep(300_000)
+                _ = try? self.passiveSentinelClient.request(SentinelControlRequest(action: .privacyShieldDisable))
             }
         }
 
@@ -292,12 +335,35 @@ public final class MacOSCommandGateway {
     private func stopWorkSession(params: [String: Any]) -> CommandExecutionResult {
         let disableShield = Self.boolParam(params, key: "disable_privacy_shield") ?? true
         workSessionManager.stop()
-        let stopResult = stopNoSleepHold()
+        // 仅清理普通手动开关（若当前正处于 Sentry 离席守护，保留 sentry 持有的防休眠租约）。
+        let remainingOwners: Set<String> = holdLock.withLock {
+            activePowerHoldOwners.remove("manual")
+            return activePowerHoldOwners
+        }
+        let stopResult: CommandExecutionResult
+        if remainingOwners.isEmpty {
+            stopResult = stopNoSleepHold()
+        } else {
+            stopResult = CommandExecutionResult(
+                success: true,
+                message: "工作会话已结束（离席守护防休眠仍保持运行）",
+                data: [
+                    "no_sleep_state": powerController.noSleepAssertionActive ? "active" : "not_running",
+                    "sleep_hold_state": sleepHoldLeaseController.isActive ? "active" : "not_running",
+                ]
+            )
+        }
         var data = stopResult.data ?? [:]
         data["lease_remaining_sec"] = "0"
         if disableShield {
-            let shieldResult = disablePrivacyShield()
-            data["privacy_shield"] = shieldResult.success ? "inactive" : "unavailable"
+            // 先用被动客户端检查：若 Cicada.app 未运行或幕帘未开启，绝不静默冷启动桌面应用。
+            let shieldActive = (try? passiveSentinelClient.request(SentinelControlRequest(action: .status)))?.status?.privacyShieldActive == true
+            if shieldActive {
+                let shieldResult = disablePrivacyShield()
+                data["privacy_shield"] = shieldResult.success ? "inactive" : "unavailable"
+            } else {
+                data["privacy_shield"] = "inactive"
+            }
         }
         return CommandExecutionResult(
             success: stopResult.success,
@@ -313,115 +379,6 @@ public final class MacOSCommandGateway {
 
     private func disablePrivacyShield() -> CommandExecutionResult {
         executeSentinelAction(.privacyShieldDisable)
-    }
-
-    private func startTestRun(params: [String: Any]) -> CommandExecutionResult {
-        guard let rawProfile = Self.stringParam(params, key: "profile"),
-              let profile = HeadlessTestProfile(rawValue: rawProfile)
-        else {
-            return CommandExecutionResult(
-                success: false,
-                message: "test_run_start 需要合法的 params.profile（swiftpm 或 xcodebuild）"
-            )
-        }
-        let policy = localPolicyStore.load()
-        guard policy.isTestProfileAllowed(profile) else {
-            return CommandExecutionResult(
-                success: false,
-                message: "本机策略未开放 \(profile.rawValue) 测试配置，请在 Mac 控制仪开启后重试"
-            )
-        }
-        let filter = Self.stringParam(params, key: "filter")
-        let workspace = Self.stringParam(params, key: "workspace")
-        let profileConfig = policy.profileConfig(for: profile)
-
-        switch headlessTestRunner.start(profile: profile, filter: filter, workspacePath: workspace, profileConfig: profileConfig) {
-        case let .success(snapshot):
-            return CommandExecutionResult(
-                success: true,
-                message: "测试已启动（\(profile.rawValue) · \(snapshot.testSessionId)）",
-                data: Self.testSessionData(snapshot)
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func testRunStatus(params: [String: Any]) -> CommandExecutionResult {
-        guard let sessionId = Self.stringParam(params, key: "test_session_id") else {
-            return CommandExecutionResult(success: false, message: "test_run_status 需要 params.test_session_id")
-        }
-        switch headlessTestRunner.status(sessionId: sessionId) {
-        case let .success(snapshot):
-            return CommandExecutionResult(
-                success: true,
-                message: "测试状态：\(snapshot.state.rawValue)",
-                data: Self.testSessionData(snapshot)
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func testRunLogs(params: [String: Any]) -> CommandExecutionResult {
-        guard let sessionId = Self.stringParam(params, key: "test_session_id") else {
-            return CommandExecutionResult(success: false, message: "test_run_logs 需要 params.test_session_id")
-        }
-        let cursor = max(0, Self.intParam(params, key: "cursor") ?? 0)
-        let limit = min(max(1, Self.intParam(params, key: "limit") ?? 80), 500)
-        switch headlessTestRunner.logs(sessionId: sessionId, cursor: cursor, limit: limit) {
-        case let .success(page):
-            return CommandExecutionResult(
-                success: true,
-                message: "已返回 \(page.lines.count) 行日志",
-                data: [
-                    "test_session_id": page.testSessionId,
-                    "state": page.state.rawValue,
-                    "cursor": String(page.cursor),
-                    "next_cursor": String(page.nextCursor),
-                    "has_more": page.hasMore ? "true" : "false",
-                    "logs": page.lines.joined(separator: "\n"),
-                ]
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private func cancelTestRun(params: [String: Any]) -> CommandExecutionResult {
-        guard let sessionId = Self.stringParam(params, key: "test_session_id") else {
-            return CommandExecutionResult(success: false, message: "test_run_cancel 需要 params.test_session_id")
-        }
-        switch headlessTestRunner.cancel(sessionId: sessionId) {
-        case let .success(snapshot):
-            return CommandExecutionResult(
-                success: true,
-                message: "测试已取消（\(snapshot.testSessionId)）",
-                data: Self.testSessionData(snapshot)
-            )
-        case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
-        }
-    }
-
-    private static func testSessionData(_ snapshot: HeadlessTestSessionSnapshot) -> [String: String] {
-        var data: [String: String] = [
-            "test_session_id": snapshot.testSessionId,
-            "profile": snapshot.profile.rawValue,
-            "state": snapshot.state.rawValue,
-            "started_at_ms": String(snapshot.startedAtMs),
-            "total_log_lines": String(snapshot.totalLogLines),
-        ]
-        if let finishedAtMs = snapshot.finishedAtMs {
-            data["finished_at_ms"] = String(finishedAtMs)
-        }
-        if let exitCode = snapshot.exitCode {
-            data["exit_code"] = String(exitCode)
-        }
-        if let filter = snapshot.filter {
-            data["filter"] = filter
-        }
-        return data
     }
 
     private static func stringParam(_ params: [String: Any], key: String) -> String? {
@@ -453,14 +410,41 @@ public final class MacOSCommandGateway {
         _ action: SentinelControlAction,
         theme: String? = nil
     ) -> CommandExecutionResult {
+        // 停止/查询/解锁/撤幕帘仅在 Cicada.app 已运行时生效，绝不反手冷启动桌面应用。
+        let shouldAutoStart: Bool = (action == .start || action == .privacyShieldEnable)
+        let client = shouldAutoStart ? sentinelControlClient : passiveSentinelClient
         do {
-            let response = try sentinelControlClient.request(SentinelControlRequest(action: action, theme: theme))
+            let response = try client.request(SentinelControlRequest(action: action, theme: theme))
             return CommandExecutionResult(
                 success: response.ok,
                 message: response.message,
                 data: response.status.map(Self.sentinelStatusData)
             )
         } catch {
+            if !shouldAutoStart {
+                switch action {
+                case .stop:
+                    return CommandExecutionResult(success: true, message: "离席守护未在运行")
+                case .status:
+                    return CommandExecutionResult(
+                        success: true,
+                        message: "离席守护未在运行",
+                        data: [
+                            "state": "idle",
+                            "activity_hint": "",
+                            "recording_enabled": "false",
+                            "sleep_hold_active": "false",
+                            "sleep_hold_session_id": "",
+                        ]
+                    )
+                case .unlock:
+                    return CommandExecutionResult(success: true, message: "当前无运行中的离席告警")
+                case .privacyShieldDisable:
+                    return CommandExecutionResult(success: true, message: "隐私幕帘未开启")
+                case .start, .privacyShieldEnable:
+                    break
+                }
+            }
             return CommandExecutionResult(
                 success: false,
                 message: "Sentinel 不可用: \(String(describing: error))"

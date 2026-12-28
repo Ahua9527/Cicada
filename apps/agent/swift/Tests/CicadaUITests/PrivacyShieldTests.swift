@@ -96,6 +96,44 @@ final class PrivacyShieldTests: XCTestCase {
         XCTAssertTrue(escalated)
     }
 
+    func testCancelledUnlockDoesNotIncrementStrikesOrEscalate() async {
+        let model = PrivacyShieldModel(maxFailedUnlocksBeforeEscalation: 2)
+        var escalated = false
+        model.onAuthenticateUnlockOutcome = { .cancelled }
+        model.onEscalateToSystemLock = { escalated = true }
+        model.engage(theme: .flutedGlass)
+
+        for _ in 0..<5 {
+            await model.requestUnlock()
+        }
+        XCTAssertTrue(model.isEngaged)
+        XCTAssertEqual(model.failedUnlockAttempts, 0)
+        XCTAssertNil(model.authErrorMessage)
+        XCTAssertFalse(escalated)
+
+        model.onAuthenticateUnlockOutcome = { .failed("密码错误") }
+        await model.requestUnlock()
+        XCTAssertEqual(model.failedUnlockAttempts, 1)
+        XCTAssertTrue(model.authErrorMessage?.contains("密码错误") == true)
+
+        model.onAuthenticateUnlockOutcome = { .authenticated }
+        await model.requestUnlock()
+        XCTAssertFalse(model.isEngaged)
+        XCTAssertEqual(model.failedUnlockAttempts, 0)
+    }
+
+    func testDisengageStopsWeatherPollingWithoutWipingLiveScene() {
+        let model = PrivacyShieldModel()
+        var stopCount = 0
+        model.onStopWeather = { stopCount += 1 }
+        model.environment = ShieldEnvironment(latitude: 31.2, longitude: 121.5, status: "")
+        model.engage(theme: .rainFog)
+
+        model.disengage()
+        XCTAssertEqual(stopCount, 1)
+        XCTAssertEqual(model.environment.scene, .live)
+    }
+
     func testPassiveTouchIDUnlockAndEscalationHelpers() {
         let model = PrivacyShieldModel(maxFailedUnlocksBeforeEscalation: 2)
         var escalated = false
@@ -148,7 +186,7 @@ final class PrivacyShieldTests: XCTestCase {
         let created = try grantStore.create(
             deviceId: deviceId,
             name: "iPhone 16 Pro",
-            commands: ["status", "privacy_shield_enable", "test_run_start"],
+            commands: ["status", "privacy_shield_enable", "lock"],
             ttlMs: ClientGrantStore.defaultTtlMs
         )
 
@@ -173,9 +211,9 @@ final class PrivacyShieldTests: XCTestCase {
         XCTAssertEqual(model.leaseMinutes, 240)
         XCTAssertEqual(model.formattedLeaseDuration, "04:00")
 
-        model.xcodebuildEnabled = true
+        model.autoLockOnLeaseExpiry = true
         model.persistLocalPolicy()
-        XCTAssertTrue(policyStore.load().xcodebuildEnabled)
+        XCTAssertTrue(policyStore.load().autoLockOnLeaseExpiry)
         XCTAssertEqual(policyStore.load().defaultLeaseMinutes, 240)
 
         let qr = model.pairingQRPayload(deviceId: deviceId, relayURL: "https://relay.cicada.app")
@@ -219,15 +257,18 @@ final class PrivacyShieldTests: XCTestCase {
         let client = UdsDaemonControlClient(socketPath: socketPath, timeoutMs: 1000)
         let model = LocalInstrumentModel(daemonClient: client)
 
+        let expectedStartToast = MacHardwareProfile.current.isDesktop ? "已开启保持常亮防休眠保护" : "已开启防合盖防休眠保护"
+        let expectedStopToast = MacHardwareProfile.current.isDesktop ? "已关闭防休眠保护，恢复系统休眠" : "已关闭防合盖保护，恢复系统休眠"
+
         let started = await model.setLidSleepPreventionAsync(enabled: true)
         XCTAssertTrue(started)
         XCTAssertFalse(model.isTogglingLidSleepPrevention)
-        XCTAssertEqual(model.toastMessage, "已开启防合盖防休眠保护")
+        XCTAssertEqual(model.toastMessage, expectedStartToast)
 
         let stopped = await model.setLidSleepPreventionAsync(enabled: false)
         XCTAssertTrue(stopped)
         XCTAssertFalse(model.isTogglingLidSleepPrevention)
-        XCTAssertEqual(model.toastMessage, "已关闭防合盖保护，恢复系统休眠")
+        XCTAssertEqual(model.toastMessage, expectedStopToast)
 
         let captured = actionLock.withLock { receivedActions }
         XCTAssertEqual(captured, [.powerAssertionStart, .powerAssertionStop])
@@ -269,7 +310,8 @@ final class PrivacyShieldTests: XCTestCase {
         let model = LocalInstrumentModel(daemonClient: UdsDaemonControlClient(socketPath: socketPath, timeoutMs: 1000))
         let laptopOutcome = await model.toggleLidSleepPreventionAsync(enabled: true, requireSleepHold: true)
         XCTAssertEqual(laptopOutcome, .sleepHoldUnavailable("No such file or directory"))
-        XCTAssertTrue(model.nativePowerAssertionActive)
+        // 笔记本要求合盖防休眠但 SleepHold 未就绪时应回滚原生断言，避免控制中心与菜单栏状态矛盾。
+        XCTAssertFalse(model.nativePowerAssertionActive)
 
         let desktopOutcome = await model.toggleLidSleepPreventionAsync(enabled: true, requireSleepHold: false)
         XCTAssertEqual(desktopOutcome, .activated)

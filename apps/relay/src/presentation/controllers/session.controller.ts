@@ -5,7 +5,7 @@
 
 import type { MiddlewareContext } from '../../types';
 import { SESSION_CONSTANTS } from '../../config/constants';
-import { isValidDeviceId } from '@cicada/shared';
+import { isValidDeviceId, normalizeDeviceId } from '@cicada/shared';
 import {
   toDurableObjectRequest,
   toWorkerResponse,
@@ -52,7 +52,38 @@ export class SessionController {
   ): Promise<Response> {
     const { request, env, logger, requestId } = context;
     const url = new URL(request.url);
-    const target = decodeURIComponent(url.pathname.split('/').pop() ?? '');
+
+    // 必须要求真实 WebSocket 升级头，避免普通 HTTP 请求被伪造成升级请求而误烧一次性注册码或踢掉在线设备。
+    const upgradeHeader = request.headers.get('Upgrade') ?? '';
+    if (upgradeHeader.toLowerCase() !== 'websocket') {
+      return Response.json(
+        {
+          ok: false,
+          error: 'WebSocket upgrade is required.',
+          code: 'upgrade_required',
+        },
+        {
+          status: 426,
+          headers: {
+            Upgrade: 'websocket',
+          },
+        }
+      );
+    }
+
+    let target: string;
+    try {
+      target = decodeURIComponent(url.pathname.split('/').pop() ?? '');
+    } catch {
+      return Response.json(
+        {
+          ok: false,
+          error: 'Malformed relay target encoding.',
+          code: 'invalid_relay_connection',
+        },
+        { status: 400 }
+      );
+    }
 
     if (!target) {
       return Response.json(
@@ -90,17 +121,9 @@ export class SessionController {
     }
 
     try {
-      const sessionId = target;
-      const sessionManager = env.CICADA_SESSIONS.get(env.CICADA_SESSIONS.idFromName(sessionId));
-      const headers = new Headers(request.headers);
-      headers.set('X-Session-ID', sessionId);
-      headers.set('Upgrade', 'websocket');
-      headers.set('Connection', 'Upgrade');
-      headers.set('X-Request-ID', requestId);
-
-      const deviceId = request.headers.get('x-device-id');
+      const rawDeviceId = request.headers.get('x-device-id');
       const publicKey = request.headers.get('x-agent-identity-public-key');
-      if (!deviceId || !publicKey) {
+      if (!rawDeviceId || !publicKey) {
         return Response.json(
           {
             ok: false,
@@ -110,6 +133,7 @@ export class SessionController {
           { status: 400 }
         );
       }
+      const deviceId = normalizeDeviceId(rawDeviceId);
       if (!isValidDeviceId(deviceId)) {
         return Response.json(
           {
@@ -120,9 +144,17 @@ export class SessionController {
           { status: 400 }
         );
       }
+
+      const sessionId = target;
+      // 按稳定 deviceId 定位唯一设备房间 DO，避免每次重连随机 live-<uuid> 泄漏大量僵尸房间并确保旧连接被 AGENT_REPLACED 替换。
+      const sessionManager = env.CICADA_SESSIONS.get(env.CICADA_SESSIONS.idFromName(deviceId));
+      const headers = new Headers(request.headers);
+      headers.set('X-Session-ID', sessionId);
+      headers.set('X-Request-ID', requestId);
       headers.set('X-Device-ID', deviceId);
       headers.set('X-Agent-Identity-Public-Key', publicKey);
       for (const [source, targetHeader] of [
+        ['x-device-name', 'X-Device-Name'],
         ['x-agent-registration-timestamp', 'X-Agent-Registration-Timestamp'],
         ['x-agent-registration-nonce', 'X-Agent-Registration-Nonce'],
         ['x-agent-registration-signature', 'X-Agent-Registration-Signature'],

@@ -1,5 +1,5 @@
-import { DEFAULT_LOG_LEVEL, LOG_LEVELS } from './constants';
-import type { CanonicalLogLevel, LogLevel, Logger } from './logger.interface';
+import { DEFAULT_LOG_LEVEL, LOG_LEVELS } from './constants.js';
+import type { CanonicalLogLevel, LogLevel, Logger } from './logger.interface.js';
 
 const SUCCESS_COLOR = '\u001b[32m';
 const RESET_COLOR = '\u001b[0m';

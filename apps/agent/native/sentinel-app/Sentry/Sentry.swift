@@ -58,7 +58,9 @@ final class Sentry: NSObject, ObservableObject {
     private var runtime: SentryMonitorRuntime?
     private var runtimeStartTask: Task<Void, Never>?
 
-    private var initialSpeakerVolume: Float = 0.0
+    private var initialSpeakerVolume: Float?
+    private var initialSpeakerMuted: Bool?
+    private var alarmVolumeModified: Bool = false
 
     private var audioPlayer: AVAudioPlayer?
     private var volumeTimer: Timer?
@@ -72,6 +74,8 @@ final class Sentry: NSObject, ObservableObject {
     private let stopMonitorRuntime: RuntimeStopper
     private let readSystemVolume: () -> Float?
     private let setSystemVolume: (Float) -> Void
+    private let readSystemMuted: () -> Bool?
+    private let setSystemMuted: (Bool) -> Void
 
     var currentStatus: Status { status }
     var hasPostedNotification: Bool { notificationPosted }
@@ -85,7 +89,9 @@ final class Sentry: NSObject, ObservableObject {
         barkRequestSender: @escaping BarkRequestSender = Sentry.defaultBarkRequestSender,
         stopMonitorRuntime: @escaping RuntimeStopper = Sentry.defaultStopMonitorRuntime,
         readSystemVolume: @escaping () -> Float? = AlarmEngine.readSystemVolume,
-        setSystemVolume: @escaping (Float) -> Void = AlarmEngine.setSystemVolume
+        setSystemVolume: @escaping (Float) -> Void = AlarmEngine.setSystemVolume,
+        readSystemMuted: @escaping () -> Bool? = AlarmEngine.readSystemMuted,
+        setSystemMuted: @escaping (Bool) -> Void = AlarmEngine.setSystemMuted
     ) {
         self.configuration = configuration
         self.onAlarmingActivaty = onAlarmingActivaty
@@ -96,6 +102,8 @@ final class Sentry: NSObject, ObservableObject {
         self.stopMonitorRuntime = stopMonitorRuntime
         self.readSystemVolume = readSystemVolume
         self.setSystemVolume = setSystemVolume
+        self.readSystemMuted = readSystemMuted
+        self.setSystemMuted = setSystemMuted
         super.init()
     }
 
@@ -109,8 +117,9 @@ final class Sentry: NSObject, ObservableObject {
         guard status != .idle, status != .stopping else { return }
         status = .stopping
 
-        stopMonitorRuntime(detachRuntimeForStop()) { [weak self] in
-            self?.finishStop()
+        // 强持有 self 直至 finishStop() 完成，防止无屏/合盖 Mac（windowController == nil）在异步停机前释放 Sentry 导致泄漏防休眠锁与 100% 音量。
+        stopMonitorRuntime(detachRuntimeForStop()) {
+            self.finishStop()
         }
     }
 
@@ -119,6 +128,8 @@ final class Sentry: NSObject, ObservableObject {
         status = .running
         clearAlarmState()
         stopAlarm()
+        stopRecording()
+        restoreInitialSpeakerVolume()
 
         let runtime = runtime
         Task {
@@ -138,6 +149,9 @@ final class Sentry: NSObject, ObservableObject {
     private func executeAlarmActions(reason: String) {
         playAlarmSoundIfNeeded()
         sendAlarmNotificationIfNeeded(message: reason)
+        if configuration.sentryRecordingEnabled {
+            startRecording()
+        }
     }
 
     private func playAlarmSound() {
@@ -151,7 +165,9 @@ final class Sentry: NSObject, ObservableObject {
             self.audioPlayer = audioPlayer
             audioPlayer.numberOfLoops = -1 // 无限循环
             audioPlayer.volume = 0.1 // 开始时 10% 音量
-            audioPlayer.currentDevice = "BuiltInSpeakerDevice"
+            if AlarmEngine.hasBuiltInSpeaker(), let speakerUID = AlarmEngine.builtInSpeakerUID() {
+                audioPlayer.currentDevice = speakerUID
+            }
             audioPlayer.play()
 
             startVolumeTimer()
@@ -169,7 +185,8 @@ final class Sentry: NSObject, ObservableObject {
                     timer.invalidate()
                     return
                 }
-                AlarmEngine.setSystemVolume(1)
+                self.alarmVolumeModified = true
+                self.setSystemVolume(1)
 
                 currentStep += 1
                 if currentStep <= 3 { return }
@@ -214,7 +231,12 @@ final class Sentry: NSObject, ObservableObject {
     }
 
     private func makeBarkRequest(message: String) -> URLRequest? {
-        guard var comps = URLComponents(string: configuration.sentryNotificationConfigBark.endpoint) else {
+        let trimmedEndpoint = configuration.sentryNotificationConfigBark.endpoint
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEndpoint.isEmpty,
+              var comps = URLComponents(string: trimmedEndpoint),
+              let host = comps.host, !host.isEmpty
+        else {
             return nil
         }
         // 路径段需 percent-encoding；从允许集去掉 `/`，避免 message 里的斜杠变成额外路径段。
@@ -227,13 +249,16 @@ final class Sentry: NSObject, ObservableObject {
         comps.percentEncodedPath = comps.percentEncodedPath
             + (comps.percentEncodedPath.hasSuffix("/") ? "" : "/")
             + brandSegment + "/" + messageSegment
-        comps.queryItems = [
+        let alarmItems: [URLQueryItem] = [
             .init(name: "level", value: "critical"),
             .init(name: "volume", value: "5"),
             .init(name: "group", value: String(localized: "Cicada - Mac")),
             .init(name: "isArchive", value: "1"),
             .init(name: "call", value: "1"),
         ]
+        let alarmKeys = Set(alarmItems.map(\.name))
+        let preserved = (comps.queryItems ?? []).filter { !alarmKeys.contains($0.name) }
+        comps.queryItems = preserved + alarmItems
         guard let url = comps.url else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -274,10 +299,9 @@ final class Sentry: NSObject, ObservableObject {
         status = .running
         clearAlarmState()
         windowController = makeWindowController(self)
-        if configuration.sentryRecordingEnabled {
-            startRecording()
-        }
-        initialSpeakerVolume = readSystemVolume() ?? 0
+        initialSpeakerVolume = readSystemVolume()
+        initialSpeakerMuted = readSystemMuted()
+        alarmVolumeModified = false
     }
 
     private func startMonitorRuntimeIfNeeded() {
@@ -346,7 +370,15 @@ final class Sentry: NSObject, ObservableObject {
     }
 
     private func restoreInitialSpeakerVolume() {
-        setSystemVolume(initialSpeakerVolume)
+        // 仅当告警确实调高过系统音量时才恢复；未响警报的正常锁屏/解锁绝不触碰用户静音或音量设置。
+        guard alarmVolumeModified else { return }
+        alarmVolumeModified = false
+        if let volume = initialSpeakerVolume {
+            setSystemVolume(volume)
+        }
+        if initialSpeakerMuted == true {
+            setSystemMuted(true)
+        }
     }
 
     private func detachWindowForClosing() -> WindowCloseContext? {

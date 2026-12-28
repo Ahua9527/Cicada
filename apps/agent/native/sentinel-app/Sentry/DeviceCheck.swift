@@ -52,14 +52,16 @@ enum DeviceCheck {
         zeroAddress.sin_len = UInt8(MemoryLayout.size(ofValue: zeroAddress))
         zeroAddress.sin_family = sa_family_t(AF_INET)
 
-        let defaultRouteReachability = withUnsafePointer(to: &zeroAddress) {
+        guard let defaultRouteReachability = withUnsafePointer(to: &zeroAddress, {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { zeroSockAddress in
                 SCNetworkReachabilityCreateWithAddress(nil, zeroSockAddress)
             }
+        }) else {
+            return false
         }
 
         var flags = SCNetworkReachabilityFlags(rawValue: 0)
-        if SCNetworkReachabilityGetFlags(defaultRouteReachability!, &flags) == false {
+        if SCNetworkReachabilityGetFlags(defaultRouteReachability, &flags) == false {
             return false
         }
 
@@ -67,14 +69,24 @@ enum DeviceCheck {
     }
 
     static func isConnectedToPower() -> Bool {
-        if IOPSCopyExternalPowerAdapterDetails() != nil {
+        if IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() != nil {
             return true
         }
 
-        guard let powerInfo = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let powerSources = IOPSCopyPowerSourcesList(powerInfo)?.takeRetainedValue() as? [CFTypeRef]
-        else {
+        guard let powerInfo = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else {
             return false
+        }
+        if let providing = IOPSGetProvidingPowerSourceType(powerInfo)?.takeUnretainedValue() as? String,
+           providing == kIOPSACPowerValue
+        {
+            return true
+        }
+        guard let powerSources = IOPSCopyPowerSourcesList(powerInfo)?.takeRetainedValue() as? [CFTypeRef] else {
+            return false
+        }
+        if powerSources.isEmpty {
+            // 台式 Mac（Mac Studio / Mac mini / iMac）无电池也无 UPS 时始终接入市电。
+            return true
         }
 
         for powerSource in powerSources {

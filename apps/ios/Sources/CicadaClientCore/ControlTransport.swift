@@ -22,6 +22,7 @@ public struct ControlCommandRequest: Equatable, Sendable {
 
 public struct ControlCommandResponse: Codable, Equatable, Sendable {
     public let ok: Bool
+    public let success: Bool?
     public let command: String?
     public let message: String?
     public let code: String?
@@ -30,12 +31,32 @@ public struct ControlCommandResponse: Codable, Equatable, Sendable {
     public let latencyMs: Int?
 
     enum CodingKeys: String, CodingKey {
-        case ok, command, message, code, error, data
+        case ok, success, command, message, code, error, data
         case latencyMs = "latency_ms"
+    }
+
+    private struct ResilientStringValue: Decodable {
+        let stringValue: String?
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.singleValueContainer()
+            if let str = try? c.decode(String.self) {
+                self.stringValue = str
+            } else if let bool = try? c.decode(Bool.self) {
+                self.stringValue = bool ? "true" : "false"
+            } else if let intVal = try? c.decode(Int64.self) {
+                self.stringValue = String(intVal)
+            } else if let doubleVal = try? c.decode(Double.self) {
+                self.stringValue = String(doubleVal)
+            } else {
+                self.stringValue = nil
+            }
+        }
     }
 
     public init(
         ok: Bool,
+        success: Bool? = nil,
         command: String? = nil,
         message: String? = nil,
         code: String? = nil,
@@ -43,7 +64,8 @@ public struct ControlCommandResponse: Codable, Equatable, Sendable {
         data: [String: String]? = nil,
         latencyMs: Int? = nil
     ) {
-        self.ok = ok
+        self.ok = ok && (success ?? true)
+        self.success = success
         self.command = command
         self.message = message
         self.code = code
@@ -51,12 +73,39 @@ public struct ControlCommandResponse: Codable, Equatable, Sendable {
         self.data = data
         self.latencyMs = latencyMs
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawOk = try c.decode(Bool.self, forKey: .ok)
+        let decodedSuccess = try c.decodeIfPresent(Bool.self, forKey: .success)
+        self.ok = rawOk && (decodedSuccess ?? true)
+        self.success = decodedSuccess
+        self.command = try c.decodeIfPresent(String.self, forKey: .command)
+        self.message = try c.decodeIfPresent(String.self, forKey: .message)
+        self.code = try c.decodeIfPresent(String.self, forKey: .code)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs)
+        if let rawDict = try c.decodeIfPresent([String: ResilientStringValue].self, forKey: .data) {
+            var mapped: [String: String] = [:]
+            for (k, v) in rawDict {
+                if let str = v.stringValue {
+                    mapped[k] = str
+                }
+            }
+            self.data = mapped
+        } else {
+            self.data = nil
+        }
+    }
 }
 
 public enum ControlTransportError: Error, Equatable {
     case unauthorizedDevice
+    case commandNotAllowed(String?)
     case noAvailableRoute
     case agentUnavailable
+    case commandTimeout
+    case clockSkew
     case networkFailure(String)
     case invalidResponse
 
@@ -64,10 +113,19 @@ public enum ControlTransportError: Error, Equatable {
         switch self {
         case .unauthorizedDevice:
             return "连接已失效，请重新扫码配对"
+        case let .commandNotAllowed(detail):
+            if let detail, !detail.isEmpty {
+                return "当前授权未开放该操作（\(detail)），请在电脑端重新授权"
+            }
+            return "当前授权未开放该操作，请在电脑端重新授权"
         case .noAvailableRoute:
             return "无法连接，请确认电脑在线"
         case .agentUnavailable:
             return "电脑当前离线，请唤醒后再试"
+        case .commandTimeout:
+            return "电脑响应超时，请确认电脑在线后重试"
+        case .clockSkew:
+            return "手机与电脑时钟偏差过大，请校准系统时间后重试"
         case .networkFailure:
             return "网络连接异常，请稍后重试"
         case .invalidResponse:
@@ -131,7 +189,16 @@ public struct HTTPControlTransport: ControlTransporting {
         let targetURL = endpoint.appendingPathComponent(trimmedPath)
         var request = URLRequest(url: targetURL)
         request.httpMethod = "POST"
-        request.timeoutInterval = 8
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        // LAN 断连应快速失败切换（避免离开 Wi-Fi 后卡死 16s）；Relay 保留 16s 以对齐 15s deadline。
+        switch channel {
+        case .lan:
+            request.timeoutInterval = 4
+        case .vpn:
+            request.timeoutInterval = 8
+        case .relay:
+            request.timeoutInterval = 16
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         var payload: [String: Any] = [
@@ -176,16 +243,40 @@ public struct HTTPControlTransport: ControlTransporting {
             if httpResponse.statusCode == 503 {
                 return .failure(.agentUnavailable)
             }
-            if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+            if httpResponse.statusCode == 504 || httpResponse.statusCode == 408 {
+                return .failure(.commandTimeout)
+            }
+            if httpResponse.statusCode == 401 {
+                if let decodedErr = try? JSONDecoder().decode(ControlCommandResponse.self, from: data),
+                   decodedErr.code == "signature_expired"
+                {
+                    return .failure(.clockSkew)
+                }
+                return .failure(.unauthorizedDevice)
+            }
+            if httpResponse.statusCode == 403 {
+                if let decodedErr = try? JSONDecoder().decode(ControlCommandResponse.self, from: data),
+                   let errCode = decodedErr.code,
+                   errCode == "command_not_allowed" || errCode == "scope_denied" || errCode == "forbidden_command"
+                {
+                    return .failure(.commandNotAllowed(decodedErr.error ?? decodedErr.message))
+                }
                 return .failure(.unauthorizedDevice)
             }
             let decoded = try JSONDecoder().decode(ControlCommandResponse.self, from: data)
             if !decoded.ok && decoded.code == "agent_unavailable" {
                 return .failure(.agentUnavailable)
             }
+            if !decoded.ok && decoded.code == "command_timeout" {
+                return .failure(.commandTimeout)
+            }
             return .success(decoded)
         } catch let error as ControlTransportError {
             return .failure(error)
+        } catch let urlError as URLError where urlError.code == .timedOut {
+            return .failure(.commandTimeout)
+        } catch is DecodingError {
+            return .failure(.invalidResponse)
         } catch {
             return .failure(.networkFailure(error.localizedDescription))
         }
@@ -276,8 +367,8 @@ public final class CicadaControlClient: @unchecked Sendable {
             }
         }
 
-        guard let route = await routeSelector.selectRoute(for: device),
-              let transport = transports[route.channel]
+        guard var route = await routeSelector.selectRoute(for: device),
+              var transport = transports[route.channel]
         else {
             directory.update(deviceId: device.deviceId) { record in
                 record.isOnline = false
@@ -286,67 +377,94 @@ public final class CicadaControlClient: @unchecked Sendable {
             return .failure(.noAvailableRoute)
         }
 
-        let result = await transport.send(command, endpoint: route.endpoint, grant: grant)
+        var result = await transport.send(command, endpoint: route.endpoint, grant: grant)
+        // 若当前缓存或高风险锁定通道突发网络不可达/超时（或 Relay 报离线但局域网可达），失效旧通道并尝试切换一次备用可达通道。
+        let shouldAttemptFailover: Bool
+        switch result {
+        case .failure(.networkFailure), .failure(.commandTimeout), .failure(.invalidResponse):
+            shouldAttemptFailover = true
+        case .failure(.agentUnavailable):
+            shouldAttemptFailover = (route.channel == .relay && (device.lanEndpoint != nil || device.vpnEndpoint != nil))
+        case .failure(.clockSkew):
+            shouldAttemptFailover = false
+        default:
+            shouldAttemptFailover = false
+        }
+        var failoverExhausted = false
+        if shouldAttemptFailover {
+            routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
+            if let fallbackRoute = await routeSelector.selectRoute(for: device, forceReprobe: true),
+               fallbackRoute.endpoint != route.endpoint || fallbackRoute.channel != route.channel,
+               let fallbackTransport = transports[fallbackRoute.channel]
+            {
+                route = fallbackRoute
+                transport = fallbackTransport
+                result = await transport.send(command, endpoint: route.endpoint, grant: grant)
+                if case .failure = result {
+                    failoverExhausted = true
+                }
+            } else {
+                failoverExhausted = true
+            }
+        }
         switch result {
         case let .success(response):
-            directory.update(deviceId: device.deviceId) { record in
-                record.isOnline = true
-                record.authorizationExpired = false
-                record.activeRoute = route.channel
-                record.latencyMs = response.latencyMs ?? route.latencyMs
-                record.lastSeenAt = Date()
-                if let sessionId = response.data?["test_session_id"], !sessionId.isEmpty {
-                    record.activeTestSessionId = sessionId
-                    let state = response.data?["state"]
-                    switch state {
-                    case "passed":
-                        record.testProgressFraction = 1.0
-                    case "failed", "cancelled":
-                        record.testProgressFraction = 0.0
-                    default:
-                        record.testProgressFraction = max(record.testProgressFraction, 0.25)
-                    }
-                }
-                if command.command == "status", let data = response.data {
-                    if let awayRaw = data["away_mode"], let mode = ProtectionVisualMode(rawValue: awayRaw) {
-                        record.protectionMode = mode
-                    }
-                    if let themeRaw = data["shield_theme"], let theme = ShieldMaterialTheme(rawValue: themeRaw) {
-                        record.shieldTheme = theme
-                    }
-                    if let lidRaw = data["lid_guard_active"] {
-                        record.lidCloseGuardEnabled = (lidRaw == "true")
-                    }
-                    if let sentryRaw = data["sentry_state"] {
-                        record.sentryArmed = (sentryRaw == "running" || sentryRaw == "warning")
-                    }
-                    if let remSecRaw = data["lease_remaining_sec"], let remSec = Int(remSecRaw), remSec > 0 {
-                        record.leaseMinutes = max(15, Int(ceil(Double(remSec) / 60.0)))
-                    }
-                    if let activeTestId = data["active_test_session_id"], !activeTestId.isEmpty {
-                        record.activeTestSessionId = activeTestId
-                        let testState = data["active_test_state"]
-                        if testState == "running" || testState == "queued" {
-                            record.testProgressFraction = max(record.testProgressFraction, 0.35)
-                        } else if testState == "passed" {
-                            record.testProgressFraction = 1.0
+            if response.ok && !Task.isCancelled {
+                directory.update(deviceId: device.deviceId) { record in
+                    record.isOnline = true
+                    record.authorizationExpired = false
+                    record.activeRoute = route.channel
+                    record.latencyMs = response.latencyMs ?? route.latencyMs
+                    record.lastSeenAt = Date()
+                    if command.command == "status", let data = response.data {
+                        if let awayRaw = data["away_mode"], let mode = ProtectionVisualMode(rawValue: awayRaw) {
+                            record.protectionMode = mode
+                        }
+                        if let themeRaw = data["shield_theme"], let theme = ShieldMaterialTheme(rawValue: themeRaw) {
+                            record.shieldTheme = theme
+                        }
+                        if let lidRaw = data["lid_guard_active"] {
+                            record.lidCloseGuardEnabled = (lidRaw == "true")
+                        }
+                        if let sentryRaw = data["sentry_state"] {
+                            record.sentryArmed = (sentryRaw == "running" || sentryRaw == "warning")
+                            record.sentryAlarming = (sentryRaw == "warning")
+                        }
+                        if let remSecRaw = data["lease_remaining_sec"], let remSec = Int(remSecRaw) {
+                            record.leaseMinutes = remSec > 0 ? max(1, Int(ceil(Double(remSec) / 60.0))) : 0
                         }
                     }
                 }
             }
             return .success(ControlExecutionOutput(response: response, route: route))
         case let .failure(error):
-            if error == .unauthorizedDevice {
+            switch error {
+            case .unauthorizedDevice:
                 directory.update(deviceId: device.deviceId) { record in
                     record.isOnline = false
                     record.authorizationExpired = true
                     record.latencyMs = nil
                 }
-            } else if error == .agentUnavailable || error == .noAvailableRoute {
+            case .commandNotAllowed:
+                // 仅单个指令缺少权限，设备本身在线且授权仍有效，绝不能误标为授权失效或离线。
+                directory.update(deviceId: device.deviceId) { record in
+                    record.isOnline = true
+                    record.authorizationExpired = false
+                }
+            case .agentUnavailable, .noAvailableRoute:
                 directory.update(deviceId: device.deviceId) { record in
                     record.isOnline = false
                     record.latencyMs = nil
                 }
+            case .networkFailure, .commandTimeout:
+                if failoverExhausted {
+                    directory.update(deviceId: device.deviceId) { record in
+                        record.isOnline = false
+                        record.latencyMs = nil
+                    }
+                }
+            case .clockSkew, .invalidResponse:
+                break
             }
             return .failure(error)
         }

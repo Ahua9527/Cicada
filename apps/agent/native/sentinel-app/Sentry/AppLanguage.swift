@@ -118,9 +118,9 @@ struct AppLanguageStore {
 private func presentRestartAlert(message: String, onConfirmRestart: () -> Void) {
     let alert = NSAlert()
     alert.messageText = NSLocalizedString("Need Restart", comment: "")
-    alert.alertStyle = .critical
+    alert.alertStyle = .informational
     alert.informativeText = message
-    alert.addButton(withTitle: NSLocalizedString("Exit", comment: ""))
+    alert.addButton(withTitle: NSLocalizedString("Restart Now", comment: ""))
     alert.addButton(withTitle: NSLocalizedString("Later", comment: ""))
     if alert.runModal() == .alertFirstButtonReturn {
         onConfirmRestart()
@@ -128,18 +128,33 @@ private func presentRestartAlert(message: String, onConfirmRestart: () -> Void) 
 }
 
 private func restartApplication() {
-    guard let appPath = Bundle.main.executablePath else {
+    let bundlePath = Bundle.main.bundlePath
+    let currentPid = String(getpid())
+    let helper = Process()
+    helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+    // 轮询等待旧进程完全退出并释放单实例锁后再拉起新实例，避免固定 sleep 0.6 与 IPC 优雅关闭竞态导致新进程自退。
+    if bundlePath.hasSuffix(".app") {
+        helper.arguments = [
+            "-c",
+            "pid=$1; app=$2; i=0; while kill -0 \"$pid\" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; /usr/bin/open -n \"$app\"",
+            "_",
+            currentPid,
+            bundlePath,
+        ]
+    } else if let execPath = Bundle.main.executablePath {
+        helper.arguments = [
+            "-c",
+            "pid=$1; bin=$2; i=0; while kill -0 \"$pid\" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; \"$bin\" >/dev/null 2>&1 &",
+            "_",
+            currentPid,
+            execPath,
+        ]
+    } else {
         NSApp.terminate(nil)
         return
     }
+    try? helper.run()
     NSApp.terminate(nil)
-
-    DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: appPath)
-        try? process.run()
-        exit(0)
-    }
 }
 
 private extension Bundle {

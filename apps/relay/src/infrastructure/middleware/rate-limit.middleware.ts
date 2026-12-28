@@ -51,9 +51,9 @@ export function rateLimitMiddleware(options: RateLimitOptions): Middleware {
     const key = keyGenerator ? keyGenerator(context) : getClientIdentifier(context);
     const now = Date.now();
 
-    // 当前 key 始终惰性过期，避免旧窗口错误限流。
+    // 当前 key 始终惰性过期，避免旧窗口错误限流（now === resetTime 时视为已过期，防止 Retry-After: 0）。
     const existing = requests.get(key);
-    if (existing && now > existing.resetTime) {
+    if (existing && now >= existing.resetTime) {
       requests.delete(key);
     }
 
@@ -70,13 +70,14 @@ export function rateLimitMiddleware(options: RateLimitOptions): Middleware {
     const current = requests.get(key);
     if (current) {
       if (current.count >= maxRequests) {
-        const resetIn = Math.ceil((current.resetTime - now) / 1000);
+        const resetIn = Math.max(1, Math.ceil((current.resetTime - now) / 1000));
         return {
           continue: false,
           response: Response.json(
             {
               ok: false,
-              error: '请求频率超限',
+              code: 'rate_limit_exceeded',
+              error: 'Rate limit exceeded',
               details: {
                 limit: maxRequests,
                 windowMs,

@@ -3,35 +3,40 @@
  *
  * Implements JSON-RPC 2.0 MCP endpoints over `POST /mcp`:
  * - `initialize`, `notifications/initialized`, `ping`
- * - `tools/list` (10 fixed capability-scoped tools)
+ * - `tools/list` (6 fixed capability-scoped tools)
  * - `tools/call` (strict per-device authorization, mandatory `device_id`, zero arbitrary shell, fail-fast offline)
  */
 
 import {
-  HEADLESS_TEST_PROFILES,
   MCP_TOOL_NAMES,
   PRIVACY_SHIELD_THEMES,
   isValidDeviceId,
-  type HeadlessTestProfile,
+  normalizeDeviceId,
   type McpToolName,
   type PrivacyShieldTheme,
 } from '@cicada/shared';
 import { API_CONSTANTS } from '../../config/constants';
+import { PUBLIC_CONTROL_ERROR_HEADER } from '../public-error-response';
+
+export interface McpToolAnnotations {
+  title: string;
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
 
 export interface McpToolDefinition {
   name: McpToolName;
   description: string;
-  requiredScope:
-    | 'read:status'
-    | 'control:work_session'
-    | 'control:privacy_shield'
-    | 'run:tests'
-    | 'read:test_logs';
+  requiredScope: 'read:status' | 'control:work_session' | 'control:privacy_shield';
+  annotations: McpToolAnnotations;
   inputSchema: Record<string, unknown>;
 }
 
 export interface AuthorizedDeviceEntry {
   device_id: string;
+  display_name?: string;
   connected: boolean;
   last_seen: number;
   grant_id: string;
@@ -73,6 +78,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'device.list',
     description: '列出当前令牌已授权的 Mac 设备及其在线状态（只返回已显式授权的设备）',
     requiredScope: 'read:status',
+    annotations: {
+      title: 'List Authorized Devices',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {},
@@ -83,6 +95,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'device.status',
     description: '查询指定 Mac 设备的实时状态、电量与运行信息',
     requiredScope: 'read:status',
+    annotations: {
+      title: 'Get Device Status',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['device_id'],
@@ -96,6 +115,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'work_session.start',
     description: '为指定 Mac 开启防休眠工作会话（可附带隐私幕帘与租约时长）',
     requiredScope: 'control:work_session',
+    annotations: {
+      title: 'Start Work Session',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['device_id'],
@@ -112,6 +138,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'work_session.stop',
     description: '结束指定 Mac 的防休眠工作会话（可选同步关闭隐私幕帘）',
     requiredScope: 'control:work_session',
+    annotations: {
+      title: 'Stop Work Session',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['device_id'],
@@ -126,6 +159,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'privacy_shield.enable',
     description: '开启指定 Mac 的视觉隐私幕帘（保持 WindowServer 活跃以继续运行 GUI 测试）',
     requiredScope: 'control:privacy_shield',
+    annotations: {
+      title: 'Enable Privacy Shield',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['device_id'],
@@ -140,71 +180,18 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'privacy_shield.disable',
     description: '关闭指定 Mac 的视觉隐私幕帘',
     requiredScope: 'control:privacy_shield',
+    annotations: {
+      title: 'Disable Privacy Shield',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['device_id'],
       properties: {
         device_id: { type: 'string' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'test_run.start',
-    description: '在指定 Mac 上以固定白名单配置（swiftpm / xcodebuild）异步启动 Headless Test',
-    requiredScope: 'run:tests',
-    inputSchema: {
-      type: 'object',
-      required: ['device_id', 'profile'],
-      properties: {
-        device_id: { type: 'string' },
-        profile: { type: 'string', enum: [...HEADLESS_TEST_PROFILES] },
-        filter: { type: 'string', maxLength: 160 },
-        workspace: { type: 'string', maxLength: 512 },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'test_run.status',
-    description: '查询指定 Mac 上 Headless Test 会话的执行状态与退出码',
-    requiredScope: 'read:test_logs',
-    inputSchema: {
-      type: 'object',
-      required: ['device_id', 'test_session_id'],
-      properties: {
-        device_id: { type: 'string' },
-        test_session_id: { type: 'string' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'test_run.logs',
-    description: '按增量游标分页拉取指定 Mac 上 Headless Test 会话的输出日志',
-    requiredScope: 'read:test_logs',
-    inputSchema: {
-      type: 'object',
-      required: ['device_id', 'test_session_id'],
-      properties: {
-        device_id: { type: 'string' },
-        test_session_id: { type: 'string' },
-        cursor: { type: 'integer', minimum: 0 },
-        limit: { type: 'integer', minimum: 1, maximum: 500 },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'test_run.cancel',
-    description: '取消指定 Mac 上正在运行的 Headless Test 会话',
-    requiredScope: 'run:tests',
-    inputSchema: {
-      type: 'object',
-      required: ['device_id', 'test_session_id'],
-      properties: {
-        device_id: { type: 'string' },
-        test_session_id: { type: 'string' },
       },
       additionalProperties: false,
     },
@@ -217,13 +204,7 @@ const TOOL_TO_COMMAND: Readonly<Record<Exclude<McpToolName, 'device.list'>, stri
   'work_session.stop': 'work_session_stop',
   'privacy_shield.enable': 'privacy_shield_enable',
   'privacy_shield.disable': 'privacy_shield_disable',
-  'test_run.start': 'test_run_start',
-  'test_run.status': 'test_run_status',
-  'test_run.logs': 'test_run_logs',
-  'test_run.cancel': 'test_run_cancel',
 };
-
-const VALID_FILTER_PATTERN = /^[A-Za-z0-9_./:-]{1,160}$/;
 
 function jsonRpcResult(id: string | number | null, result: unknown, status = 200): Response {
   return Response.json(
@@ -247,8 +228,18 @@ function jsonRpcError(
   code: number,
   message: string,
   status = 400,
-  data?: Record<string, unknown>
+  data?: Record<string, unknown>,
+  extraHeaders?: Record<string, string>
 ): Response {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
+    ...(extraHeaders ?? {}),
+  };
+  if (status === 503 || status === 504) {
+    // 保留 JSON-RPC 2.0 错误封包，避免被外层 REST 5xx 净化中间件改写成非 MCP 响应。
+    headers[PUBLIC_CONTROL_ERROR_HEADER] = '1';
+  }
   return Response.json(
     {
       jsonrpc: '2.0',
@@ -261,10 +252,7 @@ function jsonRpcError(
     },
     {
       status,
-      headers: {
-        'Content-Type': 'application/json',
-        'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
-      },
+      headers,
     }
   );
 }
@@ -287,8 +275,25 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function extractBearerHeader(request: Request): string | undefined {
-  const auth = request.headers.get('Authorization') ?? request.headers.get('authorization') ?? '';
-  return /^Bearer\s+cicada_tk_[A-Za-z0-9_-]+$/.test(auth) ? auth : undefined;
+  const auth = (request.headers.get('Authorization') ?? request.headers.get('authorization') ?? '').trim();
+  const match = /^bearer\s+(cicada_tk_[A-Za-z0-9_-]+)$/i.exec(auth);
+  return match ? `Bearer ${match[1]}` : undefined;
+}
+
+const TOOL_NAME_ALIASES: Record<string, McpToolName> = {
+  device_list: 'device.list',
+  device_status: 'device.status',
+  work_session_start: 'work_session.start',
+  work_session_stop: 'work_session.stop',
+  privacy_shield_enable: 'privacy_shield.enable',
+  privacy_shield_disable: 'privacy_shield.disable',
+};
+
+function normalizeToolName(raw: string): McpToolName | null {
+  if ((MCP_TOOL_NAMES as readonly string[]).includes(raw)) {
+    return raw as McpToolName;
+  }
+  return TOOL_NAME_ALIASES[raw] ?? null;
 }
 
 export async function handleMcpJsonRpcRequest(
@@ -307,10 +312,31 @@ export async function handleMcpJsonRpcRequest(
     return jsonRpcError(null, -32600, 'Invalid Request: expected JSON-RPC object.', 400);
   }
 
-  const rpc = raw as JsonRpcRequest;
+  const rpc = raw as JsonRpcRequest & { result?: unknown; error?: unknown };
   const id = typeof rpc.id === 'string' || typeof rpc.id === 'number' ? rpc.id : null;
-  if (rpc.jsonrpc !== '2.0' || typeof rpc.method !== 'string') {
+  if (rpc.jsonrpc !== '2.0') {
+    return jsonRpcError(id, -32600, 'Invalid Request: jsonrpc="2.0" is required.', 400);
+  }
+
+  // Streamable HTTP MCP 2025-03-26: client JSON-RPC responses (result/error without method)
+  // and notifications (without id) are acknowledged with 202 Accepted.
+  if (typeof rpc.method !== 'string') {
+    if ('result' in rpc || 'error' in rpc) {
+      return new Response(null, {
+        status: 202,
+        headers: { 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION },
+      });
+    }
     return jsonRpcError(id, -32600, 'Invalid Request: jsonrpc="2.0" and string method are required.', 400);
+  }
+
+  if (rpc.method.startsWith('notifications/') || rpc.id === undefined) {
+    if (rpc.method.startsWith('notifications/')) {
+      return new Response(null, {
+        status: 202,
+        headers: { 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION },
+      });
+    }
   }
 
   switch (rpc.method) {
@@ -328,20 +354,15 @@ export async function handleMcpJsonRpcRequest(
         },
       });
 
-    case 'notifications/initialized':
-      return new Response(null, {
-        status: 202,
-        headers: { 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION },
-      });
-
     case 'ping':
       return jsonRpcResult(id, {});
 
     case 'tools/list':
       return jsonRpcResult(id, {
-        tools: MCP_TOOL_DEFINITIONS.map(({ name, description, inputSchema }) => ({
+        tools: MCP_TOOL_DEFINITIONS.map(({ name, description, annotations, inputSchema }) => ({
           name,
           description,
+          annotations,
           inputSchema,
         })),
       });
@@ -350,7 +371,9 @@ export async function handleMcpJsonRpcRequest(
       return handleToolsCall(id, rpc.params, request, requestId, bridge);
 
     default:
-      return jsonRpcError(id, -32601, `Method not found: ${rpc.method}`, 404);
+      // Streamable HTTP MCP: unknown JSON-RPC methods return HTTP 200 with -32601
+      // (HTTP 404 is reserved for expired MCP sessions).
+      return jsonRpcError(id, -32601, `Method not found: ${rpc.method}`, 200);
   }
 }
 
@@ -368,30 +391,64 @@ async function handleToolsCall(
       -32001,
       'Unauthorized: valid Bearer cicada_tk_* capability token is required.',
       401,
-      { code: 'invalid_token' }
+      { code: 'invalid_token' },
+      { 'WWW-Authenticate': 'Bearer realm="cicada-mcp"' }
     );
   }
 
   if (!isPlainObject(params) || typeof params.name !== 'string') {
-    return jsonRpcError(id, -32602, 'Invalid params: tool name is required.', 400);
+    return jsonRpcError(id, -32602, 'Invalid params: tool name is required.', 200);
   }
 
-  const toolName = params.name as McpToolName;
-  if (!(MCP_TOOL_NAMES as readonly string[]).includes(toolName)) {
+  const toolName = normalizeToolName(params.name);
+  if (!toolName) {
     return jsonRpcError(
       id,
       -32602,
       `Unknown or disallowed MCP tool: ${params.name}`,
-      400,
+      200,
       { code: 'tool_not_allowed' }
     );
   }
 
+  if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
+    return jsonRpcError(
+      id,
+      -32602,
+      'Invalid params: arguments must be a JSON object when provided.',
+      200,
+      { code: 'invalid_arguments' }
+    );
+  }
   const args = isPlainObject(params.arguments) ? params.arguments : {};
 
   if (toolName === 'device.list') {
+    const extraKeys = Object.keys(args);
+    if (extraKeys.length > 0) {
+      return jsonRpcError(
+        id,
+        -32602,
+        `Invalid params: device.list does not accept arguments (unexpected: ${extraKeys.join(', ')}).`,
+        200,
+        { code: 'unexpected_argument' }
+      );
+    }
     const listed = await bridge.listAuthorizedDevices(authHeader);
     if (!listed.ok) {
+      if (listed.status === 401 || listed.status === 403) {
+        return jsonRpcResult(
+          id,
+          mcpToolResult(
+            {
+              ok: false,
+              tool: 'device.list',
+              code: listed.code,
+              error: listed.error,
+            },
+            true
+          )
+        );
+      }
       return jsonRpcError(id, -32002, listed.error, listed.status, { code: listed.code });
     }
     return jsonRpcResult(
@@ -408,20 +465,20 @@ async function handleToolsCall(
     );
   }
 
-  const deviceId = typeof args.device_id === 'string' ? args.device_id.trim() : '';
+  const deviceId = typeof args.device_id === 'string' ? normalizeDeviceId(args.device_id) : '';
   if (!deviceId || !isValidDeviceId(deviceId)) {
     return jsonRpcError(
       id,
       -32602,
       'Invalid params: every device tool requires an explicit valid device_id (MAC_<32 hex>).',
-      400,
+      200,
       { code: 'invalid_device_id' }
     );
   }
 
   const validation = validateToolArguments(toolName, args);
   if (!validation.ok) {
-    return jsonRpcError(id, -32602, validation.error, 400, { code: validation.code });
+    return jsonRpcError(id, -32602, validation.error, 200, { code: validation.code });
   }
 
   const command = TOOL_TO_COMMAND[toolName];
@@ -432,8 +489,23 @@ async function handleToolsCall(
     ...(validation.commandParams ? { params: validation.commandParams } : {}),
   });
 
-  const ok = dispatchResult.status >= 200 && dispatchResult.status < 300 && dispatchResult.body.ok === true;
+  const ok =
+    dispatchResult.status >= 200 &&
+    dispatchResult.status < 300 &&
+    dispatchResult.body.ok === true &&
+    dispatchResult.body.success !== false;
   if (!ok) {
+    const errCode =
+      typeof dispatchResult.body.code === 'string' ? dispatchResult.body.code : 'dispatch_failed';
+    const errMsg =
+      typeof dispatchResult.body.error === 'string'
+        ? dispatchResult.body.error
+        : typeof dispatchResult.body.message === 'string'
+          ? dispatchResult.body.message
+          : 'Device command failed.';
+    if (dispatchResult.status === 503 && errCode === 'registry_unavailable') {
+      return jsonRpcError(id, -32002, errMsg, 503, { code: errCode });
+    }
     return jsonRpcResult(
       id,
       mcpToolResult(
@@ -442,13 +514,8 @@ async function handleToolsCall(
           device_id: deviceId,
           tool: toolName,
           command,
-          code: typeof dispatchResult.body.code === 'string' ? dispatchResult.body.code : 'dispatch_failed',
-          error:
-            typeof dispatchResult.body.error === 'string'
-              ? dispatchResult.body.error
-              : typeof dispatchResult.body.message === 'string'
-                ? dispatchResult.body.message
-                : 'Device command failed.',
+          code: errCode,
+          error: errMsg,
         },
         true
       )
@@ -472,12 +539,29 @@ async function handleToolsCall(
   );
 }
 
+const ALLOWED_TOOL_ARGUMENT_KEYS: Record<Exclude<McpToolName, 'device.list'>, readonly string[]> = {
+  'device.status': ['device_id'],
+  'privacy_shield.disable': ['device_id'],
+  'work_session.start': ['device_id', 'lease_minutes', 'privacy_shield', 'theme'],
+  'work_session.stop': ['device_id', 'disable_privacy_shield'],
+  'privacy_shield.enable': ['device_id', 'theme'],
+};
+
 function validateToolArguments(
   toolName: Exclude<McpToolName, 'device.list'>,
   args: Record<string, unknown>
 ):
   | { ok: true; commandParams?: Record<string, unknown> }
   | { ok: false; code: string; error: string } {
+  const allowedKeys = ALLOWED_TOOL_ARGUMENT_KEYS[toolName];
+  const unexpectedKeys = Object.keys(args).filter(key => !allowedKeys.includes(key));
+  if (unexpectedKeys.length > 0) {
+    return {
+      ok: false,
+      code: 'unexpected_argument',
+      error: `Unexpected argument(s) for ${toolName}: ${unexpectedKeys.join(', ')}. Allowed: ${allowedKeys.join(', ')}.`,
+    };
+  }
   switch (toolName) {
     case 'device.status':
     case 'privacy_shield.disable':
@@ -551,65 +635,6 @@ function validateToolArguments(
           };
         }
         commandParams.theme = args.theme;
-      }
-      return { ok: true, commandParams };
-    }
-
-    case 'test_run.start': {
-      const profile = typeof args.profile === 'string' ? args.profile.trim() : '';
-      if (!(HEADLESS_TEST_PROFILES as readonly string[]).includes(profile as HeadlessTestProfile)) {
-        return {
-          ok: false,
-          code: 'invalid_test_profile',
-          error: `profile must be one of the fixed profiles: ${HEADLESS_TEST_PROFILES.join(', ')}.`,
-        };
-      }
-      const commandParams: Record<string, unknown> = { profile };
-      if (args.filter !== undefined) {
-        if (typeof args.filter !== 'string' || !VALID_FILTER_PATTERN.test(args.filter.trim())) {
-          return {
-            ok: false,
-            code: 'invalid_test_filter',
-            error: 'filter contains disallowed characters (only A-Z a-z 0-9 . _ / - : are permitted).',
-          };
-        }
-        commandParams.filter = args.filter.trim();
-      }
-      if (args.workspace !== undefined) {
-        if (typeof args.workspace !== 'string' || args.workspace.trim().length === 0 || args.workspace.length > 512) {
-          return { ok: false, code: 'invalid_workspace', error: 'workspace must be a non-empty path string.' };
-        }
-        commandParams.workspace = args.workspace.trim();
-      }
-      return { ok: true, commandParams };
-    }
-
-    case 'test_run.status':
-    case 'test_run.cancel': {
-      const sessionId = typeof args.test_session_id === 'string' ? args.test_session_id.trim() : '';
-      if (!sessionId) {
-        return { ok: false, code: 'missing_test_session_id', error: 'test_session_id is required.' };
-      }
-      return { ok: true, commandParams: { test_session_id: sessionId } };
-    }
-
-    case 'test_run.logs': {
-      const sessionId = typeof args.test_session_id === 'string' ? args.test_session_id.trim() : '';
-      if (!sessionId) {
-        return { ok: false, code: 'missing_test_session_id', error: 'test_session_id is required.' };
-      }
-      const commandParams: Record<string, unknown> = { test_session_id: sessionId };
-      if (args.cursor !== undefined) {
-        if (typeof args.cursor !== 'number' || !Number.isInteger(args.cursor) || args.cursor < 0) {
-          return { ok: false, code: 'invalid_cursor', error: 'cursor must be a non-negative integer.' };
-        }
-        commandParams.cursor = args.cursor;
-      }
-      if (args.limit !== undefined) {
-        if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 500) {
-          return { ok: false, code: 'invalid_limit', error: 'limit must be an integer between 1 and 500.' };
-        }
-        commandParams.limit = args.limit;
       }
       return { ok: true, commandParams };
     }

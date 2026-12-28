@@ -1,5 +1,5 @@
-export * from './error-code.enum';
-export * from './error-severity.enum';
-export * from './cicada-error';
-export * from './result';
+export * from './error-code.enum.js';
+export * from './error-severity.enum.js';
+export * from './cicada-error.js';
+export * from './result.js';
 

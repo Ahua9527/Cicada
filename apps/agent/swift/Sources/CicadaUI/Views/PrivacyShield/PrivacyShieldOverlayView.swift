@@ -12,16 +12,28 @@ public struct PrivacyShieldOverlayView: View {
     @State private var peekFraction: CGFloat = 0
     @State private var loupeNormPoint: CGPoint?
     @State private var recondenseNonce: Int = 0
-    @State private var isUnlocking: Bool = false
     @State private var passiveTouchIDArmed: Bool = false
+    @State private var supportsBiometry: Bool = Self.detectBiometrySupport()
+    @State private var clockScheduleAnchor: Date = Self.alignedMinuteStart()
 
     public init(model: PrivacyShieldModel, enablePassiveTouchID: Bool = false) {
         self.model = model
         self.enablePassiveTouchID = enablePassiveTouchID
     }
 
+    private static func alignedMinuteStart(from date: Date = Date()) -> Date {
+        let minuteFloor = floor(date.timeIntervalSinceReferenceDate / 60.0) * 60.0
+        return Date(timeIntervalSinceReferenceDate: minuteFloor)
+    }
+
+    private static func detectBiometrySupport() -> Bool {
+        let context = LAContext()
+        var error: NSError?
+        return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+    }
+
     public var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { timeline in
+        TimelineView(.periodic(from: clockScheduleAnchor, by: 60)) { timeline in
             let atmosphere = CircadianAtmosphere.compute(date: timeline.date, slotOverride: model.solarSlot, environment: model.environment)
             let isDark = atmosphere.isDark
 
@@ -43,6 +55,8 @@ public struct PrivacyShieldOverlayView: View {
                             .font(.system(size: 82, weight: .light))
                             .monospacedDigit()
                             .tracking(-2.4)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
                             .foregroundStyle(isDark ? Color(white: 0.98) : Color(red: 0.07, green: 0.08, blue: 0.10))
                             .shadow(
                                 color: isDark ? .black.opacity(0.42) : .white.opacity(0.88),
@@ -128,18 +142,16 @@ public struct PrivacyShieldOverlayView: View {
         VStack {
             Spacer()
             Button {
-                guard !isUnlocking else { return }
-                isUnlocking = true
+                guard !model.isUnlocking else { return }
                 Task {
                     await model.requestUnlock()
-                    isUnlocking = false
                 }
             } label: {
                 HStack(spacing: 10) {
                     if enablePassiveTouchID {
                         EmbeddedPassiveTouchIDView(
                             isEnabled: model.isEngaged,
-                            isPaused: isUnlocking,
+                            isPaused: model.isUnlocking,
                             onArmedChanged: { armed in
                                 passiveTouchIDArmed = armed
                             },
@@ -158,7 +170,7 @@ public struct PrivacyShieldOverlayView: View {
                         .opacity(passiveTouchIDArmed ? 1 : 0)
                     }
                     if !passiveTouchIDArmed {
-                        Image(systemName: "touchid")
+                        Image(systemName: supportsBiometry ? "touchid" : "lock.open.fill")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
                     }
@@ -196,6 +208,16 @@ public struct PrivacyShieldOverlayView: View {
                     .padding(.bottom, 76)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
             }
+
+            Button("") {
+                withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.32, dampingFraction: 0.88)) {
+                    model.isThemeHubOpen = false
+                }
+            }
+            .keyboardShortcut(.cancelAction)
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
         }
 
         // ========== LAYER 5：左右下角极简纯图标液态玻璃圆钮（零文字，无 4 框框） ==========
@@ -212,13 +234,16 @@ public struct PrivacyShieldOverlayView: View {
     }
 
     private var unlockCapsuleText: String {
-        if isUnlocking {
+        if model.isUnlocking {
             return "正在验证…"
         }
         if passiveTouchIDArmed {
             return "轻触指纹解锁，或点此输密码"
         }
-        return "验证身份以解除幕帘"
+        if supportsBiometry {
+            return model.activeTheme.unlockPrompt
+        }
+        return "点击验证系统密码解除幕帘"
     }
 
     // MARK: - Bottom Corner Icon-Only Liquid Glass Orbs (42×42)
@@ -303,15 +328,24 @@ public struct PrivacyShieldOverlayView: View {
     // MARK: - Helpers
 
     private func formattedClock(from date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        date.formatted(date: .omitted, time: .shortened)
     }
 
     private func statusCaption(atmosphere: CircadianAtmosphere, date: Date) -> String {
         if let weather = model.environment.currentWeather(at: date) {
             let temp = String(format: "%.0f°C", weather.celsius)
-            let cond = weather.kind == .dry ? "晴好" : weather.kind.rawValue
+            let cond: String
+            if weather.kind == .dry {
+                if weather.clouds >= 0.75 {
+                    cond = "阴天"
+                } else if weather.clouds >= 0.35 {
+                    cond = "多云"
+                } else {
+                    cond = atmosphere.isDark ? "晴夜" : "晴朗"
+                }
+            } else {
+                cond = weather.kind.rawValue
+            }
             return "\(model.activeTheme.displayName) · \(cond) \(temp)"
         }
         switch model.activeTheme {
@@ -320,7 +354,7 @@ public struct PrivacyShieldOverlayView: View {
         case .flutedGlass:
             return "长虹玻璃 · 屏幕防窥中"
         case .rainFog:
-            return model.wipePoints.isEmpty ? "擦雾雨窗 · 雨雾微光" : "即将自动恢复水雾"
+            return model.wipePoints.isEmpty ? "擦雾雨窗 · 屏幕防窥中" : "水雾正在自动恢复"
         }
     }
 
@@ -368,6 +402,7 @@ struct PrivacyShieldSurface: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
+                // 不透明渐变底色在 Metal 首帧到达前即完全遮蔽桌面，配合远程桌面窗口隔离无闪屏漏底。
                 LinearGradient(
                     colors: isDark
                         ? [Color(red: 0.10, green: 0.15, blue: 0.24), Color(red: 0.23, green: 0.30, blue: 0.38)]
@@ -375,12 +410,20 @@ struct PrivacyShieldSurface: View {
                     startPoint: .top, endPoint: .bottom
                 )
 
+                Rectangle()
+                    .fill(
+                        isDark
+                            ? Color(red: 0.05, green: 0.07, blue: 0.11).opacity(0.42)
+                            : Color(white: 0.96).opacity(0.40)
+                    )
+                    .allowsHitTesting(false)
+
                 MetalPrivacyShieldView(
                     activeTheme: model.activeTheme,
                     solarSlot: model.solarSlot,
-                    peekFraction: peekFraction,
+                    peekFraction: 0,
                     cursorPoint: cursorNormPoint,
-                    loupePoint: loupeNormPoint,
+                    loupePoint: nil,
                     environment: model.environment,
                     reduceMotion: reduceMotion,
                     wipeSegment: wipeSegment,
@@ -389,7 +432,7 @@ struct PrivacyShieldSurface: View {
                 .frame(width: geo.size.width, height: geo.size.height)
                 .allowsHitTesting(false)
 
-                // 全屏物理交互热区（避开底部 88pt 图标圆钮与 Touch ID 胶囊）
+                // 全屏物理交互热区（避开底部 88pt 图标圆钮与 Touch ID 胶囊，保留丝绸/雨窗触感但不暴露真实桌面）
                 if model.inputMode.allowsLocalControls && !model.isThemeHubOpen {
                     Color.clear
                         .contentShape(Rectangle())
@@ -412,15 +455,7 @@ struct PrivacyShieldSurface: View {
                                     let ny = max(0, min(1, value.location.y / h))
                                     cursorNormPoint = CGPoint(x: nx, y: ny)
 
-                                    switch model.activeTheme {
-                                    case .sheerSilk:
-                                        let dist = abs(value.translation.width)
-                                        if dist > 6 {
-                                            peekFraction = min(0.40, max(0.03, dist / (w * 0.5)))
-                                        }
-                                    case .flutedGlass:
-                                        loupeNormPoint = CGPoint(x: nx, y: ny)
-                                    case .rainFog:
+                                    if model.activeTheme == .rainFog {
                                         let curr = CGPoint(x: nx, y: ny)
                                         let prev = lastWipeNormPoint ?? curr
                                         lastWipeNormPoint = curr
@@ -430,14 +465,7 @@ struct PrivacyShieldSurface: View {
                                     }
                                 }
                                 .onEnded { _ in
-                                    switch model.activeTheme {
-                                    case .sheerSilk:
-                                        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.58, dampingFraction: 0.80)) {
-                                            peekFraction = 0
-                                        }
-                                    case .flutedGlass:
-                                        loupeNormPoint = nil
-                                    case .rainFog:
+                                    if model.activeTheme == .rainFog {
                                         lastWipeNormPoint = nil
                                     }
                                 }

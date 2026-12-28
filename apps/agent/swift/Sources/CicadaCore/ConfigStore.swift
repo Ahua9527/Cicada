@@ -1,4 +1,31 @@
+import Darwin
 import Foundation
+
+/// POSIX 原子落盘助手：写入同目录唯一临时文件并设 0600 权限，再以 `rename(2)` 原子替换目标文件，
+/// 彻底消除 `removeItem + moveItem` 期间的 ENOENT 真空窗口与固定 `.tmp` 并发覆写竞争。
+public enum AtomicFileWriter {
+    public static func writePrivate(_ data: Data, to path: String, fileManager: FileManager = .default) throws {
+        let dir = (path as NSString).deletingLastPathComponent
+        try fileManager.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let tempPath = "\(path).\(UUID().uuidString).tmp"
+        do {
+            try data.write(to: URL(fileURLWithPath: tempPath), options: [])
+            _ = chmod(tempPath, 0o600)
+            let renamed = tempPath.withCString { src in
+                path.withCString { dst in
+                    rename(src, dst)
+                }
+            }
+            guard renamed == 0 else {
+                let reason = String(cString: strerror(errno))
+                throw CicadaError.io("原子替换文件失败 (\(path)): \(reason)")
+            }
+        } catch {
+            try? fileManager.removeItem(atPath: tempPath)
+            throw error
+        }
+    }
+}
 
 public final class ConfigStore {
     private let path: String
@@ -28,18 +55,8 @@ public final class ConfigStore {
 
     public func save(_ config: CicadaConfig) throws {
         try config.validate()
-        let dir = (path as NSString).deletingLastPathComponent
-        try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
-
-        let tempPath = path + ".tmp"
         let data = try JSONEncoder.pretty.encode(config)
-        try data.write(to: URL(fileURLWithPath: tempPath), options: .atomic)
-
-        _ = chmod(tempPath, 0o600)
-        if fm.fileExists(atPath: path) {
-            try fm.removeItem(atPath: path)
-        }
-        try fm.moveItem(atPath: tempPath, toPath: path)
+        try AtomicFileWriter.writePrivate(data, to: path, fileManager: fm)
     }
 
     public func initializeDefault() throws -> CicadaConfig {

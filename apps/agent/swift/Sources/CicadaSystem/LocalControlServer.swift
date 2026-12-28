@@ -5,10 +5,12 @@ import Network
 
 public enum LocalPairingError: Error, Equatable, Sendable {
     case message(String)
+    case rateLimited(String)
 
     public var message: String {
         switch self {
-        case let .message(value): return value
+        case let .message(value), let .rateLimited(value):
+            return value
         }
     }
 }
@@ -26,6 +28,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
         let normalizedCode: String
         let displayCode: String
         let expiresAtMs: Int64
+        var failedAttempts: Int = 0
     }
 
     private struct RequestRecord {
@@ -35,10 +38,14 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
 
         enum State {
             case pending
+            case approving
             case approved(grantId: String, oneTimeToken: String?, expiresAtMs: Int64)
             case rejected
         }
     }
+
+    private static let maxFailedAttemptsPerChallenge = 5
+    private static let maxPendingRequests = 5
 
     private let lock = NSLock()
     private var challenge: ActiveChallenge?
@@ -86,13 +93,67 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             return .failure(.message("配对码格式无效"))
         }
 
-        let created: PendingPairingRequest? = lock.withLock {
-            guard let active = challenge,
-                  active.expiresAtMs > nowMs,
-                  Self.constantTimeEqual(active.normalizedCode, normalizedInput)
-            else {
-                return nil
+        let outcome: Result<(request: PendingPairingRequest, isNew: Bool), LocalPairingError> = lock.withLock {
+            // 清理过期请求，防止内存无界增长（绝不驱逐正在审批中的 .approving 请求）。
+            requests = requests.filter { _, record in
+                switch record.state {
+                case .pending:
+                    return record.request.expiresAtMs > nowMs
+                case .approving:
+                    return true
+                case .approved(_, let token, _):
+                    return token != nil && record.request.expiresAtMs + 60_000 > nowMs
+                case .rejected:
+                    return record.request.expiresAtMs > nowMs
+                }
             }
+
+            guard var active = challenge, active.expiresAtMs > nowMs else {
+                return .failure(.message("配对码无效或已过期"))
+            }
+            guard Self.constantTimeEqual(active.normalizedCode, normalizedInput) else {
+                active.failedAttempts += 1
+                if active.failedAttempts >= Self.maxFailedAttemptsPerChallenge {
+                    challenge = nil
+                    return .failure(.rateLimited("尝试次数过多，当前配对码已失效，请在电脑端重新生成"))
+                }
+                challenge = active
+                return .failure(.message("配对码无效或已过期"))
+            }
+
+            let approvalDeadline = max(active.expiresAtMs, nowMs + 90_000)
+
+            // 同一 clientId 重复提交时复用现有待审批请求并刷新 X25519 临时公钥与配对码，避免重扫后无法解密令牌且不重复弹出通知。
+            if let existingEntry = requests.first(where: { _, record in
+                if case .pending = record.state,
+                   record.request.clientId == clientId,
+                   record.request.expiresAtMs > nowMs
+                {
+                    return true
+                }
+                return false
+            }) {
+                let updatedReq = PendingPairingRequest(
+                    requestId: existingEntry.value.request.requestId,
+                    clientId: clientId,
+                    clientName: clientName.isEmpty ? existingEntry.value.request.clientName : clientName,
+                    clientFingerprint: clientFingerprint.isEmpty ? existingEntry.value.request.clientFingerprint : clientFingerprint,
+                    clientEphemeralPublicKey: clientEphemeralPublicKey ?? existingEntry.value.request.clientEphemeralPublicKey,
+                    createdAtMs: existingEntry.value.request.createdAtMs,
+                    expiresAtMs: approvalDeadline
+                )
+                requests[existingEntry.key] = RequestRecord(request: updatedReq, normalizedCode: normalizedInput, state: .pending)
+                return .success((updatedReq, false))
+            }
+
+            let pendingCount = requests.values.filter { record in
+                if case .pending = record.state, record.request.expiresAtMs > nowMs { return true }
+                return false
+            }.count
+            if pendingCount >= Self.maxPendingRequests {
+                return .failure(.rateLimited("当前待确认连接请求过多，请先在电脑端处理后再试"))
+            }
+
             let req = PendingPairingRequest(
                 requestId: "pair_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10).lowercased())",
                 clientId: clientId,
@@ -100,18 +161,21 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 clientFingerprint: clientFingerprint,
                 clientEphemeralPublicKey: clientEphemeralPublicKey,
                 createdAtMs: nowMs,
-                expiresAtMs: active.expiresAtMs
+                expiresAtMs: approvalDeadline
             )
             requests[req.requestId] = RequestRecord(request: req, normalizedCode: normalizedInput, state: .pending)
-            return req
+            return .success((req, true))
         }
 
-        guard let pending = created else {
-            return .failure(.message("配对码无效或已过期"))
+        switch outcome {
+        case let .success(entry):
+            if entry.isNew {
+                onPendingRequest?(entry.request)
+            }
+            return .success(entry.request)
+        case let .failure(error):
+            return .failure(error)
         }
-
-        onPendingRequest?(pending)
-        return .success(pending)
     }
 
     public func pendingRequests(now: Date = Date()) -> [PendingPairingRequest] {
@@ -128,13 +192,26 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
     /// Mac 本机用户显式点击「确认授权」后签发持久化授权，并作废当前一次性短码。
     public func approve(
         requestId: String,
+        now: Date = Date(),
         issueGrant: (PendingPairingRequest) throws -> ClientGrantCreateResult
     ) -> Result<ClientGrant, LocalPairingError> {
-        let target: PendingPairingRequest? = lock.withLock {
-            guard let record = requests[requestId], case .pending = record.state else { return nil }
-            return record.request
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let target: Result<PendingPairingRequest, LocalPairingError> = lock.withLock {
+            guard var record = requests[requestId], case .pending = record.state else {
+                return .failure(.message("未找到待确认的配对请求"))
+            }
+            guard record.request.expiresAtMs > nowMs else {
+                record.state = .rejected
+                requests[requestId] = record
+                return .failure(.message("配对请求已过期，请在手机端重新发起连接"))
+            }
+            // 原子切换为 .approving，防止双击或并发 UDS 请求重复签发并吊销已有有效授权。
+            record.state = .approving
+            requests[requestId] = record
+            return .success(record.request)
         }
-        guard let pending = target else {
+        guard case let .success(pending) = target else {
+            if case let .failure(err) = target { return .failure(err) }
             return .failure(.message("未找到待确认的配对请求"))
         }
 
@@ -142,6 +219,12 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
         do {
             created = try issueGrant(pending)
         } catch {
+            lock.withLock {
+                if var record = requests[requestId], case .approving = record.state {
+                    record.state = .pending
+                    requests[requestId] = record
+                }
+            }
             return .failure(.message("签发配对授权失败: \(error.localizedDescription)"))
         }
 
@@ -179,7 +262,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 return .notFound
             }
             switch record.state {
-            case .pending:
+            case .pending, .approving:
                 return record.request.expiresAtMs > nowMs ? .pending : .rejected
             case .rejected:
                 return .rejected
@@ -252,14 +335,22 @@ public struct LocalControlHTTPResponse: Equatable, Sendable {
 public final class LocalControlServer: @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.cicada.local.control.server")
+    private let requestQueue = DispatchQueue(label: "com.cicada.local.control.requests", qos: .userInitiated, attributes: .concurrent)
     private let metadata: BonjourAdvertisementMetadata
     private let identity: RelayIdentity?
     private let grantStore: ClientGrantStore
     public let pairingCoordinator: LocalPairingCoordinator
+    private let relayURLProvider: (@Sendable () -> String?)?
+    private let modelTag: String?
     private let commandExecutor: @Sendable (_ command: String, _ params: [String: String]) -> CommandExecutionResult
 
     private var listener: NWListener?
     private var activePort: UInt16?
+    private var pathMonitor: NWPathMonitor?
+    private var lastAdvertisedHost: String?
+    private var failureRetryCount = 0
+    private var advertiseBonjourEnabled = true
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var seenNonces: [String: Int64] = [:]
 
     public init(
@@ -267,12 +358,16 @@ public final class LocalControlServer: @unchecked Sendable {
         identity: RelayIdentity? = nil,
         grantStore: ClientGrantStore = ClientGrantStore(),
         pairingCoordinator: LocalPairingCoordinator = LocalPairingCoordinator(),
+        relayURLProvider: (@Sendable () -> String?)? = nil,
+        modelTag: String? = nil,
         commandExecutor: @escaping @Sendable (_ command: String, _ params: [String: String]) -> CommandExecutionResult
     ) {
         self.metadata = metadata
         self.identity = identity
         self.grantStore = grantStore
         self.pairingCoordinator = pairingCoordinator
+        self.relayURLProvider = relayURLProvider
+        self.modelTag = modelTag
         self.commandExecutor = commandExecutor
     }
 
@@ -286,9 +381,11 @@ public final class LocalControlServer: @unchecked Sendable {
 
     public func start(advertiseBonjour: Bool = true, port: UInt16? = nil) throws {
         stop()
+        lock.withLock { advertiseBonjourEnabled = advertiseBonjour }
 
         let params = NWParameters.tcp
         params.includePeerToPeer = false
+        params.allowLocalEndpointReuse = true
         let newListener: NWListener
         if let port, let nwPort = NWEndpoint.Port(rawValue: port) {
             newListener = try NWListener(using: params, on: nwPort)
@@ -297,11 +394,13 @@ public final class LocalControlServer: @unchecked Sendable {
         }
 
         if advertiseBonjour {
+            let resolvedHost = Self.resolveLocalLANHost()
+            lock.withLock { lastAdvertisedHost = resolvedHost }
             var txtDict = metadata.makeTXTDictionary()
             if let port {
                 txtDict["port"] = String(port)
             }
-            if let host = Self.resolveLocalLANHost() {
+            if let host = resolvedHost {
                 txtDict["host"] = host
             }
             newListener.service = NWListener.Service(
@@ -316,24 +415,36 @@ public final class LocalControlServer: @unchecked Sendable {
             switch state {
             case .ready:
                 let boundPort = newListener.port?.rawValue
+                let resolvedHost = Self.resolveLocalLANHost()
                 self.lock.withLock {
                     self.activePort = boundPort
+                    self.lastAdvertisedHost = resolvedHost
+                    self.failureRetryCount = 0
                 }
                 if advertiseBonjour, let boundPort {
-                    var txtDict = self.metadata.makeTXTDictionary()
-                    txtDict["port"] = String(boundPort)
-                    if let host = Self.resolveLocalLANHost() {
-                        txtDict["host"] = host
-                    }
-                    newListener.service = NWListener.Service(
-                        name: self.metadata.displayName,
-                        type: BonjourAdvertisementMetadata.serviceType,
-                        txtRecord: NWTXTRecord(txtDict)
-                    )
+                    self.updateBonjourServiceRecord(listener: newListener, port: boundPort, host: resolvedHost)
                 }
             case .failed:
-                if port != nil {
-                    try? self.start(advertiseBonjour: advertiseBonjour, port: nil)
+                let shouldRetry: Bool = self.lock.withLock {
+                    guard self.listener === newListener else { return false }
+                    self.listener = nil
+                    self.activePort = nil
+                    if port != nil {
+                        return true
+                    }
+                    guard self.failureRetryCount < 5 else { return false }
+                    self.failureRetryCount += 1
+                    return true
+                }
+                if shouldRetry {
+                    if port != nil {
+                        try? self.start(advertiseBonjour: advertiseBonjour, port: nil)
+                    } else {
+                        self.queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                            guard let self, !self.isRunning else { return }
+                            try? self.start(advertiseBonjour: advertiseBonjour, port: nil)
+                        }
+                    }
                 }
             default:
                 break
@@ -348,16 +459,80 @@ public final class LocalControlServer: @unchecked Sendable {
             listener = newListener
         }
         newListener.start(queue: queue)
+
+        if advertiseBonjour {
+            startNetworkPathMonitor()
+        }
+    }
+
+    private func updateBonjourServiceRecord(listener: NWListener, port: UInt16, host: String?) {
+        var txtDict = metadata.makeTXTDictionary()
+        txtDict["port"] = String(port)
+        if let host, !host.isEmpty {
+            txtDict["host"] = host
+        }
+        listener.service = NWListener.Service(
+            name: metadata.displayName,
+            type: BonjourAdvertisementMetadata.serviceType,
+            txtRecord: NWTXTRecord(txtDict)
+        )
+    }
+
+    private func startNetworkPathMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self, path.status == .satisfied else { return }
+            let resolvedHost = Self.resolveLocalLANHost()
+            enum Action {
+                case refresh(NWListener, UInt16)
+                case revive(Bool)
+                case none
+            }
+            let action: Action = self.lock.withLock {
+                if let currentListener = self.listener {
+                    // 监听器仍在启动或等待本地网络权限弹窗时 activePort 暂为 nil，切勿误判为已死亡而循环重启。
+                    guard let currentPort = self.activePort else { return .none }
+                    guard resolvedHost != self.lastAdvertisedHost else { return .none }
+                    self.lastAdvertisedHost = resolvedHost
+                    return .refresh(currentListener, currentPort)
+                }
+                // 仅当 listener 彻底停止（nil）时，在网络恢复后自动复活。
+                self.failureRetryCount = 0
+                return .revive(self.advertiseBonjourEnabled)
+            }
+            switch action {
+            case let .refresh(targetListener, targetPort):
+                self.updateBonjourServiceRecord(listener: targetListener, port: targetPort, host: resolvedHost)
+            case let .revive(bonjour):
+                try? self.start(advertiseBonjour: bonjour, port: 18787)
+            case .none:
+                break
+            }
+        }
+        lock.withLock {
+            pathMonitor?.cancel()
+            pathMonitor = monitor
+        }
+        monitor.start(queue: queue)
     }
 
     public func stop() {
-        let active: NWListener? = lock.withLock {
+        let (active, monitor, connections): (NWListener?, NWPathMonitor?, [NWConnection]) = lock.withLock {
             let current = listener
+            let currentMonitor = pathMonitor
+            let conns = Array(activeConnections.values)
             listener = nil
+            pathMonitor = nil
             activePort = nil
-            return current
+            lastAdvertisedHost = nil
+            activeConnections.removeAll()
+            return (current, currentMonitor, conns)
         }
+        monitor?.cancel()
         active?.cancel()
+        for conn in connections {
+            conn.cancel()
+        }
     }
 
     /// 纯请求处理器：便于在单元测试与真实 NWConnection 中共用同一套安全边界逻辑。
@@ -439,11 +614,17 @@ public final class LocalControlServer: @unchecked Sendable {
                 "public_key_fingerprint": metadata.publicKeyFingerprint,
                 "expires_at": pending.expiresAtMs,
             ])
-        case let .failure(error):
+        case let .failure(.rateLimited(msg)):
+            return LocalControlHTTPResponse.json(429, object: [
+                "ok": false,
+                "code": "pairing_rate_limited",
+                "error": msg,
+            ])
+        case let .failure(.message(msg)):
             return LocalControlHTTPResponse.json(403, object: [
                 "ok": false,
                 "code": "pairing_code_invalid",
-                "error": error.message,
+                "error": msg,
             ])
         }
     }
@@ -474,6 +655,12 @@ public final class LocalControlServer: @unchecked Sendable {
                 "expires_at": expiresAtMs,
                 "public_key_fingerprint": metadata.publicKeyFingerprint,
             ]
+            if let relayURL = relayURLProvider?(), !relayURL.isEmpty {
+                payload["relay_url"] = relayURL
+            }
+            if let modelTag, !modelTag.isEmpty {
+                payload["model"] = modelTag
+            }
             if let clientEphB64 = clientEphemeralPublicKey,
                let sealed = Self.encryptTokenForClient(
                    token: token,
@@ -555,14 +742,6 @@ public final class LocalControlServer: @unchecked Sendable {
                     "error": "LAN request timestamp is outside the ±60s window.",
                 ])
             }
-            guard recordUniqueNonce(nonce, nowMs: nowMs) else {
-                return LocalControlHTTPResponse.json(401, object: [
-                    "ok": false,
-                    "command": command,
-                    "code": "signature_replayed",
-                    "error": "LAN request nonce was already used.",
-                ])
-            }
             let bodyHashHex = SHA256.hash(data: request.body).map { String(format: "%02x", $0) }.joined()
             let signingMessage = "POST\n\(request.path)\n\(tsMs)\n\(nonce)\n\(bodyHashHex)"
             auth = grantStore.authorizeHMAC(
@@ -572,6 +751,17 @@ public final class LocalControlServer: @unchecked Sendable {
                 signingMessage: signingMessage,
                 signatureBase64: sig
             )
+            // 先完成 HMAC 验签再登记防重放 nonce，避免未授权流量灌爆内存表。
+            if auth.allowed {
+                guard recordUniqueNonce(nonce, nowMs: nowMs) else {
+                    return LocalControlHTTPResponse.json(401, object: [
+                        "ok": false,
+                        "command": command,
+                        "code": "signature_replayed",
+                        "error": "LAN request nonce was already used.",
+                    ])
+                }
+            }
         } else {
             let authHeader = request.headers["authorization"] ?? ""
             guard authHeader.hasPrefix("Bearer ") else {
@@ -604,9 +794,6 @@ public final class LocalControlServer: @unchecked Sendable {
                 params[key] = num.stringValue
             }
         }
-        if let testSessionId = obj["test_session_id"] as? String, !testSessionId.isEmpty {
-            params["test_session_id"] = testSessionId
-        }
 
         let started = Date()
         let result = commandExecutor(command, params)
@@ -632,6 +819,12 @@ public final class LocalControlServer: @unchecked Sendable {
             }
             if let existing = seenNonces[nonce], existing >= cutoff {
                 return false
+            }
+            if seenNonces.count >= 4096 {
+                seenNonces = seenNonces.filter { $0.value >= cutoff }
+                if seenNonces.count >= 4096, let oldestKey = seenNonces.min(by: { $0.value < $1.value })?.key {
+                    seenNonces.removeValue(forKey: oldestKey)
+                }
             }
             seenNonces[nonce] = nowMs
             return true
@@ -669,19 +862,61 @@ public final class LocalControlServer: @unchecked Sendable {
     // MARK: - Minimal Bounded HTTP/1.1 Transport over NWConnection
 
     private static let maxHTTPRequestBytes = 65_536
+    private static let maxConcurrentConnections = 32
+    private static let connectionIdleTimeoutSeconds: TimeInterval = 8.0
 
     private func handleConnection(_ connection: NWConnection) {
+        let key = ObjectIdentifier(connection)
+        let accepted: Bool = lock.withLock {
+            guard activeConnections.count < Self.maxConcurrentConnections else { return false }
+            activeConnections[key] = connection
+            return true
+        }
+        guard accepted else {
+            connection.cancel()
+            return
+        }
+
+        let idleTimeout = DispatchWorkItem { [weak self, weak connection] in
+            guard let connection else { return }
+            self?.releaseConnection(connection)
+            connection.cancel()
+        }
+        queue.asyncAfter(deadline: .now() + Self.connectionIdleTimeoutSeconds, execute: idleTimeout)
+
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            switch state {
+            case .cancelled, .failed:
+                idleTimeout.cancel()
+                if let connection {
+                    self?.releaseConnection(connection)
+                }
+            default:
+                break
+            }
+        }
+
         connection.start(queue: queue)
-        receiveHTTPFrames(on: connection, accumulated: Data())
+        receiveHTTPFrames(on: connection, accumulated: Data(), idleTimeout: idleTimeout)
     }
 
-    private func receiveHTTPFrames(on connection: NWConnection, accumulated: Data) {
+    private func releaseConnection(_ connection: NWConnection) {
+        let key = ObjectIdentifier(connection)
+        _ = lock.withLock {
+            activeConnections.removeValue(forKey: key)
+        }
+    }
+
+    private func receiveHTTPFrames(on connection: NWConnection, accumulated: Data, idleTimeout: DispatchWorkItem) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
             guard let self else {
+                idleTimeout.cancel()
                 connection.cancel()
                 return
             }
             if error != nil {
+                idleTimeout.cancel()
+                self.releaseConnection(connection)
                 connection.cancel()
                 return
             }
@@ -692,6 +927,7 @@ public final class LocalControlServer: @unchecked Sendable {
             }
 
             if buffer.count > Self.maxHTTPRequestBytes {
+                idleTimeout.cancel()
                 let tooLarge = LocalControlHTTPResponse.json(400, object: [
                     "ok": false,
                     "code": "payload_too_large",
@@ -702,6 +938,7 @@ public final class LocalControlServer: @unchecked Sendable {
             }
 
             if Self.isCompleteHTTPRequest(buffer) || isComplete {
+                idleTimeout.cancel()
                 guard let parsed = Self.parseHTTPRequest(buffer) else {
                     let bad = LocalControlHTTPResponse.json(400, object: [
                         "ok": false,
@@ -711,12 +948,18 @@ public final class LocalControlServer: @unchecked Sendable {
                     self.sendResponse(bad, on: connection)
                     return
                 }
-                let response = self.handleHTTPRequest(parsed)
-                self.sendResponse(response, on: connection)
+                self.requestQueue.async { [weak self] in
+                    guard let self else {
+                        connection.cancel()
+                        return
+                    }
+                    let response = self.handleHTTPRequest(parsed)
+                    self.sendResponse(response, on: connection)
+                }
                 return
             }
 
-            self.receiveHTTPFrames(on: connection, accumulated: buffer)
+            self.receiveHTTPFrames(on: connection, accumulated: buffer, idleTimeout: idleTimeout)
         }
     }
 
@@ -791,7 +1034,15 @@ public final class LocalControlServer: @unchecked Sendable {
                 headers[key] = value
             }
         }
-        return LocalControlHTTPRequest(method: method, path: path, query: query, headers: headers, body: Data(bodyData))
+        var trimmedBody = Data(bodyData)
+        if let contentLengthRaw = headers["content-length"],
+           let expectedLength = Int(contentLengthRaw),
+           expectedLength >= 0,
+           trimmedBody.count > expectedLength
+        {
+            trimmedBody = trimmedBody.prefix(expectedLength)
+        }
+        return LocalControlHTTPRequest(method: method, path: path, query: query, headers: headers, body: trimmedBody)
     }
 
     static func resolveLocalLANHost() -> String? {
@@ -801,12 +1052,13 @@ public final class LocalControlServer: @unchecked Sendable {
         }
         defer { freeifaddrs(ifaddrPointer) }
 
-        var fallback: String?
+        var preferred: [(priority: Int, ip: String)] = []
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let iface = cursor?.pointee {
             defer { cursor = iface.ifa_next }
             let flags = Int32(iface.ifa_flags)
             guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
                   (flags & IFF_LOOPBACK) == 0,
                   let addr = iface.ifa_addr,
                   addr.pointee.sa_family == UInt8(AF_INET)
@@ -824,11 +1076,29 @@ public final class LocalControlServer: @unchecked Sendable {
             )
             guard result == 0 else { continue }
             let ip = String(cString: hostBuffer)
-            if ip.hasPrefix("169.254.") || ip.hasPrefix("127.") { continue }
+            // 排除回环、链路本地及 Surge/Clash 增强模式 Fake-IP 虚拟段 (198.18.0.0/15)。
+            if ip.hasPrefix("169.254.") || ip.hasPrefix("127.") || ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") {
+                continue
+            }
             let name = String(cString: iface.ifa_name)
-            if name == "en0" { return ip }
-            if fallback == nil { fallback = ip }
+            // 排除仅本机虚拟网桥与点对点接口，避免向局域网广播不可路由 IP。
+            if name.hasPrefix("bridge")
+                || name.hasPrefix("vmenet")
+                || name.hasPrefix("anpi")
+                || name.hasPrefix("awdl")
+                || name.hasPrefix("llw")
+                || name.hasPrefix("ap")
+            {
+                continue
+            }
+            let priority: Int
+            if name == "en0" { priority = 0 }
+            else if name == "en1" { priority = 1 }
+            else if name.hasPrefix("en") { priority = 2 }
+            else if name.hasPrefix("utun") { priority = 3 }
+            else { priority = 4 }
+            preferred.append((priority, ip))
         }
-        return fallback ?? ProcessInfo.processInfo.hostName
+        return preferred.sorted { $0.priority < $1.priority }.first?.ip ?? ProcessInfo.processInfo.hostName
     }
 }

@@ -4,18 +4,46 @@ import SwiftUI
 public struct MenuBarDropdown: View {
     @EnvironmentObject var appModel: AppModel
     @EnvironmentObject var router: ControlCenterRouter
-    @Environment(\.openControlCenter) private var openControlCenter
-    @Environment(\.colorScheme) private var colorScheme
 
+    public var onDismissPopover: (() -> Void)?
     public var onQuit: () -> Void
 
-    public init(onQuit: @escaping () -> Void = { exit(0) }) {
+    public init(
+        onDismissPopover: (() -> Void)? = nil,
+        onQuit: @escaping () -> Void = { exit(0) }
+    ) {
+        self.onDismissPopover = onDismissPopover
         self.onQuit = onQuit
     }
 
+    public var body: some View {
+        MenuBarDropdownContent(
+            sentinels: appModel.sentinels,
+            privacyShield: appModel.privacyShield,
+            sleepHold: appModel.sleepHold,
+            localInstrument: appModel.localInstrument,
+            router: router,
+            onDismissPopover: onDismissPopover,
+            onQuit: onQuit
+        )
+    }
+}
+
+private struct MenuBarDropdownContent: View {
+    @ObservedObject var sentinels: SentinelsModel
+    @ObservedObject var privacyShield: PrivacyShieldModel
+    @ObservedObject var sleepHold: SleepHoldModel
+    @ObservedObject var localInstrument: LocalInstrumentModel
+    @ObservedObject var router: ControlCenterRouter
+    @Environment(\.openControlCenter) private var openControlCenter
+    @Environment(\.colorScheme) private var colorScheme
+
+    let onDismissPopover: (() -> Void)?
+    let onQuit: () -> Void
+
     private var isDark: Bool { colorScheme == .dark }
 
-    public var body: some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
             // 本机硬件瓷质状态微卡（自动匹配当前 Mac 型号）
             HStack(spacing: DesignMetrics.Spacing.s3) {
@@ -41,7 +69,7 @@ public struct MenuBarDropdown: View {
                             .font(CicadaTypography.bodyStrong)
                             .foregroundStyle(CicadaPalette.inkPrimary(isDark: isDark))
                     }
-                    Text("\(appModel.localInstrument.formattedLeaseDuration) · \(statusDetail)")
+                    Text("\(localInstrument.formattedDisplayLeaseDuration) · \(statusDetail)")
                         .font(CicadaTypography.caption)
                         .monospacedDigit()
                         .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
@@ -52,14 +80,41 @@ public struct MenuBarDropdown: View {
             .padding(DesignMetrics.Spacing.s3)
             .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.md)
 
-            // 主操作：一键开启 / 解除隐私幕帘（蝉翼翡翠青主按钮 + 微交互）
+            // 主操作：告警/守护中优先提供一键解除或停止，空闲/幕帘下切换隐私幕帘
+            if sentinels.state == .warning || sentinels.state == .running {
+                Button {
+                    Task {
+                        if sentinels.state == .warning {
+                            await sentinels.unlock()
+                        } else {
+                            await sentinels.stop()
+                        }
+                        await sentinels.refresh()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: sentinels.state == .warning ? "bell.slash.fill" : "shield.slash.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(sentinels.state == .warning ? "解除离席告警" : "停止离席守护")
+                            .font(CicadaTypography.bodyStrong)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(CicadaPalette.crimsonDeep)
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                }
+                .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.01))
+            }
+
             Button {
-                appModel.privacyShield.toggle()
+                onDismissPopover?()
+                privacyShield.toggle()
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: appModel.privacyShield.isEngaged ? "eye" : "sparkles")
+                    Image(systemName: privacyShield.isEngaged ? "eye" : "sparkles")
                         .font(.system(size: 12, weight: .semibold))
-                    Text(appModel.privacyShield.isEngaged ? "解除幕帘" : "开启幕帘")
+                    Text(privacyShield.isEngaged ? "解除幕帘" : "开启幕帘")
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -67,8 +122,9 @@ public struct MenuBarDropdown: View {
 
             // 立即锁屏（⌘⌃Q）
             Button {
-                appModel.privacyShield.disengage()
-                appModel.privacyShield.onEscalateToSystemLock?()
+                onDismissPopover?()
+                privacyShield.disengage()
+                privacyShield.onEscalateToSystemLock?()
             } label: {
                 HStack(spacing: DesignMetrics.Spacing.s2) {
                     Image(systemName: "lock.shield.fill")
@@ -118,7 +174,7 @@ public struct MenuBarDropdown: View {
         .padding(DesignMetrics.Spacing.s3)
         .frame(width: 280)
         .task(id: "menubar-refresh") {
-            await appModel.sentinels.refresh()
+            await sentinels.refresh()
         }
     }
 
@@ -131,13 +187,13 @@ public struct MenuBarDropdown: View {
     }
 
     private var statusDotColor: Color {
-        switch appModel.sentinels.state {
+        switch sentinels.state {
         case .warning:
             return CicadaPalette.crimsonAccent(isDark: isDark)
         case .running:
             return CicadaPalette.emberMid
         case .idle:
-            if appModel.privacyShield.isEngaged || appModel.localInstrument.isRelayConnected || appModel.localInstrument.bonjourEnabled {
+            if privacyShield.isEngaged || localInstrument.isRelayConnected || localInstrument.bonjourEnabled {
                 return CicadaPalette.jadeAccent(isDark: isDark)
             }
             return CicadaPalette.inkTertiary(isDark: isDark)
@@ -145,29 +201,35 @@ public struct MenuBarDropdown: View {
     }
 
     private var modeHeadline: String {
-        if appModel.sentinels.state == .running || appModel.sentinels.state == .warning {
-            return appModel.sentinels.state.title
+        if sentinels.state == .running || sentinels.state == .warning {
+            return sentinels.state.title
         }
-        return appModel.privacyShield.isEngaged ? appModel.privacyShield.activeTheme.displayName : "保持常亮"
+        if privacyShield.isEngaged {
+            return privacyShield.activeTheme.displayName
+        }
+        let isAwakeActive = sleepHold.isActive
+            || localInstrument.nativePowerAssertionActive
+            || localInstrument.activeLeaseRemainingSeconds > 0
+        return isAwakeActive ? "保持常亮" : "待命就绪"
     }
 
     private var statusDetail: String {
-        switch appModel.sentinels.state {
+        switch sentinels.state {
         case .running:
             return "正在守护"
         case .warning:
-            return appModel.sentinels.diagnostic?.message ?? "发现异常活动"
+            return sentinels.diagnostic?.message ?? "发现异常活动"
         case .idle:
-            if appModel.privacyShield.isEngaged {
-                return appModel.privacyShield.inputMode.statusText
+            if privacyShield.isEngaged {
+                return privacyShield.inputMode.statusText
             }
-            if appModel.localInstrument.isRelayConnected {
-                if let rtt = appModel.localInstrument.relayRttMs {
+            if localInstrument.isRelayConnected {
+                if let rtt = localInstrument.relayRttMs {
                     return "远程 \(rtt)ms"
                 }
                 return "远程已连"
             }
-            return appModel.localInstrument.bonjourEnabled ? "同网就绪" : "未连接"
+            return localInstrument.bonjourEnabled ? "同网就绪" : "未连接"
         }
     }
 }

@@ -280,6 +280,25 @@ final class SentryStabilityTests: XCTestCase {
     }
 
     @MainActor
+    func testDesktopMacSkipsClamshellAndBatteryStartupDiagnostics() {
+        let snapshot = StartupCheckSnapshot(
+            clamshellClosed: nil,
+            screenLocked: false,
+            wifiConnected: true,
+            powerConnected: true,
+            batteryLevel: nil,
+            hasDefaultSpeaker: true,
+            systemVolume: 0.5,
+            hasClamshellAndBattery: false
+        )
+        let appDelegate = AppDelegate(startupCheckProvider: MockStartupCheckProvider(storedSnapshot: snapshot))
+
+        appDelegate.runStartupChecks()
+
+        XCTAssertTrue(appDelegate.startupDiagnostics.isEmpty)
+    }
+
+    @MainActor
     func testPendingStartupDiagnosticsArePublishedOnLaunch() {
         let snapshot = StartupCheckSnapshot(
             clamshellClosed: false,

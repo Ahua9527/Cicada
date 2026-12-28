@@ -22,9 +22,9 @@ export const SECURITY_CONFIG = {
 } as const;
 
 // 命令相关常量和工具函数
-export * from './constants/commands';
+export * from './constants/commands.js';
 
-export { LOG_LEVELS, DEFAULT_LOG_LEVEL } from './logger/constants';
+export { LOG_LEVELS, DEFAULT_LOG_LEVEL } from './logger/constants.js';
 
 // 性能阈值
 export const PERFORMANCE_THRESHOLDS = {

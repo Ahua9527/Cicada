@@ -12,6 +12,7 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
     private var requested = false
     private var timeout: Task<Void, Never>?
     private var refresh: Task<Void, Never>?
+    private var lastLocation: CLLocation?
 
     init(model: PrivacyShieldModel) {
         self.model = model
@@ -40,16 +41,31 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         model?.environment = ShieldEnvironment(.live, status: reason)
     }
 
-    /// 若用户已在引导页或系统设置中授予过定位权限，静默启动一次本地日照与天气获取（绝不触发系统弹窗）。
+    private static func isAuthorized(_ status: CLAuthorizationStatus) -> Bool {
+        status == .authorizedAlways
+    }
+
+    /// 若用户已在引导页或系统设置中授予过定位权限，静默启动或恢复本地日照与天气定时刷新（绝不触发系统弹窗）。
     func beginIfAlreadyAuthorized() {
-        guard CLLocationManager().authorizationStatus == .authorizedAlways else { return }
+        guard Self.isAuthorized(CLLocationManager().authorizationStatus) else { return }
+        if let model,
+           model.environment.scene == .live,
+           let location = lastLocation,
+           let weather = model.environment.weather,
+           Date() < weather.expires
+        {
+            if refresh == nil || refresh?.isCancelled == true {
+                startWeatherRefreshLoop(for: location, initialDelay: min(1800, max(60, weather.expires.timeIntervalSinceNow)))
+            }
+            return
+        }
         begin(allowWhenEngaged: true)
     }
 
     private func begin(allowWhenEngaged: Bool = false) {
         guard let model else { return }
         let currentStatus = CLLocationManager().authorizationStatus
-        let isAuthorized = currentStatus == .authorizedAlways
+        let isAuthorized = Self.isAuthorized(currentStatus)
         if model.isEngaged && !(allowWhenEngaged && isAuthorized) { return }
         if !NSApp.isActive && !isAuthorized { return }
         stop()
@@ -126,8 +142,18 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         }
 
         let location = CLLocation(latitude: latitude, longitude: longitude)
+        lastLocation = location
+        startWeatherRefreshLoop(for: location, initialDelay: 0)
+    }
+
+    private func startWeatherRefreshLoop(for location: CLLocation, initialDelay: TimeInterval) {
+        refresh?.cancel()
         refresh = Task { [weak self, weak model] in
-            var lastRain: Date?
+            if initialDelay > 0 {
+                try? await Task.sleep(for: .seconds(initialDelay))
+                guard !Task.isCancelled, self != nil, model != nil else { return }
+            }
+            var lastRain: Date? = model?.environment.weather?.lastRain
             repeat {
                 do {
                     let sample = try await Self.fetch(for: location, previousRain: lastRain)

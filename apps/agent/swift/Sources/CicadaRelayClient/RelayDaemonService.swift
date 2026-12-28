@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import CicadaCore
 import CicadaIPC
 import CicadaSystem
@@ -47,23 +48,33 @@ private struct DaemonRuntimeSnapshot: Codable {
     let connectionState: String
     let updatedAt: Int64
     let lastRttMs: Int?
+    let lastHttpStatus: Int?
+    let lastError: String?
     let publicKeyFingerprint: String?
     let effectiveConfig: DaemonRuntimeEffectiveConfig
     let nativeCapabilities: NativeCapabilitySnapshot?
 }
 
 public final class RelayDaemonService: NSObject {
-    private let config: CicadaConfig
+    private var config: CicadaConfig
     private let commandGateway: any CommandExecuting
     private let notifier: any NotifierSending
     private let identityStore: RelayIdentityStore
     private let clientGrantStore: ClientGrantStore
+    private let stateLock = NSLock()
+    private let commandQueue = DispatchQueue(label: "com.cicada.relay.command-exec", qos: .userInitiated, attributes: .concurrent)
+    private let networkMonitorQueue = DispatchQueue(label: "com.cicada.relay.network-monitor", qos: .utility)
 
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathSatisfied: Bool?
+    private var lastInterfaceSignature: String?
     private var identity: RelayIdentity?
     private var liveSessionId: String?
     private var pendingEnrollmentCode: String?
+    private var lastHttpStatus: Int?
+    private var lastError: String?
     private var pingTimer: DispatchSourceTimer?
     private var healthTimer: DispatchSourceTimer?
     private var reconnectWorkItem: DispatchWorkItem?
@@ -97,40 +108,158 @@ public final class RelayDaemonService: NSObject {
         super.init()
     }
 
+    private var currentConfig: CicadaConfig {
+        stateLock.withLock { config }
+    }
+
     public var publicKeyFingerprint: String? {
-        if let identity {
-            return identity.publicKeyFingerprint
+        let (cachedIdentity, cfg) = stateLock.withLock { (identity, config) }
+        if let cachedIdentity {
+            return cachedIdentity.publicKeyFingerprint
         }
-        return (try? identityStore.loadOrCreate(identityId: config.deviceId))?.publicKeyFingerprint
+        return (try? identityStore.loadOrCreate(identityId: cfg.deviceId))?.publicKeyFingerprint
     }
 
     public var mode: String {
-        config.autoConnect ? "connected" : "idle"
+        let cfg = currentConfig
+        return (cfg.autoConnect && !cfg.isPlaceholderRelayURL) ? "connected" : "idle"
     }
 
     public func start() {
-        isStopping = false
-        if config.autoConnect {
+        let cfg: CicadaConfig = stateLock.withLock {
+            isStopping = false
+            return config
+        }
+        startNetworkMonitorIfNeeded()
+        if cfg.autoConnect && !cfg.isPlaceholderRelayURL {
             connect()
             return
         }
 
-        transition(to: .idle, reason: "auto_connect_disabled")
+        transition(
+            to: .idle,
+            reason: cfg.isPlaceholderRelayURL ? "placeholder_relay_url" : "auto_connect_disabled"
+        )
+    }
+
+    /// 热重载 Relay 配置并按需携带一次性注册码立即重连（注册码仅驻留内存，绝不写盘）。
+    public func reloadConfiguration(_ newConfig: CicadaConfig, enrollmentCode: String? = nil) {
+        let (oldTask, oldSession): (URLSessionWebSocketTask?, URLSession?) = stateLock.withLock {
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            pingTimer?.cancel()
+            pingTimer = nil
+            healthTimer?.cancel()
+            healthTimer = nil
+            awaitingPongSince = nil
+            let prevTask = task
+            let prevSession = session
+            task = nil
+            session = nil
+
+            let relayURLChanged = config.relayURL != newConfig.relayURL
+            config = newConfig
+            reconnectAttempts = 0
+            lastHttpStatus = nil
+            lastError = nil
+            if let trimmed = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                pendingEnrollmentCode = trimmed
+            } else if relayURLChanged || enrollmentCode != nil {
+                // 切换 Relay 地址或显式清空时清掉旧注册码，防止把旧服务器注册码泄露给新地址。
+                pendingEnrollmentCode = nil
+            }
+            isStopping = false
+            return (prevTask, prevSession)
+        }
+        oldTask?.cancel(with: .normalClosure, reason: nil)
+        oldSession?.invalidateAndCancel()
+
+        startNetworkMonitorIfNeeded()
+        if newConfig.autoConnect && !newConfig.isPlaceholderRelayURL {
+            connect()
+        } else {
+            stateLock.withLock { lastRttMs = nil }
+            transition(
+                to: .idle,
+                reason: newConfig.isPlaceholderRelayURL ? "placeholder_relay_url" : "auto_connect_disabled"
+            )
+        }
     }
 
     public func stop() {
-        isStopping = true
-        reconnectWorkItem?.cancel()
-        reconnectWorkItem = nil
-        pingTimer?.cancel()
-        pingTimer = nil
-        healthTimer?.cancel()
-        healthTimer = nil
-        task?.cancel(with: .normalClosure, reason: nil)
-        task = nil
-        session?.invalidateAndCancel()
-        session = nil
+        let (oldTask, oldSession, monitor): (URLSessionWebSocketTask?, URLSession?, NWPathMonitor?) = stateLock.withLock {
+            isStopping = true
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            pingTimer?.cancel()
+            pingTimer = nil
+            healthTimer?.cancel()
+            healthTimer = nil
+            let prevTask = task
+            let prevSession = session
+            let prevMonitor = pathMonitor
+            task = nil
+            session = nil
+            pathMonitor = nil
+            lastPathSatisfied = nil
+            return (prevTask, prevSession, prevMonitor)
+        }
+        monitor?.cancel()
+        oldTask?.cancel(with: .normalClosure, reason: nil)
+        oldSession?.invalidateAndCancel()
         transition(to: .stopped, reason: "service_stopped")
+    }
+
+    private func startNetworkMonitorIfNeeded() {
+        let shouldStart = stateLock.withLock { pathMonitor == nil }
+        guard shouldStart else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let satisfied = path.status == .satisfied
+            let interfaceSig = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+            enum PathAction {
+                case reconnectNow
+                case probeConnected
+                case none
+            }
+            let action: PathAction = self.stateLock.withLock {
+                let previouslySatisfied = self.lastPathSatisfied
+                let previousSig = self.lastInterfaceSignature
+                self.lastPathSatisfied = satisfied
+                self.lastInterfaceSignature = interfaceSig
+                guard satisfied,
+                      !self.isStopping,
+                      self.config.autoConnect,
+                      !self.config.isPlaceholderRelayURL
+                else {
+                    return .none
+                }
+                if previouslySatisfied == false && self.connectionState == .reconnectWait {
+                    self.reconnectWorkItem?.cancel()
+                    self.reconnectWorkItem = nil
+                    self.reconnectAttempts = 0
+                    return .reconnectNow
+                }
+                // Wi-Fi 切换 / 休眠唤醒时接口变动可能维持 .satisfied 而不经过 .unsatisfied，立即发心跳探测半开死连接。
+                if previousSig != nil && previousSig != interfaceSig && self.connectionState == .connected {
+                    return .probeConnected
+                }
+                return .none
+            }
+            switch action {
+            case .reconnectNow:
+                Logger.info("RelayDaemon", "network path restored, reconnecting immediately")
+                self.connect()
+            case .probeConnected:
+                Logger.info("RelayDaemon", "network interface changed while connected, probing socket")
+                self.sendPing()
+            case .none:
+                break
+            }
+        }
+        stateLock.withLock { pathMonitor = monitor }
+        monitor.start(queue: networkMonitorQueue)
     }
 
     public func createClientGrant(
@@ -138,15 +267,18 @@ public final class RelayDaemonService: NSObject {
         clientId: String? = nil,
         commands: [String],
         ttlMs: Int64 = ClientGrantStore.defaultTtlMs,
-        replaceExistingMatchingClient: Bool = false
+        replaceExistingMatchingClient: Bool = false,
+        existingToken: String? = nil
     ) throws -> ClientGrantCreateResult {
+        let deviceId = currentConfig.deviceId
         let result = try clientGrantStore.create(
-            deviceId: config.deviceId,
+            deviceId: deviceId,
             name: name,
             clientId: clientId,
             commands: commands,
             ttlMs: ttlMs,
-            replaceExistingMatchingClient: replaceExistingMatchingClient
+            replaceExistingMatchingClient: replaceExistingMatchingClient,
+            existingToken: existingToken
         )
         for superseded in result.supersededGrants {
             sendGrantUpdate(state: "revoked", grant: superseded)
@@ -170,13 +302,16 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func connect() {
-        guard !isStopping else { return }
-        guard task == nil else { return }
+        let snapshotConfig: CicadaConfig? = stateLock.withLock {
+            guard !isStopping, task == nil else { return nil }
+            return config
+        }
+        guard let currentConfig = snapshotConfig else { return }
 
         let identity: RelayIdentity
         do {
-            identity = try identityStore.loadOrCreate(identityId: config.deviceId)
-            self.identity = identity
+            identity = try identityStore.loadOrCreate(identityId: currentConfig.deviceId)
+            stateLock.withLock { self.identity = identity }
         } catch {
             Logger.error("RelayDaemon", "identity load failed", data: ["error": String(describing: error)])
             scheduleReconnect(reason: "identity_load_failed")
@@ -184,47 +319,99 @@ public final class RelayDaemonService: NSObject {
         }
 
         let liveSessionId = "live-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
-        self.liveSessionId = liveSessionId
+        let code = stateLock.withLock { () -> String? in
+            self.liveSessionId = liveSessionId
+            return self.pendingEnrollmentCode
+        }
 
         guard let request = RelayURLBuilder.buildAgentWebSocketRequest(
-            config: config,
+            config: currentConfig,
             liveSessionId: liveSessionId,
             identity: identity,
-            enrollmentCode: pendingEnrollmentCode
+            enrollmentCode: code,
+            displayName: Host.current().localizedName
         ) else {
-            Logger.error("RelayDaemon", "invalid relayURL", data: ["relayURL": config.relayURL])
+            Logger.error("RelayDaemon", "invalid relayURL", data: ["relayURL": currentConfig.relayURL])
             scheduleReconnect(reason: "invalid_relay_url")
             return
         }
 
         transition(to: .connecting, reason: "connect")
 
-        let timeoutSeconds = max(1.0, Double(config.connectionTimeout) / 1000.0)
+        let timeoutSeconds = max(5.0, Double(currentConfig.connectionTimeout) / 1000.0)
         let sessionConfig = URLSessionConfiguration.default
         sessionConfig.timeoutIntervalForRequest = timeoutSeconds
-        sessionConfig.timeoutIntervalForResource = max(5.0, timeoutSeconds * 2.0)
+        // 绝不能把 timeoutIntervalForResource 设为短超时（Darwin 上它限定整条 WebSocket 连接总存活时长，
+        // 设为 20s 会导致健康长连接每 20s 被 CFNetwork 强杀断连）。保留默认长连接上限（7 天）。
+        sessionConfig.timeoutIntervalForResource = 7 * 24 * 60 * 60
 
-        let session = URLSession(configuration: sessionConfig, delegate: self, delegateQueue: nil)
-        self.session = session
+        let newSession = URLSession(configuration: sessionConfig, delegate: self, delegateQueue: nil)
+        let newTask = newSession.webSocketTask(with: request)
+        let installed: Bool = stateLock.withLock {
+            guard !isStopping, self.task == nil else { return false }
+            self.session = newSession
+            self.task = newTask
+            return true
+        }
+        guard installed else {
+            newTask.cancel()
+            newSession.invalidateAndCancel()
+            return
+        }
 
-        let task = session.webSocketTask(with: request)
-        self.task = task
-        task.resume()
-
-        startReceiveLoop()
+        // 仅在 didOpenWithProtocol 握手成功后再挂起 receive 循环，避免 HTTP 401/403/409 拒绝握手时
+        // receive(.failure) 抢先触发 handleDisconnected 并吞掉 didCompleteWithError 中的状态码与清理逻辑。
+        newTask.resume()
     }
 
-    private func startReceiveLoop() {
-        task?.receive { [weak self] result in
+    private func recordHandshakeHTTPRejectionIfPresent(for wsTask: URLSessionWebSocketTask) -> Int? {
+        guard let httpResponse = wsTask.response as? HTTPURLResponse, httpResponse.statusCode >= 400 else {
+            return nil
+        }
+        let status = httpResponse.statusCode
+        let message: String
+        switch status {
+        case 401:
+            message = "Relay 需要有效的一次性注册码（HTTP 401），请在「设置 → 连接」填入新注册码后重连"
+        case 403:
+            message = "Relay 拒绝注册码或设备身份不匹配（HTTP 403），请核对注册码或先在 Relay 重置设备绑定"
+        case 409:
+            message = "一次性注册码已被使用（HTTP 409），请签发新注册码后重试"
+        default:
+            message = "Relay 握手被拒绝（HTTP \(status)）"
+        }
+        stateLock.withLock {
+            self.lastHttpStatus = status
+            self.lastError = message
+            if status == 401 || status == 403 || status == 409 {
+                // 清除已失效/被拒的注册码，避免退避重连时反复重放触发安全告警。
+                self.pendingEnrollmentCode = nil
+            }
+        }
+        Logger.warn("RelayDaemon", "websocket handshake rejected", data: ["httpStatus": String(status)])
+        return status
+    }
+
+    private func startReceiveLoop(for activeTask: URLSessionWebSocketTask) {
+        activeTask.receive { [weak self] result in
             guard let self else { return }
+            let isCurrent = self.stateLock.withLock { self.task === activeTask }
+            guard isCurrent else { return }
 
             switch result {
             case let .success(message):
-                self.handleMessage(message)
-                self.startReceiveLoop()
+                // 立即续挂下一次 receive，避免慢命令阻塞 WebSocket 心跳 pong 接收触发误断连。
+                self.startReceiveLoop(for: activeTask)
+                self.commandQueue.async { [weak self] in
+                    self?.handleMessage(message)
+                }
             case let .failure(error):
+                if let status = self.recordHandshakeHTTPRejectionIfPresent(for: activeTask) {
+                    self.handleDisconnected(reason: "http_\(status)", forTask: activeTask)
+                    return
+                }
                 Logger.warn("RelayDaemon", "websocket receive failed", data: ["error": error.localizedDescription])
-                self.handleDisconnected(reason: "receive_failed")
+                self.handleDisconnected(reason: "receive_failed", forTask: activeTask)
             }
         }
     }
@@ -246,11 +433,13 @@ public final class RelayDaemonService: NSObject {
     private func processRawMessage(_ raw: String) {
         if RelayMessageCodec.isPong(raw) {
             let now = Date()
-            if let sentAt = awaitingPongSince {
-                lastRttMs = max(1, Int((now.timeIntervalSince(sentAt) * 1000.0).rounded()))
+            stateLock.withLock {
+                if let sentAt = awaitingPongSince {
+                    lastRttMs = max(1, Int((now.timeIntervalSince(sentAt) * 1000.0).rounded()))
+                }
+                lastPongAt = now
+                awaitingPongSince = nil
             }
-            lastPongAt = now
-            awaitingPongSince = nil
             persistRuntimeSnapshot()
             return
         }
@@ -273,8 +462,10 @@ public final class RelayDaemonService: NSObject {
 
     private func processControlCommand(_ raw: String) -> Bool {
         guard let incoming = RelayMessageCodec.controlCommand(raw) else { return false }
+        let deviceId = currentConfig.deviceId
         let authorization = clientGrantStore.authorize(
             grantId: incoming.grantId,
+            deviceId: deviceId,
             command: incoming.command
         )
         guard authorization.allowed else {
@@ -298,10 +489,12 @@ public final class RelayDaemonService: NSObject {
         sendControlResult(
             requestId: incoming.requestId,
             command: incoming.command,
-            ok: true,
+            ok: result.success,
             success: result.success,
             message: result.message,
-            data: result.data
+            data: result.data,
+            code: result.success ? nil : "command_execution_failed",
+            error: result.success ? nil : result.message
         )
         return true
     }
@@ -315,7 +508,7 @@ public final class RelayDaemonService: NSObject {
         let result = params.isEmpty
             ? commandGateway.execute(command: command)
             : commandGateway.execute(command: command, params: params)
-        if config.showNotifications {
+        if currentConfig.showNotifications {
             let level: NotificationLevel = result.success ? .success : .error
             let title = NotificationTitles.command(command)
             _ = notifier.notifyQuick(
@@ -372,54 +565,83 @@ public final class RelayDaemonService: NSObject {
         try? line.write(toFile: RuntimePaths.daemonLogPath, atomically: true, encoding: .utf8)
     }
 
-    private func handleConnected() {
-        reconnectAttempts = 0
-        pendingEnrollmentCode = nil
-        lastPongAt = Date()
-        awaitingPongSince = nil
+    private func handleConnected(forTask openedTask: URLSessionWebSocketTask? = nil) {
+        let cfg: CicadaConfig = stateLock.withLock {
+            reconnectAttempts = 0
+            pendingEnrollmentCode = nil
+            lastHttpStatus = nil
+            lastError = nil
+            lastPongAt = Date()
+            awaitingPongSince = nil
+            return config
+        }
+        if let openedTask {
+            startReceiveLoop(for: openedTask)
+        }
         startPingLoop()
         startHealthLoop()
         transition(to: .connected, reason: "connected")
         publishActiveClientGrants()
-        Logger.info("RelayDaemon", "connected", data: ["deviceId": config.deviceId])
-        if config.showNotifications {
+        Logger.info("RelayDaemon", "connected", data: ["deviceId": cfg.deviceId])
+        if cfg.showNotifications {
             _ = notifier.notifyQuick(
                 source: "daemon",
                 level: .success,
                 title: "Cicada 已连接",
-                message: config.deviceId,
+                message: cfg.deviceId,
                 durationMs: 2500
             )
         }
     }
 
     private func publishActiveClientGrants() {
-        guard let grants = try? clientGrantStore.activeGrants() else {
+        let deviceId = currentConfig.deviceId
+        guard let allGrants = try? clientGrantStore.list() else {
             return
         }
-        for grant in grants {
-            sendGrantUpdate(state: "active", grant: grant)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let revocationSyncWindowMs: Int64 = 30 * 24 * 60 * 60 * 1000
+        for grant in allGrants where grant.deviceId == deviceId {
+            if let revokedAt = grant.revokedAt {
+                // 同步离线期间撤销的授权，防止 Relay 继续接受已撤销令牌。
+                if nowMs - revokedAt <= revocationSyncWindowMs {
+                    sendGrantUpdate(state: "revoked", grant: grant)
+                }
+            } else if grant.expiresAt > nowMs {
+                sendGrantUpdate(state: "active", grant: grant)
+            }
         }
     }
 
-    private func handleDisconnected(reason: String) {
-        pingTimer?.cancel()
-        pingTimer = nil
-        healthTimer?.cancel()
-        healthTimer = nil
-        awaitingPongSince = nil
+    private func handleDisconnected(reason: String, forTask originTask: URLSessionWebSocketTask? = nil) {
+        let decision: (action: RelayDisconnectionAction, oldTask: URLSessionWebSocketTask?, oldSession: URLSession?)? = stateLock.withLock {
+            if let originTask, self.task !== originTask {
+                // 忽略已被新连接替换或已被 reloadConfiguration/stop 主动释放的旧任务回调，防止误杀新连接或重复叠加退避。
+                return nil
+            }
+            pingTimer?.cancel()
+            pingTimer = nil
+            healthTimer?.cancel()
+            healthTimer = nil
+            awaitingPongSince = nil
 
-        task?.cancel(with: .goingAway, reason: nil)
-        task = nil
+            let prevTask = task
+            let prevSession = session
+            task = nil
+            session = nil
 
-        session?.invalidateAndCancel()
-        session = nil
+            let action = RelayConnectionLifecycle.disconnectionAction(
+                isStopping: isStopping,
+                autoConnect: config.autoConnect,
+                enableAutoReconnect: config.enableAutoReconnect
+            )
+            return (action, prevTask, prevSession)
+        }
+        guard let decision else { return }
+        decision.oldTask?.cancel(with: .goingAway, reason: nil)
+        decision.oldSession?.invalidateAndCancel()
 
-        switch RelayConnectionLifecycle.disconnectionAction(
-            isStopping: isStopping,
-            autoConnect: config.autoConnect,
-            enableAutoReconnect: config.enableAutoReconnect
-        ) {
+        switch decision.action {
         case .stop:
             transition(to: .stopped, reason: reason)
         case .reconnect:
@@ -428,57 +650,62 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func scheduleReconnect(reason: String) {
-        guard !isStopping else { return }
-        reconnectWorkItem?.cancel()
-        reconnectAttempts += 1
-        let delayMs = RelayConnectionLifecycle.reconnectDelayMs(
-            attempt: reconnectAttempts,
-            reconnectIntervalMs: config.reconnectInterval
-        )
-        transition(to: .reconnectWait, reason: reason)
-        Logger.warn("RelayDaemon", "schedule reconnect", data: ["delayMs": String(delayMs), "attempt": String(reconnectAttempts)])
-
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.connect()
+        let scheduled: (delayMs: Int, attempt: Int, workItem: DispatchWorkItem)? = stateLock.withLock {
+            guard !isStopping else { return nil }
+            reconnectWorkItem?.cancel()
+            reconnectAttempts += 1
+            let delayMs = RelayConnectionLifecycle.reconnectDelayMs(
+                attempt: reconnectAttempts,
+                reconnectIntervalMs: config.reconnectInterval
+            )
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.connect()
+            }
+            reconnectWorkItem = workItem
+            return (delayMs, reconnectAttempts, workItem)
         }
-        reconnectWorkItem = workItem
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: workItem)
+        guard let scheduled else { return }
+        transition(to: .reconnectWait, reason: reason)
+        Logger.warn("RelayDaemon", "schedule reconnect", data: ["delayMs": String(scheduled.delayMs), "attempt": String(scheduled.attempt)])
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(scheduled.delayMs), execute: scheduled.workItem)
     }
 
     private func startPingLoop() {
-        pingTimer?.cancel()
-
+        let intervalSeconds = max(1, currentConfig.heartbeatInterval / 1000)
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
         // 连接后立即发首个 ping 验证往返，之后按 heartbeatInterval 周期发送。
-        timer.schedule(deadline: .now(), repeating: .seconds(config.heartbeatInterval / 1000))
+        timer.schedule(deadline: .now(), repeating: .seconds(intervalSeconds))
         timer.setEventHandler { [weak self] in
             self?.sendPing()
         }
+        stateLock.withLock {
+            pingTimer?.cancel()
+            pingTimer = timer
+        }
         timer.resume()
-
-        pingTimer = timer
     }
 
     private func startHealthLoop() {
-        healthTimer?.cancel()
-
-        let intervalSeconds = max(1, config.connectionTimeout / 1000)
+        let intervalSeconds = max(1, currentConfig.connectionTimeout / 1000)
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
         timer.schedule(deadline: .now() + .seconds(intervalSeconds), repeating: .seconds(intervalSeconds))
         timer.setEventHandler { [weak self] in
             self?.checkConnectionHealth()
         }
+        stateLock.withLock {
+            healthTimer?.cancel()
+            healthTimer = timer
+        }
         timer.resume()
-
-        healthTimer = timer
     }
 
     private func sendPing() {
-        guard let text = RelayMessageCodec.ping(
-            timestamp: Int64(Date().timeIntervalSince1970 * 1000)
-        ) else { return }
-        awaitingPongSince = Date()
-        sendRelayText(text)
+        stateLock.withLock {
+            if awaitingPongSince == nil {
+                awaitingPongSince = Date()
+            }
+        }
+        sendRelayText(RelayMessageCodec.staticHeartbeatPing)
     }
 
     private func sendGrantUpdate(state: String, grant: ClientGrant) {
@@ -491,78 +718,88 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func sendRelayText(_ text: String) {
+        let activeTask = stateLock.withLock { self.task }
 #if DEBUG
-        if task == nil {
-            debugOutgoingMessagesStorage.append(text)
+        if activeTask == nil {
+            stateLock.withLock { debugOutgoingMessagesStorage.append(text) }
             return
         }
 #endif
-        task?.send(.string(text)) { [weak self] error in
+        guard let activeTask else { return }
+        activeTask.send(.string(text)) { [weak self] error in
             if let error {
                 Logger.warn("RelayDaemon", "websocket send failed", data: ["error": error.localizedDescription])
-                self?.handleDisconnected(reason: "send_failed")
+                self?.handleDisconnected(reason: "send_failed", forTask: activeTask)
             }
         }
     }
 
     private func checkConnectionHealth(now: Date = Date()) {
-        guard connectionState == .connected else { return }
+        let (isConnected, sentAt, timeoutMs): (Bool, Date?, Int) = stateLock.withLock {
+            (connectionState == .connected, awaitingPongSince, config.connectionTimeout)
+        }
+        guard isConnected else { return }
 
         if !RelayConnectionLifecycle.isPongTimedOut(
-            awaitingPongSince: awaitingPongSince,
+            awaitingPongSince: sentAt,
             now: now,
-            timeoutMs: config.connectionTimeout
+            timeoutMs: timeoutMs
         ) {
             return
         }
 
-        let elapsedMs = awaitingPongSince.map { now.timeIntervalSince($0) * 1000 } ?? 0
+        let elapsedMs = sentAt.map { now.timeIntervalSince($0) * 1000 } ?? 0
 
         Logger.warn(
             "RelayDaemon",
             "pong timeout",
             data: [
                 "elapsedMs": String(Int(elapsedMs)),
-                "connectionTimeout": String(config.connectionTimeout),
+                "connectionTimeout": String(timeoutMs),
             ]
         )
         handleDisconnected(reason: "pong_timeout")
     }
 
     private func transition(to newState: RelayConnectionState, reason: String) {
-        if connectionState != newState {
+        let changed: Bool = stateLock.withLock {
+            guard connectionState != newState else { return false }
             connectionState = newState
+            return true
+        }
+        if changed {
             Logger.info("RelayDaemon", "state changed", data: ["state": newState.rawValue, "reason": reason])
         }
         persistRuntimeSnapshot()
     }
 
     private func persistRuntimeSnapshot() {
-        let snapshot = DaemonRuntimeSnapshot(
-            mode: mode,
-            connectionState: connectionState.rawValue,
-            updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
-            lastRttMs: lastRttMs,
-            publicKeyFingerprint: identity?.publicKeyFingerprint,
-            effectiveConfig: DaemonRuntimeEffectiveConfig(
-                autoConnect: config.autoConnect,
-                showNotifications: config.showNotifications,
-                enableAutoReconnect: config.enableAutoReconnect,
-                reconnectInterval: config.reconnectInterval,
-                heartbeatInterval: config.heartbeatInterval,
-                connectionTimeout: config.connectionTimeout
-            ),
-            nativeCapabilities: (commandGateway as? MacOSCommandGateway)?.nativeCapabilitySnapshot()
-        )
+        let snapshot: DaemonRuntimeSnapshot = stateLock.withLock {
+            DaemonRuntimeSnapshot(
+                mode: (config.autoConnect && !config.isPlaceholderRelayURL) ? "connected" : "idle",
+                connectionState: connectionState.rawValue,
+                updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
+                lastRttMs: lastRttMs,
+                lastHttpStatus: lastHttpStatus,
+                lastError: lastError,
+                publicKeyFingerprint: identity?.publicKeyFingerprint,
+                effectiveConfig: DaemonRuntimeEffectiveConfig(
+                    autoConnect: config.autoConnect,
+                    showNotifications: config.showNotifications,
+                    enableAutoReconnect: config.enableAutoReconnect,
+                    reconnectInterval: config.reconnectInterval,
+                    heartbeatInterval: config.heartbeatInterval,
+                    connectionTimeout: config.connectionTimeout
+                ),
+                nativeCapabilities: (commandGateway as? MacOSCommandGateway)?.nativeCapabilitySnapshot()
+            )
+        }
 
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(snapshot)
-            let directory = (RuntimePaths.daemonStatePath as NSString).deletingLastPathComponent
-            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
-            try data.write(to: URL(fileURLWithPath: RuntimePaths.daemonStatePath), options: .atomic)
-            _ = chmod(RuntimePaths.daemonStatePath, 0o600)
+            try AtomicFileWriter.writePrivate(data, to: RuntimePaths.daemonStatePath)
         } catch {
             Logger.warn("RelayDaemon", "failed to persist runtime snapshot", data: ["error": error.localizedDescription])
         }
@@ -597,7 +834,9 @@ extension RelayDaemonService: URLSessionWebSocketDelegate {
         webSocketTask: URLSessionWebSocketTask,
         didOpenWithProtocol protocol: String?
     ) {
-        handleConnected()
+        let isCurrent = stateLock.withLock { self.task === webSocketTask }
+        guard isCurrent else { return }
+        handleConnected(forTask: webSocketTask)
     }
 
     public func urlSession(
@@ -606,11 +845,35 @@ extension RelayDaemonService: URLSessionWebSocketDelegate {
         didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
         reason: Data?
     ) {
+        let isCurrent = stateLock.withLock { self.task === webSocketTask }
+        guard isCurrent else { return }
         Logger.warn("RelayDaemon", "websocket closed", data: ["code": String(closeCode.rawValue)])
         let rawCode = closeCode.rawValue
         let reasonPrefix = RelayCloseCodes.isRetryableAgentAbsence(rawCode)
             ? "agent_retryable_absence"
             : "websocket_closed"
-        handleDisconnected(reason: "\(reasonPrefix)_\(rawCode)")
+        handleDisconnected(reason: "\(reasonPrefix)_\(rawCode)", forTask: webSocketTask)
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        guard let wsTask = task as? URLSessionWebSocketTask else { return }
+        let isCurrent = stateLock.withLock { self.task === wsTask }
+        guard isCurrent else { return }
+
+        if let status = recordHandshakeHTTPRejectionIfPresent(for: wsTask) {
+            handleDisconnected(reason: "http_\(status)", forTask: wsTask)
+            return
+        }
+
+        if let error {
+            stateLock.withLock {
+                self.lastError = error.localizedDescription
+            }
+            handleDisconnected(reason: "task_failed", forTask: wsTask)
+        }
     }
 }

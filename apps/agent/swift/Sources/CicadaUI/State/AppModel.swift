@@ -30,7 +30,8 @@ public final class AppModel: ObservableObject {
             sentinelClient: .init(),
             sleepHoldClient: .init(),
             configStore: .init(),
-            sentryConfigStore: .init()
+            sentryConfigStore: .init(),
+            daemonClient: .init()
         )
     }
 
@@ -38,10 +39,15 @@ public final class AppModel: ObservableObject {
         sentinelClient: UdsSentinelControlClient,
         sleepHoldClient: SleepHoldControlClient,
         configStore: ConfigStore,
-        sentryConfigStore: SentryConfigStore
+        sentryConfigStore: SentryConfigStore,
+        daemonClient: UdsDaemonControlClient? = nil
     ) {
         let sentinelsModel = SentinelsModel(client: sentinelClient)
-        let configModel = ConfigModel(store: configStore, sentryStore: sentryConfigStore)
+        let configModel = ConfigModel(
+            store: configStore,
+            sentryStore: sentryConfigStore,
+            daemonClient: daemonClient
+        )
         // 注入 ConfigModel 弱引用，供 readiness 映射拿 triggersOn/notifOn
         sentinelsModel.setConfigProvider(configModel)
 
@@ -56,6 +62,11 @@ public final class AppModel: ObservableObject {
     /// SleepHold 合盖防休眠守护是否已安装并正常响应（供宿主权限引导中心读取）。
     public var isSleepHoldReady: Bool {
         sleepHold.serviceInstalled && sleepHold.serviceResponding
+    }
+
+    /// SleepHold 合盖防休眠租约当前是否激活（供宿主权限引导中心同步开关状态）。
+    public var isSleepHoldActive: Bool {
+        sleepHold.isActive
     }
 
     /// 供宿主权限引导中心主动刷新 SleepHold 状态。
@@ -114,8 +125,8 @@ public final class AppModel: ObservableObject {
     func refreshAll() async -> Bool {
         async let s = sentinels.refresh()
         async let h = sleepHold.refresh()
-        let (sentinelOk, _) = await (s, h)
-        localInstrument.refreshFromHost(deviceId: config.draft.deviceId)
+        async let l: Void = localInstrument.refreshFromHostAsync(deviceId: config.draft.deviceId)
+        let (sentinelOk, _, _) = await (s, h, l)
         return sentinelOk
     }
 

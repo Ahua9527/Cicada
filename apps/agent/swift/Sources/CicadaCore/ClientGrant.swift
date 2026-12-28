@@ -85,6 +85,7 @@ public final class ClientGrantStore {
     public static let defaultTtlMs: Int64 = 30 * 24 * 60 * 60 * 1000
     public static let maxTtlMs: Int64 = 180 * 24 * 60 * 60 * 1000
 
+    private let lock = NSLock()
     private let path: String
     private let fm: FileManager
 
@@ -100,11 +101,20 @@ public final class ClientGrantStore {
         commands: [String],
         ttlMs: Int64,
         replaceExistingMatchingClient: Bool = false,
+        existingToken: String? = nil,
         now: Date = Date()
     ) throws -> ClientGrantCreateResult {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         let ttl = min(max(ttlMs, 1), Self.maxTtlMs)
-        let token = "\(Self.tokenPrefix)\(Self.randomBase64URL(byteCount: 32))"
+        let token: String
+        if let provided = existingToken?.trimmingCharacters(in: .whitespacesAndNewlines), !provided.isEmpty {
+            guard provided.hasPrefix(Self.tokenPrefix), provided.count >= 24 else {
+                throw ClientGrantStoreError.invalidToken
+            }
+            token = provided
+        } else {
+            token = "\(Self.tokenPrefix)\(Self.randomBase64URL(byteCount: 32))"
+        }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = trimmedName.isEmpty ? "Client" : trimmedName
         let trimmedClientId = clientId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -122,34 +132,42 @@ public final class ClientGrantStore {
             createdAt: nowMs,
             updatedAt: nowMs
         )
-        var grants = try list()
-        var supersededGrants: [ClientGrant] = []
-        if replaceExistingMatchingClient {
-            for idx in grants.indices {
-                let existing = grants[idx]
-                guard existing.deviceId == deviceId,
-                      existing.revokedAt == nil,
-                      existing.expiresAt > nowMs
-                else { continue }
+        return try lock.withLock {
+            var grants = try listUnlocked()
+            var supersededGrants: [ClientGrant] = []
+            if replaceExistingMatchingClient {
+                for idx in grants.indices {
+                    let existing = grants[idx]
+                    guard existing.deviceId == deviceId,
+                          existing.revokedAt == nil,
+                          existing.expiresAt > nowMs
+                    else { continue }
 
-                let matchesByClientId = normalizedClientId != nil && existing.clientId == normalizedClientId
-                let isLegacyClient = existing.clientId == nil || existing.clientId == "ios-client"
-                let matchesLegacyName = isLegacyClient
-                    && existing.name.caseInsensitiveCompare(resolvedName) == .orderedSame
+                    let matchesByClientId = normalizedClientId != nil && existing.clientId == normalizedClientId
+                    let isLegacyClient = existing.clientId == nil || existing.clientId == "ios-client"
+                    let matchesLegacyName = isLegacyClient
+                        && existing.name.caseInsensitiveCompare(resolvedName) == .orderedSame
 
-                if matchesByClientId || matchesLegacyName {
-                    let revoked = existing.revoked(now: nowMs)
-                    grants[idx] = revoked
-                    supersededGrants.append(revoked)
+                    if matchesByClientId || matchesLegacyName {
+                        let revoked = existing.revoked(now: nowMs)
+                        grants[idx] = revoked
+                        supersededGrants.append(revoked)
+                    }
                 }
             }
+            grants.append(grant)
+            try save(grants)
+            return ClientGrantCreateResult(grant: grant, token: token, supersededGrants: supersededGrants)
         }
-        grants.append(grant)
-        try save(grants)
-        return ClientGrantCreateResult(grant: grant, token: token, supersededGrants: supersededGrants)
     }
 
     public func list() throws -> [ClientGrant] {
+        try lock.withLock {
+            try listUnlocked()
+        }
+    }
+
+    private func listUnlocked() throws -> [ClientGrant] {
         guard fm.fileExists(atPath: path) else {
             return []
         }
@@ -164,20 +182,30 @@ public final class ClientGrantStore {
 
     public func revoke(grantId: String, now: Date = Date()) throws -> ClientGrant {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-        var grants = try list()
-        guard let index = grants.firstIndex(where: { $0.grantId == grantId }) else {
-            throw ClientGrantStoreError.notFound
+        return try lock.withLock {
+            var grants = try listUnlocked()
+            guard let index = grants.firstIndex(where: { $0.grantId == grantId }) else {
+                throw ClientGrantStoreError.notFound
+            }
+            let revoked = grants[index].revoked(now: nowMs)
+            grants[index] = revoked
+            try save(grants)
+            return revoked
         }
-        let revoked = grants[index].revoked(now: nowMs)
-        grants[index] = revoked
-        try save(grants)
-        return revoked
     }
 
-    public func authorize(grantId: String, command: String, now: Date = Date()) -> ClientGrantAuthorization {
+    public func authorize(
+        grantId: String,
+        deviceId: String? = nil,
+        command: String,
+        now: Date = Date()
+    ) -> ClientGrantAuthorization {
         guard let grants = try? list(),
               let grant = grants.first(where: { $0.grantId == grantId }) else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Client grant is unknown.")
+        }
+        if let deviceId, grant.deviceId != deviceId {
+            return ClientGrantAuthorization(allowed: false, code: "device_mismatch", error: "Client grant is not authorized for this device.")
         }
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         if grant.revokedAt != nil {
@@ -207,13 +235,18 @@ public final class ClientGrantStore {
         guard let grants = try? list() else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Capability token is unknown.")
         }
-        guard let grant = grants.first(where: { Self.constantTimeEqual($0.tokenHash, targetHash) }) else {
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let matchingGrants = grants.filter { Self.constantTimeEqual($0.tokenHash, targetHash) }
+        guard !matchingGrants.isEmpty else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Capability token is unknown.")
         }
+        // 优先命中同设备且仍有效的授权，避免使用 --token 重新签发时被历史已撤销条目遮蔽。
+        let grant = matchingGrants.first(where: { $0.deviceId == deviceId && $0.revokedAt == nil && nowMs < $0.expiresAt })
+            ?? matchingGrants.last(where: { $0.deviceId == deviceId })
+            ?? matchingGrants.last!
         guard grant.deviceId == deviceId else {
             return ClientGrantAuthorization(allowed: false, code: "device_mismatch", error: "Capability token is not authorized for this device.")
         }
-        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         if grant.revokedAt != nil {
             return ClientGrantAuthorization(allowed: false, code: "grant_revoked", error: "Client grant has been revoked.")
         }
@@ -297,18 +330,10 @@ public final class ClientGrantStore {
     }
 
     private func save(_ grants: [ClientGrant]) throws {
-        let directory = (path as NSString).deletingLastPathComponent
-        try fm.createDirectory(atPath: directory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(grants)
-        let tempPath = path + ".tmp"
-        try data.write(to: URL(fileURLWithPath: tempPath), options: .atomic)
-        _ = chmod(tempPath, 0o600)
-        if fm.fileExists(atPath: path) {
-            try fm.removeItem(atPath: path)
-        }
-        try fm.moveItem(atPath: tempPath, toPath: path)
+        try AtomicFileWriter.writePrivate(data, to: path, fileManager: fm)
     }
 
     public static func normalizeCommands(_ commands: [String]) -> [String] {
@@ -354,6 +379,7 @@ public final class ClientGrantStore {
 
 public enum ClientGrantStoreError: Error {
     case notFound
+    case invalidToken
 }
 
 public extension ControlScope {
@@ -361,8 +387,6 @@ public extension ControlScope {
         .readStatus,
         .controlWorkSession,
         .controlPrivacyShield,
-        .runTests,
-        .readTestLogs,
         .systemHighRisk,
     ]
 
@@ -370,8 +394,6 @@ public extension ControlScope {
         .readStatus,
         .controlWorkSession,
         .controlPrivacyShield,
-        .runTests,
-        .readTestLogs,
     ]
 
     static func commands(for scopes: [ControlScope]) -> [String] {
@@ -385,12 +407,6 @@ public extension ControlScope {
         }
         if set.contains(.controlPrivacyShield) {
             result.append(contentsOf: ["privacy_shield_enable", "privacy_shield_disable"])
-        }
-        if set.contains(.runTests) {
-            result.append(contentsOf: ["test_run_start", "test_run_cancel"])
-        }
-        if set.contains(.readTestLogs) {
-            result.append(contentsOf: ["test_run_status", "test_run_logs"])
         }
         if set.contains(.systemHighRisk) {
             result.append(contentsOf: ["lock", "sentry_start", "sentry_stop", "sentry_unlock"])

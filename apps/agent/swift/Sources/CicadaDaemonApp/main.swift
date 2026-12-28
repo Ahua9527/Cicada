@@ -36,6 +36,7 @@ final class DaemonRuntime {
 
     func start() -> Int32 {
         signal(SIGPIPE, SIG_IGN)
+        Logger.enableFileLogging(at: RuntimePaths.daemonLogPath)
         guard acquireInstanceLock() else {
             Logger.info("Daemon", "cicada-agent already running (lock held), exiting duplicate instance")
             return 0
@@ -53,15 +54,7 @@ final class DaemonRuntime {
 
         let gateway = MacOSCommandGateway()
         commandGateway = gateway
-        let notifier = UdsNotifier(autoStart: true)
-
-        // 启动即进入默认工作会话防休眠（原生断言 + SleepHold 合盖租约），失败不阻塞启动。
-        let startupHoldResult = gateway.execute(command: RemoteCommand.workSessionStart.rawValue)
-        Logger.info(
-            "Daemon",
-            "启动自动防休眠",
-            data: ["success": "\(startupHoldResult.success)", "message": startupHoldResult.message]
-        )
+        let notifier = UdsNotifier(autoStart: false)
 
         let relayService = RelayDaemonService(config: config, commandGateway: gateway, notifier: notifier)
         service = relayService
@@ -112,6 +105,13 @@ final class DaemonRuntime {
             identity: identity,
             grantStore: grantStore,
             pairingCoordinator: coordinator,
+            relayURLProvider: {
+                guard let latest = try? ConfigStore().load(),
+                      !latest.isPlaceholderRelayURL
+                else { return nil }
+                return latest.relayURL
+            },
+            modelTag: Self.detectPairingModelTag(),
             commandExecutor: { command, params in
                 gateway.execute(command: command, params: params)
             }
@@ -146,7 +146,8 @@ final class DaemonRuntime {
                         let result = try relayService.createClientGrant(
                             name: request.name ?? "Client",
                             commands: request.commands ?? ["ping", "status"],
-                            ttlMs: request.ttlMs ?? ClientGrantStore.defaultTtlMs
+                            ttlMs: request.ttlMs ?? ClientGrantStore.defaultTtlMs,
+                            existingToken: request.existingToken
                         )
                         return DaemonControlResponse(
                             ok: true,
@@ -189,7 +190,8 @@ final class DaemonRuntime {
                         )
                     }
                 case .powerAssertionStart:
-                    let result = self.commandGateway?.execute(command: RemoteCommand.workSessionStart.rawValue)
+                    let holder = request.holder ?? "manual"
+                    let result = self.commandGateway?.acquirePowerHold(holder: holder)
                         ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     return DaemonControlResponse(
                         ok: result.success,
@@ -198,10 +200,9 @@ final class DaemonRuntime {
                         commandResult: result
                     )
                 case .powerAssertionStop:
-                    let result = self.commandGateway?.execute(
-                        command: RemoteCommand.workSessionStop.rawValue,
-                        params: ["disable_privacy_shield": false]
-                    ) ?? CommandExecutionResult(success: false, message: "gateway unavailable")
+                    let holder = request.holder ?? "manual"
+                    let result = self.commandGateway?.releasePowerHold(holder: holder)
+                        ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     return DaemonControlResponse(
                         ok: result.success,
                         code: result.success ? nil : "power_assertion_stop_failed",
@@ -256,19 +257,22 @@ final class DaemonRuntime {
                         )
                     }
                 case .pairingChallengeCreate:
-                    guard let coordinator = self.localServer?.pairingCoordinator else {
+                    guard let localServer = self.localServer,
+                          localServer.isRunning,
+                          let boundPort = localServer.listeningPort
+                    else {
                         return DaemonControlResponse(
                             ok: false,
-                            code: "local_server_unavailable",
-                            error: "Local pairing coordinator is unavailable"
+                            code: "local_server_disabled",
+                            error: "同网直连未开启或局域网端口未就绪，请先开启同网直连"
                         )
                     }
-                    let challenge = coordinator.createChallenge()
+                    let challenge = localServer.pairingCoordinator.createChallenge()
                     return DaemonControlResponse(
                         ok: true,
                         pairingCode: challenge.displayCode,
                         pairingExpiresAtMs: challenge.expiresAtMs,
-                        localControlPort: self.localServer?.listeningPort
+                        localControlPort: boundPort
                     )
                 case .pairingPendingList:
                     let pending = self.localServer?.pairingCoordinator.pendingRequests() ?? []
@@ -324,9 +328,15 @@ final class DaemonRuntime {
                     )
                 case .workSessionStart:
                     let minutes = request.leaseMinutes ?? self.policyStore.load().defaultLeaseMinutes
+                    var execParams: [String: Any] = ["lease_minutes": minutes]
+                    if let extra = request.params {
+                        for (k, v) in extra {
+                            execParams[k] = v
+                        }
+                    }
                     let result = self.commandGateway?.execute(
                         command: RemoteCommand.workSessionStart.rawValue,
-                        params: ["lease_minutes": minutes]
+                        params: execParams
                     ) ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     let remaining = self.commandGateway?.workSessionManager.currentSnapshot()?.remainingSeconds
                     return DaemonControlResponse(
@@ -337,9 +347,15 @@ final class DaemonRuntime {
                         workSessionRemainingSeconds: remaining
                     )
                 case .workSessionStop:
+                    var execParams: [String: Any] = ["disable_privacy_shield": false]
+                    if let extra = request.params {
+                        for (k, v) in extra {
+                            execParams[k] = v
+                        }
+                    }
                     let result = self.commandGateway?.execute(
                         command: RemoteCommand.workSessionStop.rawValue,
-                        params: ["disable_privacy_shield": false]
+                        params: execParams
                     ) ?? CommandExecutionResult(success: false, message: "gateway unavailable")
                     return DaemonControlResponse(
                         ok: result.success,
@@ -349,11 +365,42 @@ final class DaemonRuntime {
                         workSessionRemainingSeconds: 0
                     )
                 case .workSessionStatus:
-                    let remaining = self.commandGateway?.workSessionManager.currentSnapshot()?.remainingSeconds ?? 0
+                    let snapshot = self.commandGateway?.workSessionManager.currentSnapshot()
+                    let remaining = snapshot?.remainingSeconds ?? 0
+                    let cap = self.commandGateway?.nativeCapabilitySnapshot()
+                    let noSleepActive = (cap?.noSleepAssertionActive == true) || (cap?.sleepHoldActive == true)
+                    var statusData: [String: String] = [
+                        "no_sleep_active": noSleepActive ? "true" : "false",
+                        "sleep_hold_active": (cap?.sleepHoldActive == true) ? "true" : "false",
+                    ]
+                    if let snapshot {
+                        statusData["work_session_id"] = snapshot.sessionId
+                        statusData["lease_minutes"] = String(snapshot.leaseMinutes)
+                    }
                     return DaemonControlResponse(
                         ok: true,
+                        commandResult: CommandExecutionResult(
+                            success: true,
+                            message: "ok",
+                            data: statusData
+                        ),
                         workSessionRemainingSeconds: remaining
                     )
+                case .relayConfigReload:
+                    do {
+                        let updatedConfig = try ConfigStore().load()
+                        relayService.reloadConfiguration(
+                            updatedConfig,
+                            enrollmentCode: request.enrollmentCode
+                        )
+                        return DaemonControlResponse(ok: true)
+                    } catch {
+                        return DaemonControlResponse(
+                            ok: false,
+                            code: "relay_config_reload_failed",
+                            error: String(describing: error)
+                        )
+                    }
                 }
             }
             controlServer = server
@@ -384,7 +431,24 @@ final class DaemonRuntime {
         signalSources = [intSource, termSource]
     }
 
+    private static func detectPairingModelTag() -> String {
+        var size = 0
+        sysctlbyname("hw.model", nil, &size, nil, 0)
+        guard size > 0 else { return "macbook_pro" }
+        var buf = [CChar](repeating: 0, count: size)
+        sysctlbyname("hw.model", &buf, &size, nil, 0)
+        let model = String(cString: buf).lowercased()
+        if model.contains("macstudio") || model.hasPrefix("mac13,1") || model.hasPrefix("mac13,2") || model.hasPrefix("mac14,13") || model.hasPrefix("mac14,14") {
+            return "mac_studio"
+        }
+        if model.contains("macmini") || model.hasPrefix("mac14,3") || model.hasPrefix("mac14,12") || model.hasPrefix("mac16,10") || model.hasPrefix("mac16,11") {
+            return "mac_mini"
+        }
+        return "macbook_pro"
+    }
+
     private func shutdown() {
+        commandGateway?.shutdown()
         localServer?.stop()
         controlServer?.stop()
         service?.stop()

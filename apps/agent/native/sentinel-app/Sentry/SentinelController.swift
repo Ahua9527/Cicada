@@ -152,30 +152,41 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
     }
 
     func openMainWindow() -> SentinelCommandResult {
-        // 去重:已有可见控制中心窗口则只置前,不再调 opener 新建
-        // (历史上 openWindow 有 label bridge / MenuBarExtra content 两个环境来源,
-        // 各自首调各建一窗,用户会看到两个控制中心重叠)。
-        if let existing = NSApp.windows.first(where: { Self.isControlCenterWindow($0) && $0.isVisible }) {
+        // 去重:已有可见或最小化的控制中心窗口则直接还原并置前,不再调 opener 新建重复窗口。
+        if let existing = NSApp.windows.first(where: { Self.isControlCenterWindow($0) && ($0.isVisible || $0.isMiniaturized) }) {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
+            }
             existing.makeKeyAndOrderFront(nil)
             return result(ok: true, code: nil, message: "Sentry window focused")
         }
 
         let hadOpenableWindow = NSApp.windows.contains { $0.canBecomeKey || $0.isVisible }
-        mainWindowOpener?()
-
         guard mainWindowOpener != nil || hadOpenableWindow || !NSApp.windows.isEmpty else {
             return result(ok: false, code: "window_unavailable", message: "Sentry window unavailable")
         }
 
+        // 先切回 .regular 再触发 WindowGroup opener，确保新创建窗口直接获焦置前而不落到其他应用后方。
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        // 仅对主控制中心窗口置前,避免菜单栏 Extra/警戒窗口等被意外抬升。
-        // (原实现按 `identifier == "main"` 匹配——SwiftUI 不会把 WindowGroup id 写到
-        // NSWindow.identifier,从未生效;改用特征谓词。)
-        for window in NSApp.windows where Self.isControlCenterWindow(window) {
-            window.makeKeyAndOrderFront(nil)
+        mainWindowOpener?()
+
+        let bringFront: @MainActor () -> Void = {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows where Self.isControlCenterWindow(window) {
+                if window.isMiniaturized {
+                    window.deminiaturize(nil)
+                }
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        bringFront()
+        if !NSApp.windows.contains(where: { Self.isControlCenterWindow($0) && $0.isVisible }) {
+            Task { @MainActor in
+                bringFront()
+            }
         }
         return result(ok: true, code: nil, message: "Sentry window opened")
     }
@@ -254,6 +265,7 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
 
     private func startFromWelcomeIfLocked() {
         guard viewModel.status == .welcome else { return }
+        guard SentryConfigurationManager.shared.hasTriggerEnabled else { return }
         guard sentry == nil || sentry?.currentStatus == .idle else { return }
         guard let isLocked = isMacLockedProvider(), isLocked else { return }
         _ = start()

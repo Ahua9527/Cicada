@@ -6,7 +6,7 @@ Relay emits JSON logs to the Cloudflare Workers runtime. Request events use thes
 
 | Field | Meaning |
 |---|---|
-| `request_id` | Correlation ID returned as `X-Request-ID` on failures. |
+| `request_id` | Correlation ID returned as `X-Request-ID` on all non-101 HTTP responses. |
 | `route` | Normalized route; live session identifiers are replaced by `:liveSession`. |
 | `status` | HTTP status, including WebSocket `101`. |
 | `error_type` | `client_error`, `server_error`, or the caught error class. |
@@ -42,7 +42,7 @@ Logpush destination. Use five-minute rolling windows:
 |---|---|
 | Relay 5xx | At least 20 requests with `status >= 500`, and more than 1% of requests. |
 | WebSocket upgrade failures | At least 20 events with `websocket_outcome=upgrade_failed`, and more than 5% of WebSocket upgrade attempts. |
-| Durable Object exceptions | More than 5 error events with `do_operation` present. |
+| Durable Object exceptions | More than 5 events with `level=error` AND `do_operation` present (require `level=error` so client 4xx/429 rejections on DO-backed routes do not page on-call). |
 | Replay rejection spike | `security_event=agent_registration_replayed` count is at least 3 times the same weekday/time baseline. |
 | Enrollment rejections | Any `security_event=agent_enrollment_rejected`; repeated `reason=agent_enrollment_code_invalid` suggests code guessing. |
 | Rate-limit spike | `status=429` count is at least 3 times the same weekday/time baseline. Relay rate-limit 429s come from each Worker instance's (isolate's) independent, best-effort counter: 100 requests per minute per client IP, not a global limit. |

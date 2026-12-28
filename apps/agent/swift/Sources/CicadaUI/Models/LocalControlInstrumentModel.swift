@@ -39,12 +39,12 @@ public struct AuthorizedClientRecord: Identifiable, Codable, Equatable, Sendable
         let expiresDate = Date(timeIntervalSince1970: Double(grant.expiresAt) / 1000.0)
         let createdDate = Date(timeIntervalSince1970: Double(grant.createdAt) / 1000.0)
         let daysLeft = max(0, Int(ceil(expiresDate.timeIntervalSinceNow / 86_400.0)))
-        let hasTest = grant.allowedCommands.contains("test_run_start")
         let hasShield = grant.allowedCommands.contains("privacy_shield_enable")
+        let hasHighRisk = grant.allowedCommands.contains("lock") || grant.allowedCommands.contains("sentry_start")
         var tags: [String] = [Self.pairedTimeFormatter.string(from: createdDate) + " 配对"]
         if hasShield { tags.append("隐私幕帘") }
-        if hasTest { tags.append("远程测试") }
-        if !hasShield && !hasTest { tags.append("基础控制") }
+        if hasHighRisk { tags.append("锁屏守护") }
+        if !hasShield && !hasHighRisk { tags.append("基础控制") }
         tags.append("剩余 \(daysLeft) 天")
 
         return AuthorizedClientRecord(
@@ -86,7 +86,10 @@ public enum AwayProtectionMode: String, CaseIterable, Identifiable, Sendable {
 
 private struct DaemonRuntimeFileSnapshot: Decodable {
     let connectionState: String?
+    let updatedAt: Int64?
     let lastRttMs: Int?
+    let lastHttpStatus: Int?
+    let lastError: String?
     let publicKeyFingerprint: String?
 }
 
@@ -104,13 +107,10 @@ public enum LidSleepToggleOutcome: Equatable, Sendable {
 public final class LocalInstrumentModel: ObservableObject {
     /// 防休眠租约滑块比例（0.0...1.0，对应 30 分钟 ~ 4 小时）。
     @Published public var leaseFraction: Double = 0.57
-    /// 本地是否允许 Headless Test 的固定 Profile（与 `LocalPolicyStore` 同步）。
-    @Published public var swiftpmEnabled: Bool = true
-    @Published public var xcodebuildEnabled: Bool = false
-    /// Headless Test 目标仓库目录（留空则使用默认工作区）。
-    @Published public var testWorkspacePath: String = ""
     /// 局域网 Bonjour (`_cicada._tcp`) 广播开关（仅公开指纹，绝不自动授权）。
     @Published public var bonjourEnabled: Bool = true
+    /// 租约到期后自动触发系统锁屏（保护离席桌面）。
+    @Published public var autoLockOnLeaseExpiry: Bool = false
     /// 一次性 6 位配对短码。
     @Published public private(set) var pairingCode: String
     /// 本机 Ed25519 公钥指纹短预览（供界面展示）。
@@ -124,6 +124,8 @@ public final class LocalInstrumentModel: ObservableObject {
     /// 来自 daemon-runtime 的真实 Relay 连接状态与实测 RTT。
     @Published public private(set) var daemonConnectionState: String = "idle"
     @Published public private(set) var relayRttMs: Int?
+    /// 最近一次 Relay 握手或连接错误（如 HTTP 401/403/409 注册码失效提示）。
+    @Published public private(set) var relayLastError: String?
     /// 最近 12 次真实测得的 Relay RTT 历史（毫秒），供转发页曲线展示。
     @Published public private(set) var rttHistory: [Int] = []
     /// LAN 直连监听端口（若 Bonjour 服务正在运行）。
@@ -147,6 +149,11 @@ public final class LocalInstrumentModel: ObservableObject {
     private let daemonClient: UdsDaemonControlClient?
     private let daemonStatePath: String?
     private let lanAddressProvider: () -> String?
+    private let cachedHostName: String = Host.current().localizedName ?? "Mac"
+    private var isRefreshingHost = false
+    private var lastSyncedPolicyLeaseMinutes: Int?
+    private var policyMutationGeneration: UInt64 = 0
+    private var lastObservedDaemonStateUpdatedAt: Int64?
 
     public init(
         pairingCode: String? = nil,
@@ -190,94 +197,198 @@ public final class LocalInstrumentModel: ObservableObject {
         return model
     }
 
-    /// 刷新真实本机状态：Relay 连通性与 RTT、Ed25519 指纹、策略、已授权列表与待审批配对请求。
-    public func refreshFromHost(deviceId: String? = nil) {
-        if let identityStore {
-            if let identity = (try? identityStore.load()) ?? (deviceId.flatMap { try? identityStore.loadOrCreate(identityId: $0) }) {
-                fullPublicKeyFingerprint = identity.publicKeyFingerprint
-                publicKeyFingerprint = identity.shortPublicKeyFingerprint
-            }
-        }
+    private struct HostRefreshSnapshot: Sendable {
+        let fullFingerprint: String?
+        let shortFingerprint: String?
+        let connectionState: String?
+        let daemonStateUpdatedAt: Int64?
+        let lastRttMs: Int?
+        let lastError: String?
+        let policy: LocalPolicy?
+        let localControlPort: UInt16?
+        let grants: [AuthorizedClientRecord]?
+        let pendingRequests: [PendingPairingRequest]?
+        let activePairingCode: String?
+        let hasActiveChallenge: Bool
+        let activeLeaseRemainingSeconds: Int?
+        let noSleepActive: Bool?
+        let daemonReachable: Bool
+    }
 
-        if let daemonStatePath,
-           let data = try? Data(contentsOf: URL(fileURLWithPath: daemonStatePath)),
-           let runtime = try? JSONDecoder().decode(DaemonRuntimeFileSnapshot.self, from: data)
-        {
-            daemonConnectionState = runtime.connectionState ?? "idle"
-            relayRttMs = runtime.lastRttMs
-            if daemonConnectionState == "connected", let rtt = runtime.lastRttMs, rtt > 0 {
+    /// 异步刷新真实本机状态（所有 UDS POSIX socket 与文件 I/O 均在后台线程执行，零主线程阻塞）。
+    public func refreshFromHost(deviceId: String? = nil) {
+        Task { [weak self] in
+            await self?.refreshFromHostAsync(deviceId: deviceId)
+        }
+    }
+
+    public func refreshFromHostAsync(deviceId: String? = nil) async {
+        guard !isRefreshingHost else { return }
+        isRefreshingHost = true
+        defer { isRefreshingHost = false }
+
+        let identityStore = self.identityStore
+        let daemonStatePath = self.daemonStatePath
+        let daemonClient = self.daemonClient
+        let policyStore = self.policyStore
+        let grantStore = self.grantStore
+
+        let startPolicyGeneration = policyMutationGeneration
+
+        let snapshot = await Task.detached(priority: .utility) { () -> HostRefreshSnapshot in
+            var fullFp: String?
+            var shortFp: String?
+            if let identityStore {
+                if let identity = (try? identityStore.load()) ?? (deviceId.flatMap { try? identityStore.loadOrCreate(identityId: $0) }) {
+                    fullFp = identity.publicKeyFingerprint
+                    shortFp = identity.shortPublicKeyFingerprint
+                }
+            }
+
+            var connState: String?
+            var stateUpdatedAt: Int64?
+            var rttMs: Int?
+            var lastErr: String?
+            if let daemonStatePath,
+               let data = try? Data(contentsOf: URL(fileURLWithPath: daemonStatePath)),
+               let runtime = try? JSONDecoder().decode(DaemonRuntimeFileSnapshot.self, from: data)
+            {
+                connState = runtime.connectionState ?? "idle"
+                stateUpdatedAt = runtime.updatedAt
+                rttMs = runtime.lastRttMs
+                lastErr = runtime.lastError
+                if fullFp == nil, let fp = runtime.publicKeyFingerprint, fp.count >= 8 {
+                    fullFp = fp
+                    shortFp = "\(fp.prefix(4))…\(fp.suffix(4))"
+                }
+            }
+
+            var policy: LocalPolicy?
+            var port: UInt16?
+            var grants: [AuthorizedClientRecord]?
+            var pendingRequests: [PendingPairingRequest]?
+            var activeCode: String?
+            var hasChallenge = false
+            var remainingSec: Int?
+            var noSleepActive: Bool?
+            var responded = false
+
+            if let daemonClient {
+                if let policyResp = try? daemonClient.localPolicyGet(), policyResp.ok {
+                    responded = true
+                    policy = policyResp.localPolicy
+                    port = policyResp.localControlPort
+                } else if let policyStore {
+                    policy = policyStore.load()
+                }
+
+                if let grantsResp = try? daemonClient.grantList(),
+                   grantsResp.ok,
+                   let list = grantsResp.clientGrants
+                {
+                    responded = true
+                    grants = list.filter(\.active).map(AuthorizedClientRecord.fromGrant)
+                } else if let grantStore, let active = try? grantStore.activeGrants() {
+                    grants = active.map(AuthorizedClientRecord.fromGrant)
+                }
+
+                if let pendingResp = try? daemonClient.pairingPendingList(),
+                   pendingResp.ok
+                {
+                    responded = true
+                    pendingRequests = pendingResp.pendingPairingRequests
+                    if let code = pendingResp.pairingCode, !code.isEmpty {
+                        activeCode = code
+                        hasChallenge = true
+                    }
+                    if let p = pendingResp.localControlPort {
+                        port = p
+                    }
+                }
+
+                if let wsResp = try? daemonClient.workSessionStatus(), wsResp.ok {
+                    responded = true
+                    remainingSec = max(0, wsResp.workSessionRemainingSeconds ?? 0)
+                    if let rawNoSleep = wsResp.commandResult?.data?["no_sleep_active"] {
+                        noSleepActive = (rawNoSleep == "true")
+                    }
+                }
+            } else {
+                if let policyStore {
+                    policy = policyStore.load()
+                }
+                if let grantStore, let active = try? grantStore.activeGrants() {
+                    grants = active.map(AuthorizedClientRecord.fromGrant)
+                }
+            }
+
+            return HostRefreshSnapshot(
+                fullFingerprint: fullFp,
+                shortFingerprint: shortFp,
+                connectionState: connState,
+                daemonStateUpdatedAt: stateUpdatedAt,
+                lastRttMs: rttMs,
+                lastError: lastErr,
+                policy: policy,
+                localControlPort: responded ? port : nil,
+                grants: grants,
+                pendingRequests: pendingRequests,
+                activePairingCode: activeCode,
+                hasActiveChallenge: responded && hasChallenge,
+                activeLeaseRemainingSeconds: remainingSec,
+                noSleepActive: noSleepActive,
+                daemonReachable: responded
+            )
+        }.value
+
+        if let fullFp = snapshot.fullFingerprint, let shortFp = snapshot.shortFingerprint {
+            fullPublicKeyFingerprint = fullFp
+            publicKeyFingerprint = shortFp
+        }
+        if daemonClient != nil && !snapshot.daemonReachable {
+            // 守护进程离线时绝不凭磁盘旧 daemon.state.json 伪报「远程已连接」。
+            daemonConnectionState = "disconnected"
+            relayRttMs = nil
+            relayLastError = nil
+        } else if let connState = snapshot.connectionState {
+            daemonConnectionState = connState
+            relayRttMs = snapshot.lastRttMs
+            relayLastError = (connState == "connected") ? nil : snapshot.lastError
+            if connState == "connected",
+               let rtt = snapshot.lastRttMs,
+               rtt > 0,
+               snapshot.daemonStateUpdatedAt == nil || snapshot.daemonStateUpdatedAt != lastObservedDaemonStateUpdatedAt
+            {
+                lastObservedDaemonStateUpdatedAt = snapshot.daemonStateUpdatedAt
                 rttHistory.append(rtt)
                 if rttHistory.count > 12 {
                     rttHistory.removeFirst(rttHistory.count - 12)
                 }
             }
-            if fullPublicKeyFingerprint.isEmpty, let fp = runtime.publicKeyFingerprint, fp.count >= 8 {
-                fullPublicKeyFingerprint = fp
-                publicKeyFingerprint = "\(fp.prefix(4))…\(fp.suffix(4))"
-            }
         }
-
-        if let daemonClient {
-            var responded = false
-
-            if let policyResp = try? daemonClient.localPolicyGet(), policyResp.ok {
-                responded = true
-                if let policy = policyResp.localPolicy {
-                    applyPolicy(policy)
-                }
-                localControlPort = policyResp.localControlPort
-            } else if let policyStore {
-                applyPolicy(policyStore.load())
-            }
-
-            if let grantsResp = try? daemonClient.grantList(),
-               grantsResp.ok,
-               let grants = grantsResp.clientGrants
-            {
-                responded = true
-                authorizedClients = grants.filter(\.active).map(AuthorizedClientRecord.fromGrant)
-            } else if let grantStore, let active = try? grantStore.activeGrants() {
-                authorizedClients = active.map(AuthorizedClientRecord.fromGrant)
-            }
-
-            if let pendingResp = try? daemonClient.pairingPendingList(),
-               pendingResp.ok
-            {
-                responded = true
-                if let pending = pendingResp.pendingPairingRequests {
-                    pendingPairingRequests = pending
-                }
-                if let activeCode = pendingResp.pairingCode, !activeCode.isEmpty {
-                    pairingCode = activeCode
-                    hasActiveDaemonChallenge = true
-                } else {
-                    hasActiveDaemonChallenge = false
-                }
-                if let port = pendingResp.localControlPort {
-                    localControlPort = port
-                }
-            }
-
-            if let wsResp = try? daemonClient.workSessionStatus(), wsResp.ok {
-                responded = true
-                let remaining = max(0, wsResp.workSessionRemainingSeconds ?? 0)
+        if let policy = snapshot.policy, policyMutationGeneration == startPolicyGeneration {
+            applyPolicy(policy)
+        }
+        if let grants = snapshot.grants {
+            authorizedClients = grants
+        }
+        if let pending = snapshot.pendingRequests {
+            pendingPairingRequests = pending
+        }
+        if let activeCode = snapshot.activePairingCode {
+            pairingCode = activeCode
+        }
+        if daemonClient != nil {
+            isDaemonReachable = snapshot.daemonReachable
+            localControlPort = snapshot.localControlPort
+            hasActiveDaemonChallenge = snapshot.hasActiveChallenge
+            if let remaining = snapshot.activeLeaseRemainingSeconds {
                 activeLeaseRemainingSeconds = remaining
-                if remaining > 0 {
-                    nativePowerAssertionActive = true
-                }
             }
-
-            isDaemonReachable = responded
-            if !responded {
-                localControlPort = nil
-                hasActiveDaemonChallenge = false
-            }
-        } else {
-            if let policyStore {
-                applyPolicy(policyStore.load())
-            }
-            if let grantStore, let active = try? grantStore.activeGrants() {
-                authorizedClients = active.map(AuthorizedClientRecord.fromGrant)
+            if let liveNoSleep = snapshot.noSleepActive {
+                nativePowerAssertionActive = liveNoSleep
+            } else if let remaining = snapshot.activeLeaseRemainingSeconds {
+                nativePowerAssertionActive = remaining > 0
             }
         }
     }
@@ -294,49 +405,25 @@ public final class LocalInstrumentModel: ObservableObject {
         localControlPort != nil
     }
 
-    public var shortTestWorkspaceName: String {
-        let trimmed = testWorkspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "默认仓库" }
-        return URL(fileURLWithPath: trimmed).lastPathComponent
-    }
-
-    /// 将当前界面开关与租约时长持久化到 `LocalPolicyStore` 并同步通知 daemon（启停 Bonjour / 生效测试白名单）。
+    /// 将当前界面开关与租约时长持久化到 `LocalPolicyStore` 并异步同步通知 daemon（启停 Bonjour 与租约策略）。
     public func persistLocalPolicy() {
-        let existing = policyStore?.load() ?? LocalPolicy()
-        let trimmedWorkspace = testWorkspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let workspaceOpt: String? = trimmedWorkspace.isEmpty ? nil : trimmedWorkspace
-        let updatedProfiles = existing.testProfiles.map { profile in
-            LocalTestProfileConfig(
-                id: profile.id,
-                kind: profile.kind,
-                enabled: profile.kind == HeadlessTestProfile.swiftpm ? swiftpmEnabled : xcodebuildEnabled,
-                workspacePath: workspaceOpt,
-                packageSubpath: profile.packageSubpath,
-                projectSubpath: profile.projectSubpath,
-                scheme: profile.scheme,
-                destination: profile.destination
-            )
-        }
+        policyMutationGeneration &+= 1
         let policy = LocalPolicy(
             bonjourEnabled: bonjourEnabled,
-            swiftpmEnabled: swiftpmEnabled,
-            xcodebuildEnabled: xcodebuildEnabled,
             defaultLeaseMinutes: leaseMinutes,
-            autoLockOnLeaseExpiry: existing.autoLockOnLeaseExpiry,
-            defaultWorkspacePath: workspaceOpt,
-            testProfiles: updatedProfiles
+            autoLockOnLeaseExpiry: autoLockOnLeaseExpiry
         )
+        lastSyncedPolicyLeaseMinutes = policy.defaultLeaseMinutes
         try? policyStore?.save(policy)
-        if let resp = try? daemonClient?.localPolicySet(policy), resp.ok {
-            isDaemonReachable = true
-            localControlPort = resp.localControlPort
+        guard let daemonClient else { return }
+        Task { [weak self] in
+            let resp = await Task.detached(priority: .userInitiated) {
+                try? daemonClient.localPolicySet(policy)
+            }.value
+            guard let self, let resp, resp.ok else { return }
+            self.isDaemonReachable = true
+            self.localControlPort = resp.localControlPort
         }
-    }
-
-    public func updateTestWorkspacePath(_ path: String) {
-        testWorkspacePath = path
-        persistLocalPolicy()
-        toastMessage = "已切换目录：\(shortTestWorkspaceName)"
     }
 
     /// 根据租约滑块换算总分钟数（30 ~ 240 分钟）。
@@ -345,57 +432,85 @@ public final class LocalInstrumentModel: ObservableObject {
         return Int((30.0 + clamped * 210.0).rounded())
     }
 
-    /// 格式化为等宽时间读数 `HH:mm`（存在活跃倒计时租约时优先展示真实剩余时长）。
+    /// 格式化为等宽时间读数 `HH:mm`（拖动滑块时实时反映目标时长）。
     public var formattedLeaseDuration: String {
-        let totalMinutes: Int
-        if activeLeaseRemainingSeconds > 0 {
-            totalMinutes = max(1, Int(ceil(Double(activeLeaseRemainingSeconds) / 60.0)))
-        } else {
-            totalMinutes = leaseMinutes
-        }
+        let totalMinutes = leaseMinutes
         return String(format: "%02d:%02d", totalMinutes / 60, totalMinutes % 60)
     }
 
-    /// 持久化默认租约并驱动 daemon 真正启动/刷新带到期释放计时器的工作会话。
+    /// 首页主时钟读数：工作会话运行中优先显示真实剩余倒计时，否则显示滑块目标时长。
+    public var formattedDisplayLeaseDuration: String {
+        if activeLeaseRemainingSeconds > 0 {
+            let totalMinutes = max(1, Int(ceil(Double(activeLeaseRemainingSeconds) / 60.0)))
+            return String(format: "%02d:%02d", totalMinutes / 60, totalMinutes % 60)
+        }
+        return formattedLeaseDuration
+    }
+
+    /// 持久化默认租约并异步驱动 daemon 启动/刷新带到期释放计时器的工作会话。
     public func commitWorkSessionLease() {
         persistLocalPolicy()
-        if let resp = try? daemonClient?.workSessionStart(leaseMinutes: leaseMinutes), resp.ok {
-            activeLeaseRemainingSeconds = max(0, resp.workSessionRemainingSeconds ?? leaseMinutes * 60)
-            toastMessage = "将保持唤醒 \(formattedLeaseDuration)，到时自动恢复休眠"
-        } else {
-            toastMessage = "已设为保持唤醒 \(formattedLeaseDuration)"
+        let minutes = leaseMinutes
+        let formatted = formattedLeaseDuration
+        guard let daemonClient else {
+            toastMessage = "已保存默认唤醒时长 \(formatted)"
+            return
+        }
+        Task { [weak self] in
+            let resp = await Task.detached(priority: .userInitiated) {
+                try? daemonClient.workSessionStart(leaseMinutes: minutes)
+            }.value
+            guard let self else { return }
+            if let resp, resp.ok {
+                self.isDaemonReachable = true
+                self.activeLeaseRemainingSeconds = max(0, resp.workSessionRemainingSeconds ?? minutes * 60)
+                self.nativePowerAssertionActive = true
+                self.toastMessage = "将保持唤醒 \(formatted)，到时自动恢复休眠"
+            } else {
+                self.toastMessage = "后台服务未响应，未能开启定时唤醒（请先开启服务）"
+            }
         }
     }
 
-    /// 刷新一次性 6 位配对短码（优先在 daemon 中激活 3 分钟真实一次性挑战）。
+    /// 刷新一次性 6 位配对短码（异步在 daemon 中激活 3 分钟真实一次性挑战）。
     public func rotatePairingCode() {
-        if let resp = try? daemonClient?.pairingChallengeCreate(),
-           resp.ok,
-           let code = resp.pairingCode
-        {
-            isDaemonReachable = true
-            pairingCode = code
-            hasActiveDaemonChallenge = true
-            localControlPort = resp.localControlPort ?? localControlPort
-            toastMessage = "已生成新配对码，3 分钟内有效"
+        guard let daemonClient else {
+            hasActiveDaemonChallenge = false
+            pairingCode = Self.generatePairingCode()
+            toastMessage = "后台服务未开启，请先开启服务"
             return
         }
-        hasActiveDaemonChallenge = false
-        pairingCode = Self.generatePairingCode()
-        toastMessage = "后台服务未开启，请先开启服务"
+        Task { [weak self] in
+            let resp = await Task.detached(priority: .userInitiated) {
+                try? daemonClient.pairingChallengeCreate()
+            }.value
+            guard let self else { return }
+            if let resp, resp.ok, let code = resp.pairingCode {
+                self.isDaemonReachable = true
+                self.pairingCode = code
+                self.hasActiveDaemonChallenge = true
+                self.localControlPort = resp.localControlPort ?? self.localControlPort
+                self.toastMessage = "已生成新配对码，3 分钟内有效"
+            } else {
+                self.hasActiveDaemonChallenge = false
+                self.pairingCode = Self.generatePairingCode()
+                self.toastMessage = "后台服务未开启，请先开启服务"
+            }
+        }
     }
 
     /// 打开配对页时确保 daemon 中已有真实生效的一次性挑战，避免扫码遇到 403。
     public func ensurePairingChallenge() {
-        guard !hasActiveDaemonChallenge else { return }
-        if let resp = try? daemonClient?.pairingChallengeCreate(),
-           resp.ok,
-           let code = resp.pairingCode
-        {
-            isDaemonReachable = true
-            pairingCode = code
-            hasActiveDaemonChallenge = true
-            localControlPort = resp.localControlPort ?? localControlPort
+        guard !hasActiveDaemonChallenge, let daemonClient else { return }
+        Task { [weak self] in
+            let resp = await Task.detached(priority: .userInitiated) {
+                try? daemonClient.pairingChallengeCreate()
+            }.value
+            guard let self, let resp, resp.ok, let code = resp.pairingCode else { return }
+            self.isDaemonReachable = true
+            self.pairingCode = code
+            self.hasActiveDaemonChallenge = true
+            self.localControlPort = resp.localControlPort ?? self.localControlPort
         }
     }
 
@@ -439,10 +554,30 @@ public final class LocalInstrumentModel: ObservableObject {
         isTogglingLidSleepPrevention = true
         defer { isTogglingLidSleepPrevention = false }
 
+        let hadActiveLease = activeLeaseRemainingSeconds > 0
         do {
             let resp = try await Task.detached(priority: .userInitiated) {
-                enabled ? try daemonClient.powerAssertionStart() : try daemonClient.powerAssertionStop()
+                if enabled {
+                    return try daemonClient.powerAssertionStart()
+                }
+                if hadActiveLease {
+                    _ = try? daemonClient.workSessionStop()
+                }
+                return try daemonClient.powerAssertionStop()
             }.value
+            if enabled && resp.ok && requireSleepHold && resp.commandResult?.data?["sleep_hold_state"] == "unavailable" {
+                // 笔记本要求合盖防休眠但 SleepHold 未就绪时回滚已激活的原生断言，避免主界面显示关闭而菜单栏显示常亮的矛盾。
+                _ = await Task.detached(priority: .userInitiated) {
+                    try? daemonClient.powerAssertionStop()
+                }.value
+                nativePowerAssertionActive = false
+                let detail = resp.commandResult?.data?["sleep_hold_error"] ?? "唤醒服务未运行"
+                toastMessage = "请先允许后台服务后再开启防合盖"
+                return .sleepHoldUnavailable(detail)
+            }
+            if !enabled && resp.ok {
+                activeLeaseRemainingSeconds = 0
+            }
             return interpretLidSleepPreventionResponse(resp, enabled: enabled, requireSleepHold: requireSleepHold)
         } catch {
             let msg = "无法连接后台服务，请稍后重试"
@@ -465,63 +600,97 @@ public final class LocalInstrumentModel: ObservableObject {
         enabled: Bool,
         requireSleepHold: Bool
     ) -> LidSleepToggleOutcome {
+        let isDesktop = MacHardwareProfile.current.isDesktop
         guard resp.ok else {
-            let msg = resp.error ?? "切换防合盖失败"
+            let msg = resp.error ?? (isDesktop ? "切换防休眠失败" : "切换防合盖失败")
             toastMessage = msg
             return .failed(msg)
         }
 
         if enabled {
-            nativePowerAssertionActive = true
             let sleepHoldState = resp.commandResult?.data?["sleep_hold_state"]
             if requireSleepHold && sleepHoldState == "unavailable" {
+                nativePowerAssertionActive = false
                 let detail = resp.commandResult?.data?["sleep_hold_error"] ?? "唤醒服务未运行"
                 toastMessage = "请先允许后台服务后再开启防合盖"
                 return .sleepHoldUnavailable(detail)
             }
-            toastMessage = "已开启防合盖防休眠保护"
+            nativePowerAssertionActive = true
+            toastMessage = isDesktop ? "已开启保持常亮防休眠保护" : "已开启防合盖防休眠保护"
             return .activated
         }
 
-        nativePowerAssertionActive = false
-        toastMessage = "已关闭防合盖保护，恢复系统休眠"
+        let stillActive = resp.commandResult?.data?["no_sleep_state"] == "active"
+        nativePowerAssertionActive = stillActive
+        if stillActive {
+            toastMessage = "已释放手动防休眠，其他保护仍运行中"
+        } else {
+            toastMessage = isDesktop ? "已关闭防休眠保护，恢复系统休眠" : "已关闭防合盖保护，恢复系统休眠"
+        }
         return .deactivated
     }
 
-    /// 批准一条等待确认的远程配对请求（支持按本机勾选的能力域最小权限签发）。
+    /// 批准一条等待确认的远程配对请求（异步经 daemon 签发，不阻塞主线程）。
     public func approvePendingPairing(requestId: String, scopes: [ControlScope]? = nil) {
-        if let resp = try? daemonClient?.pairingApprove(requestId: requestId, scopes: scopes), resp.ok {
-            if let grant = resp.clientGrant {
-                approveClient(AuthorizedClientRecord.fromGrant(grant))
-            }
-            pendingPairingRequests.removeAll { $0.requestId == requestId }
-            refreshFromHost()
+        guard let daemonClient else {
+            toastMessage = "连接失败，请确认后台服务已开启"
             return
         }
-        toastMessage = "连接失败，请确认后台服务已开启"
+        Task { [weak self] in
+            let resp = await Task.detached(priority: .userInitiated) {
+                try? daemonClient.pairingApprove(requestId: requestId, scopes: scopes)
+            }.value
+            guard let self else { return }
+            if let resp, resp.ok {
+                if let grant = resp.clientGrant {
+                    self.approveClient(AuthorizedClientRecord.fromGrant(grant))
+                }
+                self.pendingPairingRequests.removeAll { $0.requestId == requestId }
+                await self.refreshFromHostAsync()
+            } else {
+                self.toastMessage = "连接失败，请确认后台服务已开启"
+            }
+        }
     }
 
     /// 拒绝一条等待确认的远程配对请求。
     public func rejectPendingPairing(requestId: String) {
-        _ = try? daemonClient?.pairingReject(requestId: requestId)
         pendingPairingRequests.removeAll { $0.requestId == requestId }
         toastMessage = "已拒绝连接请求"
+        guard let daemonClient else { return }
+        Task.detached(priority: .userInitiated) {
+            _ = try? daemonClient.pairingReject(requestId: requestId)
+        }
     }
 
     /// 撤销指定远程客户端对本机的访问授权（同步通知 daemon 与 Relay 立即失效）。
     public func revokeClient(id: String) {
         let removedName = authorizedClients.first(where: { $0.id == id })?.name
-        if let daemonClient, let resp = try? daemonClient.grantRevoke(grantId: id), resp.ok {
-            authorizedClients.removeAll { $0.id == id }
-            toastMessage = removedName.map { "已移除 \($0)" } ?? "已移除设备"
+        guard let daemonClient else {
+            if let grantStore {
+                _ = try? grantStore.revoke(grantId: id)
+            }
+            if let removedName {
+                authorizedClients.removeAll { $0.id == id }
+                toastMessage = "已移除 \(removedName)"
+            }
             return
         }
-        if let grantStore {
-            _ = try? grantStore.revoke(grantId: id)
-        }
-        if let removedName {
-            authorizedClients.removeAll { $0.id == id }
-            toastMessage = "已移除 \(removedName)"
+        let grantStore = self.grantStore
+        Task { [weak self] in
+            let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
+                if let resp = try? daemonClient.grantRevoke(grantId: id), resp.ok {
+                    return true
+                }
+                if let grantStore {
+                    _ = try? grantStore.revoke(grantId: id)
+                    return true
+                }
+                return false
+            }.value
+            guard let self, ok else { return }
+            self.authorizedClients.removeAll { $0.id == id }
+            self.toastMessage = removedName.map { "已移除 \($0)" } ?? "已移除设备"
         }
     }
 
@@ -535,15 +704,41 @@ public final class LocalInstrumentModel: ObservableObject {
     /// 供二维码载荷编码的只读配对发现 URI（包含本机标识、一次性码、真实局域网 IP 与公钥指纹，不含私钥）。
     public func pairingQRPayload(deviceId: String, relayURL: String) -> String {
         let cleanCode = pairingCode.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "·", with: "")
-        let fp = fullPublicKeyFingerprint.isEmpty ? publicKeyFingerprint : fullPublicKeyFingerprint
-        let hostName = (Host.current().localizedName ?? "Mac")
-            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Mac"
+        let fp = fullPublicKeyFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostName = cachedHostName
         let modelTag = MacHardwareProfile.current.pairingModelTag
-        var uri = "cicada://pair?device=\(deviceId)&name=\(hostName)&model=\(modelTag)&code=\(cleanCode)&fp=\(fp)&relay=\(relayURL)"
-        if let port = localControlPort, port > 0, let lanHost = lanAddressProvider(), !lanHost.isEmpty {
-            uri += "&lan=http://\(lanHost):\(port)"
+
+        var components = URLComponents()
+        components.scheme = "cicada"
+        components.host = "pair"
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "device", value: deviceId),
+            URLQueryItem(name: "name", value: hostName),
+            URLQueryItem(name: "model", value: modelTag),
+            URLQueryItem(name: "code", value: cleanCode),
+        ]
+        if !fp.isEmpty {
+            items.append(URLQueryItem(name: "fp", value: fp))
         }
-        return uri
+        let trimmedRelay = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let relayConfig = CicadaConfig(
+            relayURL: trimmedRelay,
+            deviceId: deviceId,
+            autoConnect: false,
+            showNotifications: false,
+            enableAutoReconnect: false,
+            reconnectInterval: 5000,
+            heartbeatInterval: 30000,
+            connectionTimeout: 10000
+        )
+        if !relayConfig.isPlaceholderRelayURL {
+            items.append(URLQueryItem(name: "relay", value: trimmedRelay))
+        }
+        if let port = localControlPort, port > 0, let lanHost = lanAddressProvider(), !lanHost.isEmpty {
+            items.append(URLQueryItem(name: "lan", value: "http://\(lanHost):\(port)"))
+        }
+        components.queryItems = items
+        return components.string ?? "cicada://pair?device=\(deviceId)&code=\(cleanCode)"
     }
 
     /// 枚举本机活动非回环 IPv4 局域网地址（优先 `en0`/`en1`，严禁返回 `127.0.0.1` 或链路本地 `169.254.*`）。
@@ -576,9 +771,22 @@ public final class LocalInstrumentModel: ObservableObject {
             )
             guard result == 0 else { continue }
             let ip = String(cString: hostBuffer)
-            guard !ip.hasPrefix("127."), !ip.hasPrefix("169.254.") else { continue }
+            guard !ip.hasPrefix("127."),
+                  !ip.hasPrefix("169.254."),
+                  !ip.hasPrefix("198.18."),
+                  !ip.hasPrefix("198.19.")
+            else { continue }
 
             let name = String(cString: current.pointee.ifa_name)
+            if name.hasPrefix("bridge")
+                || name.hasPrefix("vmenet")
+                || name.hasPrefix("anpi")
+                || name.hasPrefix("awdl")
+                || name.hasPrefix("llw")
+                || name.hasPrefix("ap")
+            {
+                continue
+            }
             let priority: Int
             if name == "en0" { priority = 0 }
             else if name == "en1" { priority = 1 }
@@ -598,11 +806,10 @@ public final class LocalInstrumentModel: ObservableObject {
 
     private func applyPolicy(_ policy: LocalPolicy) {
         bonjourEnabled = policy.bonjourEnabled
-        swiftpmEnabled = policy.swiftpmEnabled
-        xcodebuildEnabled = policy.xcodebuildEnabled
-        leaseFraction = Double(policy.defaultLeaseMinutes - 30) / 210.0
-        if let ws = policy.testProfiles.compactMap(\.workspacePath).first(where: { !$0.isEmpty }) {
-            testWorkspacePath = ws
+        autoLockOnLeaseExpiry = policy.autoLockOnLeaseExpiry
+        if lastSyncedPolicyLeaseMinutes != policy.defaultLeaseMinutes {
+            lastSyncedPolicyLeaseMinutes = policy.defaultLeaseMinutes
+            leaseFraction = Double(policy.defaultLeaseMinutes - 30) / 210.0
         }
     }
 }

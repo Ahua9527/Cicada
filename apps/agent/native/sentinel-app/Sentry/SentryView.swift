@@ -52,7 +52,7 @@ struct SentryView: View {
                         endRadius: 220
                     )
                 }
-                MonitoringOverlayContent()
+                MonitoringOverlayContent(triggersSummary: sentry.configuration.activeTriggersSummary)
             }
         }
         .frame(width: 660, height: 316, alignment: .center)

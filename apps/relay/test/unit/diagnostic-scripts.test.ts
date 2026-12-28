@@ -5,22 +5,18 @@ import path from 'node:path';
 const relayRoot = path.resolve(__dirname, '../..');
 
 describe('diagnostic scripts', () => {
-  it.each(['debug-api.js', 'debug-tools.js'])('starts %s with its ws dependency', script => {
-    const result = spawnSync(process.execPath, [path.resolve(__dirname, '../../scripts/lib', script)], {
-      encoding: 'utf8',
-    });
+  it.each(['relay-diagnostic.mjs', 'debug-logs.js'])('starts %s and prints help cleanly', script => {
+    const result = spawnSync(
+      process.execPath,
+      [path.join(relayRoot, 'scripts/lib', script), '--help'],
+      {
+        encoding: 'utf8',
+      }
+    );
 
     expect(result.status).toBe(0);
     expect(result.stderr).toBe('');
-  });
-
-  it.each(['debug-integration.js', 'debug-diagnostic.js'])('starts %s and prints its help', script => {
-    const result = spawnSync(process.execPath, [path.join(relayRoot, 'scripts/lib', script)], {
-      encoding: 'utf8',
-    });
-
-    expect(result.status).toBe(0);
-    expect(result.stderr).toBe('');
+    expect(result.stdout).toContain('Usage:');
   });
 
   it('points every package.json script at a file that exists', () => {

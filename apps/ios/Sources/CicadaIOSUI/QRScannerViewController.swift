@@ -7,17 +7,28 @@ import UIKit
 public final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     private let onScanned: (String) -> Void
     private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "com.cicada.ios.qr.session")
+    private var isSessionConfigured = false
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private let dimMaskLayer = CAShapeLayer()
     private let cornerBracketLayer = CAShapeLayer()
     private let reticleGuideView = UIView()
     private let statusPill = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
     private let statusLabel = UILabel()
+    private let settingsButton = UIButton(type: .system)
+    private var foregroundObserver: NSObjectProtocol?
+    private var lastInvalidQRFeedbackAt: Date = .distantPast
     private var didDeliver = false
 
     public init(onScanned: @escaping (String) -> Void) {
         self.onScanned = onScanned
         super.init(nibName: nil, bundle: nil)
+    }
+
+    deinit {
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
     }
 
     @available(*, unavailable)
@@ -44,13 +55,40 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
             action: #selector(closeTapped)
         )
         setupOverlayUI()
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.configureCaptureSession()
+        }
         configureCaptureSession()
     }
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        updatePreviewOrientation()
         updateReticleOverlayPaths()
+    }
+
+    private func updatePreviewOrientation() {
+        guard let connection = previewLayer?.connection else { return }
+        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+        let angle: CGFloat
+        switch orientation {
+        case .landscapeLeft:
+            angle = 180
+        case .landscapeRight:
+            angle = 0
+        case .portraitUpsideDown:
+            angle = 270
+        default:
+            angle = 90
+        }
+        if connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
+        }
     }
 
     public override func viewWillDisappear(_ animated: Bool) {
@@ -94,6 +132,19 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
         statusLabel.numberOfLines = 0
         statusPill.contentView.addSubview(statusLabel)
 
+        var settingsConfig = UIButton.Configuration.filled()
+        var settingsTitle = AttributedString("前往系统设置")
+        settingsTitle.font = GalleryTypography.bodyStrong
+        settingsConfig.attributedTitle = settingsTitle
+        settingsConfig.baseBackgroundColor = GalleryPalette.jadeMid
+        settingsConfig.baseForegroundColor = .white
+        settingsConfig.cornerStyle = .capsule
+        settingsButton.configuration = settingsConfig
+        settingsButton.translatesAutoresizingMaskIntoConstraints = false
+        settingsButton.isHidden = true
+        settingsButton.addTarget(self, action: #selector(openSystemSettings), for: .touchUpInside)
+        view.addSubview(settingsButton)
+
         NSLayoutConstraint.activate([
             reticleGuideView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             reticleGuideView.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -28),
@@ -108,6 +159,10 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
             statusLabel.leadingAnchor.constraint(equalTo: statusPill.contentView.leadingAnchor, constant: 18),
             statusLabel.trailingAnchor.constraint(equalTo: statusPill.contentView.trailingAnchor, constant: -18),
             statusLabel.bottomAnchor.constraint(equalTo: statusPill.contentView.bottomAnchor, constant: -10),
+
+            settingsButton.topAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: GalleryMetrics.Spacing.s4),
+            settingsButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            settingsButton.heightAnchor.constraint(equalToConstant: 44),
         ])
     }
 
@@ -181,61 +236,85 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         switch status {
         case .authorized:
+            settingsButton.isHidden = true
+            statusLabel.text = "对准电脑「配对」页上的二维码"
             startCapturePipeline()
         case .notDetermined:
+            settingsButton.isHidden = true
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
                     if granted {
+                        self?.settingsButton.isHidden = true
+                        self?.statusLabel.text = "对准电脑「配对」页上的二维码"
                         self?.startCapturePipeline()
                     } else {
                         self?.statusLabel.text = "请在系统设置中开启相机权限"
+                        self?.settingsButton.isHidden = false
                     }
                 }
             }
         default:
             statusLabel.text = "请在系统设置中开启相机权限"
+            settingsButton.isHidden = false
         }
     }
 
+    @objc private func openSystemSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
     private func startCapturePipeline() {
-        guard let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device),
-              session.canAddInput(input)
-        else {
-            statusLabel.text = "当前设备无可用相机，请返回粘贴链接"
-            return
+        if previewLayer == nil {
+            let layer = AVCaptureVideoPreviewLayer(session: session)
+            layer.videoGravity = .resizeAspectFill
+            layer.frame = view.bounds
+            view.layer.insertSublayer(layer, at: 0)
+            previewLayer = layer
+            updatePreviewOrientation()
         }
 
-        let output = AVCaptureMetadataOutput()
-        guard session.canAddOutput(output) else {
-            statusLabel.text = "相机暂不可用，请返回粘贴配对链接"
-            return
-        }
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if !self.isSessionConfigured {
+                guard let device = AVCaptureDevice.default(for: .video),
+                      let input = try? AVCaptureDeviceInput(device: device),
+                      self.session.canAddInput(input)
+                else {
+                    DispatchQueue.main.async {
+                        self.statusLabel.text = "当前设备无可用相机，请返回粘贴链接"
+                    }
+                    return
+                }
 
-        session.beginConfiguration()
-        session.addInput(input)
-        session.addOutput(output)
-        output.setMetadataObjectsDelegate(self, queue: .main)
-        if output.availableMetadataObjectTypes.contains(.qr) {
-            output.metadataObjectTypes = [.qr]
-        }
-        session.commitConfiguration()
+                let output = AVCaptureMetadataOutput()
+                guard self.session.canAddOutput(output) else {
+                    DispatchQueue.main.async {
+                        self.statusLabel.text = "相机暂不可用，请返回粘贴配对链接"
+                    }
+                    return
+                }
 
-        let layer = AVCaptureVideoPreviewLayer(session: session)
-        layer.videoGravity = .resizeAspectFill
-        layer.frame = view.bounds
-        view.layer.insertSublayer(layer, at: 0)
-        previewLayer = layer
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.session.startRunning()
+                self.session.beginConfiguration()
+                self.session.addInput(input)
+                self.session.addOutput(output)
+                output.setMetadataObjectsDelegate(self, queue: .main)
+                if output.availableMetadataObjectTypes.contains(.qr) {
+                    output.metadataObjectTypes = [.qr]
+                }
+                self.session.commitConfiguration()
+                self.isSessionConfigured = true
+            }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
         }
     }
 
     private func stopCapture() {
-        guard session.isRunning else { return }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.session.stopRunning()
+        sessionQueue.async { [weak self] in
+            guard let self, self.session.isRunning else { return }
+            self.session.stopRunning()
         }
     }
 
@@ -246,9 +325,17 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
     ) {
         guard !didDeliver,
               let first = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let raw = first.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-              raw.hasPrefix("cicada://pair")
+              let raw = first.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         else {
+            return
+        }
+        guard raw.hasPrefix("cicada://pair") else {
+            let now = Date()
+            if now.timeIntervalSince(lastInvalidQRFeedbackAt) >= 2.0 {
+                lastInvalidQRFeedbackAt = now
+                statusLabel.text = "非 Cicada 配对二维码，请对准电脑配对页二维码"
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            }
             return
         }
         didDeliver = true

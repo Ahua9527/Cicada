@@ -1,4 +1,5 @@
 import CicadaCore
+import CicadaIPC
 import Foundation
 
 /// 聚合 `CicadaConfig`（连接层）+ `SentryConfiguration`（防护层）双轨配置。
@@ -27,6 +28,7 @@ public final class ConfigModel: ObservableObject {
 
     private let store: ConfigStore            // ~/.cicada/config.json
     private let sentryStore: SentryConfigStore // ~/.cicada/sentry-config.json
+    private let daemonClient: UdsDaemonControlClient?
     private var isLoading = false
 
     /// 防抖用保存任务：连续 Toggle 时合并为一次落盘。
@@ -34,34 +36,67 @@ public final class ConfigModel: ObservableObject {
     /// 防抖间隔：避免高频 Toggle 期间反复写盘。
     private let saveSentryDebounce: UInt64 = 150_000_000 // 150ms
 
-    public init(store: ConfigStore = .init(), sentryStore: SentryConfigStore = .init()) {
+    public init(
+        store: ConfigStore = .init(),
+        sentryStore: SentryConfigStore = .init(),
+        daemonClient: UdsDaemonControlClient? = nil
+    ) {
         self.store = store
         self.sentryStore = sentryStore
+        self.daemonClient = daemonClient
         self.draft = (try? store.load()) ?? .defaultConfig()
         self.sentry = sentryStore.load()
     }
 
-    /// 加载双轨配置。
+    /// 加载双轨配置（若用户刚修改离席守护开关且防抖写盘尚未完成，保留内存最新状态避免被 2s 轮询覆盖）。
     public func load() {
         isLoading = true
         defer { isLoading = false }
         draft = (try? store.load()) ?? .defaultConfig()
-        sentry = sentryStore.load()
+        if saveSentryTask == nil && sentrySaveState != .saving {
+            sentry = sentryStore.load()
+        }
     }
 
     /// 保存连接层配置。
     ///
-    /// 写盘前重载盘上最新配置，仅把用户编辑的 `relayURL` 合并进去，再保存。
-    /// 若直接写整个 `draft`，会在 `config.json` 被并发修改后（如 `cicada config set`
-    /// 改 deviceId/重连设置时控制中心仍开着）回滚那些无关字段。
-    public func saveConnection() async {
+    /// 写盘前重载盘上最新配置，合并用户编辑的 `relayURL` 与 `autoConnect`（填入真实地址自动开启，
+    /// 留空或占位地址自动关闭），落盘后通知 daemon 热重载并按需携带一次性注册码立即连接。
+    public func saveConnection(enrollmentCode: String? = nil) async {
         connectionSaveState = .saving
         do {
             var latest = (try? store.load()) ?? draft
-            latest.relayURL = draft.relayURL
+            let trimmedURL = draft.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedURL.isEmpty {
+                latest.relayURL = "https://example.com"
+                latest.autoConnect = false
+            } else {
+                latest.relayURL = trimmedURL
+                latest.autoConnect = !latest.isPlaceholderRelayURL
+            }
             try store.save(latest)
             draft = latest
-            connectionSaveState = .ok
+
+            if let daemonClient {
+                let code = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let reloadResult: Result<DaemonControlResponse, Error> = await Task.detached(priority: .userInitiated) {
+                    do {
+                        return .success(try daemonClient.relayConfigReload(enrollmentCode: code))
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+                switch reloadResult {
+                case let .success(resp) where resp.ok:
+                    connectionSaveState = .ok
+                case let .success(resp):
+                    connectionSaveState = .err(resp.error ?? "远程地址已保存，但后台服务重载失败")
+                case .failure:
+                    connectionSaveState = .err("远程地址已保存，但无法连接后台服务（请先开启后台服务后再试）")
+                }
+            } else {
+                connectionSaveState = .ok
+            }
         } catch {
             connectionSaveState = .err(error.localizedDescription)
         }
@@ -75,6 +110,9 @@ public final class ConfigModel: ObservableObject {
             try? await Task.sleep(nanoseconds: self?.saveSentryDebounce ?? 0)
             guard !Task.isCancelled, let self else { return }
             await self.persistSentry()
+            if !Task.isCancelled {
+                self.saveSentryTask = nil
+            }
         }
     }
 

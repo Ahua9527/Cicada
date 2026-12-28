@@ -23,8 +23,9 @@ bindings before forwarding commands; this path is intentionally not E2EE.
 - Durable Object binding: `CICADA_SESSIONS`
 - Registry DO name: `__cicada_device_registry__`
 
-The same Durable Object class backs session rooms and the global registry.
-Session rooms keep one agent socket per live session. The registry stores
+The same Durable Object class backs per-device rooms (keyed by normalized
+`deviceId`, replacing superseded sockets with close code `4001`) and the global
+registry (`__cicada_device_registry__`), which stores
 `deviceId -> liveSession/status/agentIdentityPublicKey/clientGrants`.
 
 ## Environment
@@ -34,9 +35,11 @@ Optional:
 | Name | Default | Purpose |
 |---|---|---|
 | `RATE_LIMIT_ENABLED` | enabled | Best-effort limit of 100 requests per minute per client IP, counted independently by each Worker instance (isolate), not globally. Set to `false` only for local tests. |
-| `ENABLE_CORS` | `false` | Enables configured CORS headers. |
+| `ENABLE_CORS` | `false` | Enables configured CORS headers (required for browser-based MCP Inspector clients). |
 | `ALLOWED_ORIGINS` | local dev origins | Comma-separated allow list when CORS is enabled. |
-| `DEBUG_MODE` | `false` | Enables debug-level structured logs. |
+| `LOG_LEVEL` | `info` | Minimum structured log level (`debug`, `info`, `warn`, `error`). |
+| `DEBUG_MODE` | `false` | Legacy flag that forces `LOG_LEVEL=debug` when `true`. |
+| `NODE_ENV` | `production` | Runtime environment label attached to structured logs (`development` / `production`). |
 
 For local development, copy `.dev.vars.example` to the ignored `.dev.vars` file. The
 `CICADA_SESSIONS` Durable Object binding comes from `wrangler.toml` and must not be copied into the
@@ -83,6 +86,8 @@ curl -X POST 'https://relay.example.com/v1/admin/enrollment-codes' \
   -H 'Authorization: Bearer <ADMIN_TOKEN>'
 ```
 
+Returns HTTP `201 Created`:
+
 ```json
 {"ok":true,"enrollmentCode":"cicada_enroll_<random>","expiresAt":1704067800000}
 ```
@@ -95,12 +100,12 @@ milliseconds), works once, and is not tied to a device ID in advance. The Mac se
 successful registration the code is void and the device ID stays bound to that identity key; later
 connections need no code. Devices bound before enrollment codes existed are not affected.
 
-A rejected first registration fails the WebSocket upgrade with 429 and a `code` such as
-`agent_enrollment_code_required`, `agent_enrollment_code_invalid`, `agent_enrollment_code_expired`,
-`agent_enrollment_code_used`, or `invalid_agent_registration_signature`. Guessing codes is not
-practical: each code has 128 random bits, every attempt is a WebSocket upgrade under the per-IP
-rate limit, and invalid, expired, or used codes are logged as
-`security_event=agent_enrollment_rejected` (without the code).
+A rejected first registration fails the WebSocket upgrade with a semantic status (`401`, `403`,
+`409`, or `503`) and a `code` such as `agent_enrollment_code_required`,
+`agent_enrollment_code_invalid`, `agent_enrollment_code_expired`, `agent_enrollment_code_used`, or
+`invalid_agent_registration_signature`. Guessing codes is not practical: each code has 128 random
+bits, every attempt is a WebSocket upgrade under the per-IP rate limit, and invalid, expired, or
+used codes are logged as `security_event=agent_enrollment_rejected` (without the code).
 
 #### Device reset
 
@@ -136,6 +141,7 @@ Production logging, alert definitions, and request-ID diagnosis are documented i
 ```bash
 wscat -c "wss://relay.example.com/relay/live-random-session" \
   -H "x-device-id: MAC_1234567890ABCDEF1234567890ABCDEF" \
+  -H "x-device-name: Studio%20Mac" \
   -H "x-agent-identity-public-key: <ed25519-public-key-base64>" \
   -H "x-agent-registration-timestamp: <unix-ms>" \
   -H "x-agent-registration-nonce: <random>" \
@@ -167,11 +173,13 @@ Relay close codes:
 
 ## Client Grant Setup
 
-1. Set up and start the Mac agent:
+1. Set up and start the Mac agent (for a brand-new Mac, start the daemon first, then pass the
+   one-time enrollment code via `--enrollment-code` or **Cicada.app → 设置 → 连接**):
 
 ```bash
 cicada setup --relay-url https://relay.example.com
 cicada start
+cicada setup --enrollment-code 'cicada_enroll_...'
 cicada status
 ```
 
@@ -192,7 +200,8 @@ cicada grant create --name iPhone --commands ping,status --ttl 30d
 The full `cicada_tk_...` token is printed once. Store it in the iOS or MCP client.
 Daemon state and logs only expose the token preview.
 
-3. Send a control command over HTTPS:
+3. Send a control command over HTTPS (supports unified `ControlRequest` fields `action`,
+   `arguments`/`params`, `scope`, `client_id`, and `deadline`):
 
 ```text
 URL: https://relay.example.com/v1/control/command
@@ -204,7 +213,39 @@ Body:
   {"device_id":"MAC_...","command":"ping","request_id":"control-ping"}
 ```
 
-4. Read `ok`, `success`, `message`, and optional `data` from the JSON response.
+4. Read `ok`, `success`, `message`, `latency_ms`, and optional `data` from the JSON response.
+
+## MCP Client Setup
+
+Relay exposes a Streamable HTTP MCP gateway at `POST /mcp` (`MCP-Protocol-Version: 2025-03-26`)
+with 6 fixed capability tools (`device.list`, `device.status`, `work_session.start`,
+`work_session.stop`, `privacy_shield.enable`, `privacy_shield.disable`).
+
+1. Create an MCP capability token on your Mac (pass `--token <same_cicada_tk>` on additional Macs
+   to manage multiple Macs from one MCP entry):
+
+```bash
+cicada grant create --mcp --name "Claude MCP"
+```
+
+2. Add the HTTP MCP server to your MCP client (e.g. Claude Code / Cursor):
+
+```json
+{
+  "mcpServers": {
+    "cicada": {
+      "type": "http",
+      "url": "https://relay.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer cicada_tk_<token>"
+      }
+    }
+  }
+}
+```
+
+3. For browser-based MCP Inspector clients, set `ENABLE_CORS=true` and add the inspector origin to
+   `ALLOWED_ORIGINS` (for example `http://localhost:6274`).
 
 Grant management:
 

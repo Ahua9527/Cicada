@@ -35,7 +35,6 @@ export class CicadaRelayApp {
   constructor(env?: Env) {
     this.env = env;
     this.logger = getLogger({
-      minLevel: 'info',
       enableConsole: true,
       enableStructured: true,
       // The app lives for the isolate's lifetime; keep its in-memory log buffer small.
@@ -65,13 +64,12 @@ export class CicadaRelayApp {
     pipeline.use(loggingMiddleware());
     pipeline.use(securityHeadersMiddleware());
 
-    // Request body size limit
-    pipeline.use(requestSizeLimitMiddleware({ maxSize: 10 * 1024 }));
-
-    // CORS middleware
+    // CORS middleware placed before size/rate limits so 413/429 responses carry CORS headers.
     if (enableCORS) {
       const allowedOrigins = this.env?.ALLOWED_ORIGINS
-        ? this.env.ALLOWED_ORIGINS.split(',').map(origin => origin.trim())
+        ? this.env.ALLOWED_ORIGINS.split(',')
+            .map(origin => origin.trim())
+            .filter(Boolean)
         : ['http://localhost:3000', 'http://localhost:5173'];
 
       pipeline.use(
@@ -82,20 +80,24 @@ export class CicadaRelayApp {
             'Content-Type',
             'Authorization',
             'mcp-session-id',
+            'MCP-Protocol-Version',
             'X-Request-ID',
             'X-Device-ID',
+            'X-Device-Name',
             'X-Agent-Identity-Public-Key',
             'X-Agent-Registration-Timestamp',
             'X-Agent-Registration-Nonce',
             'X-Agent-Registration-Signature',
             'X-Agent-Enrollment-Code',
           ],
+          exposedHeaders: ['MCP-Protocol-Version', 'mcp-session-id', 'X-Request-ID'],
           enabled: true,
         })
       );
     }
 
-    // Rate limiting（限流键只使用可信来源，见 rate-limit.middleware）
+    // Rate limiting before body size buffering so oversized requests count against rate limits
+    // and already rate-limited IPs never force 10KB request buffering.
     if (enableRateLimit) {
       pipeline.use(
         rateLimitMiddleware({
@@ -104,6 +106,9 @@ export class CicadaRelayApp {
         })
       );
     }
+
+    // Request body size limit
+    pipeline.use(requestSizeLimitMiddleware({ maxSize: 10 * 1024 }));
 
     // Router middleware
     pipeline.use(this.router.createMiddleware());

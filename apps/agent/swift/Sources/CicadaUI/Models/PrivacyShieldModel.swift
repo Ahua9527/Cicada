@@ -21,9 +21,9 @@ public enum PrivacyShieldTheme: String, CaseIterable, Codable, Identifiable, Sen
 
     public var shortSubtitle: String {
         switch self {
-        case .sheerSilk: return "柔光遮挡，左右拖动可拉开白纱"
-        case .flutedGlass: return "竖纹折光，按住屏幕可看清窗景"
-        case .rainFog: return "水雾遮挡，滑动擦开后会自动复原"
+        case .sheerSilk: return "柔光微风白纱，持续遮蔽桌面内容"
+        case .flutedGlass: return "竖纹长虹棱镜，持续防窥保护"
+        case .rainFog: return "水雾雨窗遮挡，擦拭雾面自动复原"
         }
     }
 
@@ -194,7 +194,7 @@ public struct FogWipePoint: Identifiable, Equatable, Sendable {
 }
 
 /// 幕帘可见并不代表本机输入已被过滤。只有宿主确认过滤器生效后才允许远端操作。
-public enum PrivacyShieldInputMode: Equatable {
+public enum PrivacyShieldInputMode: Equatable, Sendable {
     case inactive
     case remote
     case localOnly(String)
@@ -215,6 +215,13 @@ public enum PrivacyShieldInputMode: Equatable {
         case .suspended: return "远程操作已暂停"
         }
     }
+}
+
+/// 隐私幕帘身份验证结果：区分认证成功、用户主动取消与真实认证失败。
+public enum PrivacyShieldAuthOutcome: Equatable, Sendable {
+    case authenticated
+    case cancelled
+    case failed(String?)
 }
 
 /// Privacy Shield 全局状态模型（由 AppModel 持有，服务控制仪、菜单栏与全屏幕帘窗口）。
@@ -240,6 +247,8 @@ public final class PrivacyShieldModel: ObservableObject {
     /// 最近一次解锁失败提示与连续失败次数（达上限后自动升级系统锁屏防试探）。
     @Published public var authErrorMessage: String?
     @Published public private(set) var failedUnlockAttempts: Int = 0
+    /// 跨多块显示器共享的解锁并发锁：避免副屏与主屏同时发起两个 `LAContext` 认证导致重复扣次或弹窗打架。
+    @Published public private(set) var isUnlocking: Bool = false
     public let maxFailedUnlocksBeforeEscalation: Int
 
     @Published public var environment = ShieldEnvironment(.clock)
@@ -257,7 +266,9 @@ public final class PrivacyShieldModel: ObservableObject {
     public var onPrepareLocalEngagement: (() -> Bool)?
     /// 宿主挂载钩子：开启/关闭全屏无边框窗口。
     public var onEngageChanged: ((Bool) -> Void)?
-    /// 宿主挂载钩子：Touch ID / 系统认证（返回 true 即解除幕帘）。
+    /// 宿主挂载钩子：带细粒度结果的 Touch ID / 系统认证（优先于 `onAuthenticateUnlock`，取消不计入失败次数）。
+    public var onAuthenticateUnlockOutcome: (() async -> PrivacyShieldAuthOutcome)?
+    /// 宿主挂载钩子：Touch ID / 系统认证（返回 true 即解除幕帘，兼容旧调用与单元测试）。
     public var onAuthenticateUnlock: (() async -> Bool)?
     /// 宿主挂载钩子：升级至真实系统锁屏（⌘⌃Q）。
     public var onEscalateToSystemLock: (() -> Void)?
@@ -287,11 +298,13 @@ public final class PrivacyShieldModel: ObservableObject {
         onEngageChanged?(true)
     }
 
-    /// 解除 Privacy Shield。
+    /// 解除 Privacy Shield（停止后台天气轮询但保留未过期的实况缓存，避免每次重新开启重复请求定位与 WeatherKit）。
     public func disengage() {
         cancelUnlock()
         inputMode = .inactive
-        if environment.scene == .live { selectScene(.clock) }
+        if environment.scene == .live {
+            onStopWeather?()
+        }
         healTask?.cancel()
         healTask = nil
         wipePoints = []
@@ -328,19 +341,39 @@ public final class PrivacyShieldModel: ObservableObject {
         }
     }
 
-    /// 通过宿主 Touch ID / 密码鉴权后解除幕帘；连续失败达阈值时自动升级真实系统锁屏。
+    /// 通过宿主 Touch ID / 密码鉴权后解除幕帘；主动取消不计入失败次数，仅真实失败达阈值时自动升级真实系统锁屏。
     public func requestUnlock() async {
-        guard isEngaged, unlockID == nil, inputMode != .suspended else { return }
+        guard isEngaged, !isUnlocking, unlockID == nil, inputMode != .suspended else { return }
+        isUnlocking = true
+        let id = UUID()
+        unlockID = id
+        defer {
+            if unlockID == id {
+                unlockID = nil
+            }
+            isUnlocking = false
+        }
+
         authErrorMessage = nil
+        if let authenticateOutcome = onAuthenticateUnlockOutcome {
+            let outcome = await authenticateOutcome()
+            guard unlockID == id, isEngaged else { return }
+            switch outcome {
+            case .authenticated:
+                completeAuthenticatedUnlock()
+            case .cancelled:
+                authErrorMessage = nil
+            case .failed(let reason):
+                recordFailedUnlockAttempt(reason: reason)
+            }
+            return
+        }
         guard let authenticate = onAuthenticateUnlock else {
             authErrorMessage = "无法验证身份，请直接锁屏"
             return
         }
-        let id = UUID()
-        unlockID = id
         let ok = await authenticate()
         guard unlockID == id, isEngaged else { return }
-        unlockID = nil
         if ok {
             completeAuthenticatedUnlock()
         } else {

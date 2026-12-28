@@ -3,18 +3,20 @@
  */
 
 import type { Middleware } from './types';
-import { extractResponse, isControlResult } from './types';
+import { extractResponse, isControlResult, isWebSocketUpgradeResponse } from './types';
 import { sanitizeRequestUrl } from '../../presentation/request-url-sanitizer';
+
+const SAFE_REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
 /**
  * 生成请求ID中间件
  */
 export function requestIdMiddleware(): Middleware {
   return async (context, next) => {
-    // 从请求头获取或生成新的请求ID
-    const existingRequestId = context.headers['x-request-id'];
-    if (existingRequestId) {
-      context.requestId = existingRequestId;
+    // 仅接受安全字符集且长度受控的客户端 X-Request-ID，防止控制字符、超长日志注入或敏感串回显。
+    const rawRequestId = context.headers['x-request-id']?.trim();
+    if (rawRequestId && SAFE_REQUEST_ID_PATTERN.test(rawRequestId)) {
+      context.requestId = rawRequestId;
     } else {
       context.requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
     }
@@ -28,7 +30,20 @@ export function requestIdMiddleware(): Middleware {
       tags: ['request', 'start'],
     });
 
-    return next();
+    const result = await next();
+    const response = extractResponse(result);
+    if (!response || isWebSocketUpgradeResponse(response) || response.headers.has('X-Request-ID')) {
+      return result;
+    }
+
+    const headers = new Headers(response.headers);
+    headers.set('X-Request-ID', context.requestId);
+    const decorated = new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+    return isControlResult(result) ? { ...result, response: decorated } : decorated;
   };
 }
 
@@ -53,7 +68,7 @@ export function loggingMiddleware(): Middleware {
       const status = response.status;
 
       // WebSocket 升级响应（101）头部不可变，跳过日志记录以避免错误
-      if (status === 101) {
+      if (isWebSocketUpgradeResponse(response)) {
         context.logger.info('WebSocket upgrade completed', {
           requestId: context.requestId,
           context: {
@@ -124,6 +139,15 @@ function getDurableObjectOperation(pathname: string): string | undefined {
   }
   if (pathname === '/status') {
     return 'registry_status';
+  }
+  if (pathname === '/health') {
+    return 'registry_health';
+  }
+  if (pathname === '/v1/admin/device-reset') {
+    return 'registry_admin_reset_device';
+  }
+  if (pathname === '/v1/admin/enrollment-codes') {
+    return 'registry_admin_enrollment_code';
   }
   return undefined;
 }

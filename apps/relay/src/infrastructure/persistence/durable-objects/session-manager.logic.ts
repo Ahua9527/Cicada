@@ -1,9 +1,11 @@
 import type { ClientGrantRecord } from '@cicada/shared';
+import { PUBLIC_CONTROL_ERROR_HEADER } from '../../../presentation/public-error-response';
 
 export type ControlCommandPayload = {
   deviceId: string;
   command: string;
   requestId: string;
+  deadline?: number;
   params?: Record<string, unknown>;
 };
 
@@ -85,9 +87,12 @@ export function normalizeClientGrant(
 }
 
 export function extractCapabilityToken(request: Request): string | undefined {
-  const authorization =
-    request.headers.get('Authorization') ?? request.headers.get('authorization') ?? '';
-  return authorization.match(/^Bearer\s+(cicada_tk_[A-Za-z0-9_-]+)$/)?.[1];
+  const authorization = (
+    request.headers.get('Authorization') ??
+    request.headers.get('authorization') ??
+    ''
+  ).trim();
+  return authorization.match(/^bearer\s+(cicada_tk_[A-Za-z0-9_-]+)$/i)?.[1];
 }
 
 export function parseControlCommandPayload(
@@ -100,11 +105,15 @@ export function parseControlCommandPayload(
     typeof payload.request_id === 'string' && payload.request_id.trim()
       ? payload.request_id.trim()
       : fallbackRequestId;
+  const deadline =
+    typeof payload.deadline === 'number' && Number.isFinite(payload.deadline)
+      ? payload.deadline
+      : undefined;
   const params =
     payload.params && typeof payload.params === 'object' && !Array.isArray(payload.params)
       ? (payload.params as Record<string, unknown>)
       : undefined;
-  return { deviceId, command, requestId, params };
+  return { deviceId, command, requestId, ...(deadline !== undefined ? { deadline } : {}), params };
 }
 
 export function controlErrorResponse(
@@ -115,6 +124,13 @@ export function controlErrorResponse(
   requestId = '',
   command = ''
 ): Response {
+  const headers: Record<string, string> = {};
+  if (
+    (status === 503 || status === 504) &&
+    (code === 'agent_unavailable' || code === 'command_timeout')
+  ) {
+    headers[PUBLIC_CONTROL_ERROR_HEADER] = '1';
+  }
   return Response.json(
     {
       ok: false,
@@ -124,7 +140,7 @@ export function controlErrorResponse(
       error,
       timestamp,
     },
-    { status }
+    { status, headers }
   );
 }
 

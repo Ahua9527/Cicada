@@ -1,35 +1,31 @@
-# 调试脚本
+# 调试与诊断脚本
 
-CicadaRelay 调试和测试工具集。
+CicadaRelay v2 诊断、命令冒烟与日志监控工具集。
 
 ## 可用脚本
 
-- `debug-api.sh` - API 测试（health、send、ws等）
-- `debug-diagnostic.sh` - 系统诊断
-- `debug-integration.sh` - 集成测试
-- `debug-logs.sh` - 日志监控和分析
-- `debug-tools.sh` - 工具集（签名、性能测试等）
+- `lib/relay-diagnostic.mjs`（`bun run --cwd apps/relay diagnostic`）- Relay v2 诊断与冒烟检查（`/health`、`/status`、`/devices`、`/mcp`、`/v1/control/command`、WebSocket fail-closed 探测）
+- `debug-commands.sh` - 通过 `POST /v1/control/command` 逐条冒烟测试设备命令
+- `debug-logs.sh`（`lib/debug-logs.js`）- 实时解析 `wrangler tail --format json` 与本地结构化日志文件
 
-WebSocket 诊断由这些脚本直接使用开发依赖 `ws`，该依赖属于诊断工具运行时的一部分。
+WebSocket fail-closed 探测使用开发依赖 `ws`。
 
 ## 使用示例
 
 ```bash
-# API 测试
-./scripts/debug-api.sh health
-./scripts/debug-api.sh send ping
+# Relay 全量诊断（按环境变量自动启用 admin/client 检查）
+RELAY_URL=https://relay.example.com \
+  CICADA_ADMIN_TOKEN=<admin-token> \
+  CICADA_TOKEN=cicada_tk_<token> \
+  DEVICE_ID=MAC_0123456789ABCDEF0123456789ABCDEF \
+  bun run --cwd apps/relay diagnostic all
 
-# 系统诊断
-./scripts/debug-diagnostic.sh all
+# 逐条命令冒烟测试
+RELAY_URL=https://relay.example.com \
+  DEVICE_ID=MAC_0123456789ABCDEF0123456789ABCDEF \
+  CICADA_TOKEN=cicada_tk_<token> \
+  bash apps/relay/scripts/debug-commands.sh ping,status
 
-# 日志监控
-./scripts/debug-logs.sh monitor
-```
-
-## 环境变量
-
-```bash
-CICADA_RELAY_URL=https://cicada-relay.ahua.space \
-API_KEY=your-api-key \
-./scripts/debug-api.sh health
+# 实时日志监控（支持按级别与 request_id 过滤）
+./apps/relay/scripts/debug-logs.sh monitor --level error
 ```

@@ -57,7 +57,7 @@ struct CicadaApp: SwiftUI.App {
 
 /// 原生 AppKit 菜单栏眼睛图标控制器（替代 `MenuBarExtra(isInserted:)`，避免 SwiftUI 场景图在 macOS 27 下重建主菜单崩溃，并支持彻底隐藏/恢复顶部图标）。
 @MainActor
-final class MenuBarStatusItemController: NSObject {
+final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
     static let shared = MenuBarStatusItemController()
 
     private var statusItem: NSStatusItem?
@@ -70,6 +70,12 @@ final class MenuBarStatusItemController: NSObject {
 
     private override init() {
         super.init()
+        popover.delegate = self
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        // 释放关闭后的 SwiftUI hosting 树，避免弹窗隐藏期间仍订阅 5 个模型每 3s 轮询重算。
+        popover.contentViewController = nil
     }
 
     func setVisible(_ visible: Bool) {
@@ -106,7 +112,12 @@ final class MenuBarStatusItemController: NSObject {
             popover.performClose(sender)
             return
         }
-        let dropdown = MenuBarDropdown(onQuit: { NSApp.terminate(nil) })
+        let dropdown = MenuBarDropdown(
+            onDismissPopover: { [weak self] in
+                self?.popover.performClose(nil)
+            },
+            onQuit: { NSApp.terminate(nil) }
+        )
             .environmentObject(AppModel.shared)
             .environmentObject(ControlCenterRouter.shared)
             .environment(\.openControlCenter) { [weak self] section in

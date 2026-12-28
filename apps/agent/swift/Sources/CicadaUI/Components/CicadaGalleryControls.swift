@@ -672,10 +672,24 @@ public struct CicadaGlassSegmentedControl<Value: Hashable>: View {
                         .onHover { inside in
                             hoveredValue = inside ? item.value : (hoveredValue == item.value ? nil : hoveredValue)
                         }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(item.title)
+                        .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : [.isButton])
+                        .accessibilityAction {
+                            let target = item.value
+                            if target != selection {
+                                CicadaHaptics.tick()
+                                selection = target
+                            } else {
+                                CicadaHaptics.tap()
+                            }
+                            onSelect?(target)
+                        }
                     }
                 }
                 .padding(inset)
             }
+            .accessibilityElement(children: .contain)
             .contentShape(Capsule())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -900,8 +914,12 @@ public struct CicadaFluidToggle: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isOn ? "已开启" : "已关闭")
+        .accessibilityLabel("开关")
+        .accessibilityValue(isOn ? "已开启" : "已关闭")
         .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            animateToggle(to: !isOn, emitCallback: true)
+        }
     }
 
     private func animateToggle(to newValue: Bool, emitCallback: Bool) {
@@ -943,6 +961,7 @@ public struct CicadaLiquidCapsuleSlider: View {
     public var isDangerMode: Bool
     public var rightLabel: String
     public var height: CGFloat
+    public var onEditingChanged: ((Bool) -> Void)?
     public var onCommit: ((Double) -> Void)?
 
     @State private var isDragging = false
@@ -956,6 +975,7 @@ public struct CicadaLiquidCapsuleSlider: View {
         isDangerMode: Bool = false,
         rightLabel: String = "4h",
         height: CGFloat = 46,
+        onEditingChanged: ((Bool) -> Void)? = nil,
         onCommit: ((Double) -> Void)? = nil
     ) {
         self._fraction = fraction
@@ -963,6 +983,7 @@ public struct CicadaLiquidCapsuleSlider: View {
         self.isDangerMode = isDangerMode
         self.rightLabel = rightLabel
         self.height = height
+        self.onEditingChanged = onEditingChanged
         self.onCommit = onCommit
     }
 
@@ -1090,7 +1111,10 @@ public struct CicadaLiquidCapsuleSlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        isDragging = true
+                        if !isDragging {
+                            isDragging = true
+                            onEditingChanged?(true)
+                        }
                         let usable = max(1, w - minFillW)
                         let raw = (value.location.x - minFillW * 0.5) / usable
                         let clampedFrac = min(max(raw, 0), 1)
@@ -1104,12 +1128,33 @@ public struct CicadaLiquidCapsuleSlider: View {
                     }
                     .onEnded { _ in
                         isDragging = false
+                        onEditingChanged?(false)
                         CicadaHaptics.confirm()
                         onCommit?(fraction)
                     }
             )
         }
         .frame(height: height)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("唤醒时长")
+        .accessibilityValue("\(Int((30.0 + min(max(fraction, 0), 1) * 210.0).rounded())) 分钟")
+        .accessibilityAdjustableAction { direction in
+            let step = 1.0 / 14.0
+            let next: Double
+            switch direction {
+            case .increment:
+                next = min(1.0, fraction + step)
+            case .decrement:
+                next = max(0.0, fraction - step)
+            @unknown default:
+                return
+            }
+            let snapped = Double(Int((next * 14.0).rounded())) / 14.0
+            guard snapped != fraction else { return }
+            fraction = snapped
+            CicadaHaptics.tick()
+            onCommit?(snapped)
+        }
     }
 
     private func rightEndLabel(color: Color) -> some View {
@@ -1338,6 +1383,14 @@ public struct CicadaSlideToLock: View {
             )
         }
         .frame(height: height)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(prompt)
+        .accessibilityHint("激活以立即锁定电脑屏幕")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            CicadaHaptics.confirm()
+            onConfirmed()
+        }
         .onAppear {
             guard !reduceMotion else { return }
             withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {

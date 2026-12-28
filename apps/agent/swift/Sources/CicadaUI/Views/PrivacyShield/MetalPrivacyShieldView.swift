@@ -674,6 +674,26 @@ fragment float4 flutedGlassFragment(
 """# + rainWindowOptics
 }
 
+// MARK: - Metal 着色器库缓存（按 GPU 设备复用编译结果，避免多屏或重复开启时在主线程同步重编译 MSL）
+
+private final class MetalShaderLibraryCache: @unchecked Sendable {
+    static let shared = MetalShaderLibraryCache()
+    private let lock = NSLock()
+    private var libraries: [UInt64: MTLLibrary] = [:]
+
+    func library(for device: MTLDevice) throws -> MTLLibrary {
+        let key = device.registryID
+        if let cached = lock.withLock({ libraries[key] }) {
+            return cached
+        }
+        let compiled = try device.makeLibrary(source: MetalPrivacyShieldShaders.source, options: nil)
+        lock.withLock {
+            libraries[key] = compiled
+        }
+        return compiled
+    }
+}
+
 // MARK: - Metal 渲染协调器（直接透明合成在真实窗口上方，零内置假风景图）
 
 public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
@@ -717,9 +737,18 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         if activeTheme != .flutedGlass {
             return true
         }
-        // 长虹玻璃在窗外有降水或实况天光变化时同样保持窗景动态，静止晴/夜则自动停帧省电。
+        // 长虹玻璃仅在窗外有实际降雨/降雪时保持动态，晴/阴/夜静止停帧省电。
         let sky = CircadianAtmosphere.compute(slotOverride: solarSlot, environment: environment, elapsed: elapsedTime)
-        return sky.rain > 0.01 || sky.snowfall > 0 || sky.clouds > 0.25
+        return sky.rain > 0.03 || sky.snowfall > 0.03
+    }
+
+    fileprivate var preferredFPS: Int {
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let interacting = peekFraction > 0.005 || loupeActive || wipeRemaining > 0
+        if interacting {
+            return lowPower ? 15 : 24
+        }
+        return lowPower ? 6 : 12
     }
     private var pendingClearAllFog = true
     private var needsPrime = true
@@ -731,7 +760,7 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         guard let queue = device.makeCommandQueue() else { return nil }
         commandQueue = queue
         do {
-            let library = try device.makeLibrary(source: MetalPrivacyShieldShaders.source, options: nil)
+            let library = try MetalShaderLibraryCache.shared.library(for: device)
             func pipeline(_ fragment: String, vertex: String = "fullscreenVertex") throws -> MTLRenderPipelineState {
                 let desc = MTLRenderPipelineDescriptor()
                 desc.vertexFunction = library.makeFunction(name: vertex)
@@ -793,6 +822,10 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         guard encodeFrame(into: command, pass: pass, dt: dt) else { return }
         command.present(drawable)
         command.commit()
+        let targetFPS = preferredFPS
+        if view.preferredFramesPerSecond != targetFPS {
+            view.preferredFramesPerSecond = targetFPS
+        }
         if !needsAnimation && !view.isPaused {
             view.isPaused = true
             view.enableSetNeedsDisplay = true
@@ -827,7 +860,8 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         // 无实况天气数据时，擦雾雨窗依然保留温润的水雾与自然滑落水珠；有实况天气时完全跟随真实降雨/降雪/湿度。
         let hasLiveWeather = environment.currentWeather(at: Date()) != nil
         let effectiveWetness = hasLiveWeather ? sky.wetness : max(sky.wetness, activeTheme == .rainFog ? 0.68 : 0)
-        let effectiveSnow = hasLiveWeather ? sky.snowfall : (activeTheme == .rainFog ? sky.snowFactor * 0.55 : 0)
+        // 无实况天气数据时不凭夜间冷色系数合成假雪花，仅在真实降雪天气渲染雪花粒子。
+        let effectiveSnow = hasLiveWeather ? sky.snowfall : 0
 
         var u = ShieldUniforms(
             resolution: size, time: elapsedTime, wind: sky.wind, lightPos: sky.lightPos, dayFactor: sky.dayFactor,
@@ -966,7 +1000,7 @@ struct MetalPrivacyShieldView: NSViewRepresentable {
         guard let renderer = context.coordinator.renderer, let view = nsView as? MTKView else { return }
         syncRenderer(renderer, coordinator: context.coordinator)
         let still = !renderer.needsAnimation
-        view.preferredFramesPerSecond = ProcessInfo.processInfo.isLowPowerModeEnabled ? 10 : 20
+        view.preferredFramesPerSecond = renderer.preferredFPS
         view.enableSetNeedsDisplay = still
         view.isPaused = still
         if still { view.needsDisplay = true }

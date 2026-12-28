@@ -110,8 +110,8 @@ struct OnboardingPermissionsSheet: View {
     @State private var actionFeedback: String?
     @State private var copiedPairCode = false
     @State private var copiedFallbackCmd = false
-    @State private var sleepToggleEnabled = true
-    @State private var sentryToggleEnabled = true
+    @State private var sleepToggleEnabled = false
+    @State private var sentryToggleEnabled = false
     @StateObject private var locationPermission = OnboardingLocationPermissionController()
 
     init(appModel: AppModel, onClose: @escaping (Bool) -> Void) {
@@ -133,7 +133,7 @@ struct OnboardingPermissionsSheet: View {
     }
 
     private var isSleepHoldReady: Bool {
-        sleepHoldSMStatus == .enabled || isSleepHoldSocketReady
+        isSleepHoldSocketReady
     }
 
     private var hasCompletedCoreSetup: Bool {
@@ -196,6 +196,11 @@ struct OnboardingPermissionsSheet: View {
             locationPermission.onAuthorized = { [weak appModel] in
                 appModel?.privacyShield.onRequestWeather?()
             }
+            sleepToggleEnabled = appModel.isSleepHoldActive || localInstrument.nativePowerAssertionActive
+            sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
+        }
+        .onChange(of: step) { _ in
+            actionFeedback = nil
         }
         .task {
             await refreshAllStatuses()
@@ -457,42 +462,53 @@ struct OnboardingPermissionsSheet: View {
     // MARK: - Step 2 Right: 权限与离席防护
 
     private var protectionRightStage: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Row 1: 合盖/熄屏防休眠守护
-            HStack(spacing: DesignMetrics.Spacing.s4) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(hardware.onboardingSleepTitle)
-                        .font(CicadaTypography.cardTitle)
-                        .foregroundStyle(inkPrimary)
-                    Text(hardware.onboardingSleepSubtitle)
-                        .font(CicadaTypography.caption)
-                        .foregroundStyle(inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: DesignMetrics.Spacing.s4)
-                if isSleepHoldReady {
-                    CicadaFluidToggle(
-                        isOn: $sleepToggleEnabled,
-                        isDark: isDark,
-                        width: 52,
-                        height: 28
-                    ) { enabled in
-                        Task {
-                            _ = await localInstrument.setLidSleepPreventionAsync(enabled: enabled)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                // Row 1: 合盖/熄屏防休眠守护（台式机直接走系统防休眠断言，无需安装 root 级合盖守护）
+                HStack(spacing: DesignMetrics.Spacing.s4) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(hardware.onboardingSleepTitle)
+                            .font(CicadaTypography.cardTitle)
+                            .foregroundStyle(inkPrimary)
+                        Text(hardware.onboardingSleepSubtitle)
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: DesignMetrics.Spacing.s4)
+                    if hardware.isDesktop || isSleepHoldReady {
+                        CicadaFluidToggle(
+                            isOn: $sleepToggleEnabled,
+                            isDark: isDark,
+                            width: 52,
+                            height: 28
+                        ) { enabled in
+                            Task {
+                                let outcome = await localInstrument.toggleLidSleepPreventionAsync(
+                                    enabled: enabled,
+                                    requireSleepHold: !hardware.isDesktop
+                                )
+                                switch outcome {
+                                case .activated, .deactivated:
+                                    actionFeedback = localInstrument.toastMessage
+                                case .sleepHoldUnavailable, .daemonUnavailable, .failed:
+                                    sleepToggleEnabled = !enabled
+                                    actionFeedback = localInstrument.toastMessage ?? "请先返回上一步开启后台服务后再试"
+                                }
+                            }
                         }
+                    } else {
+                        Button {
+                            enableSleepHoldService()
+                        } label: {
+                            Text(isInstallingSleepHold ? "开启中…" : "一键开启")
+                                .padding(.horizontal, DesignMetrics.Spacing.s4)
+                        }
+                        .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
+                        .disabled(isInstallingSleepHold)
                     }
-                } else {
-                    Button {
-                        enableSleepHoldService()
-                    } label: {
-                        Text(isInstallingSleepHold ? "开启中…" : "一键开启")
-                            .padding(.horizontal, DesignMetrics.Spacing.s4)
-                    }
-                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
-                    .disabled(isInstallingSleepHold)
                 }
-            }
-            .padding(.vertical, DesignMetrics.Spacing.s4)
+                .padding(.vertical, DesignMetrics.Spacing.s4)
 
             Rectangle().fill(hairline).frame(height: 1)
 
@@ -591,11 +607,23 @@ struct OnboardingPermissionsSheet: View {
                         appModel.config.sentry.sentryTriggersLidEnabled = enabled
                     }
                     appModel.config.sentry.sentryTriggersPowerEnabled = enabled
+                    appModel.config.sentry.sentryTriggersInternetEnabled = enabled
+                    if enabled && !appModel.config.sentry.hasNotificationEnabled {
+                        appModel.config.sentry.sentryAlarmsSoundsEnabled = true
+                    }
                 }
             }
             .padding(.vertical, DesignMetrics.Spacing.s4)
 
-            Spacer()
+            if let actionFeedback, !actionFeedback.isEmpty {
+                Text(actionFeedback)
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, DesignMetrics.Spacing.s2)
+            }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .padding(.horizontal, DesignMetrics.Spacing.s6)
         .padding(.vertical, DesignMetrics.Spacing.s2)
@@ -606,27 +634,69 @@ struct OnboardingPermissionsSheet: View {
     // MARK: - Step 3 Right: 阳极氧化黑曜石二维码票据
 
     private var pairRightStage: some View {
-        VStack(spacing: DesignMetrics.Spacing.s4) {
-            HStack {
-                Text("配对码")
-                    .font(CicadaTypography.caption)
-                    .foregroundStyle(Color.white.opacity(0.68))
-                Spacer()
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark)
-                        .frame(width: 6, height: 6)
-                        .shadow(
-                            color: (localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark).opacity(0.6),
-                            radius: 4
-                        )
-                    Text(localInstrument.hasActiveDaemonChallenge ? "扫码连接" : "等待服务")
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: DesignMetrics.Spacing.s4) {
+                HStack {
+                    Text("配对码")
                         .font(CicadaTypography.caption)
-                        .foregroundStyle(Color.white.opacity(0.72))
+                        .foregroundStyle(Color.white.opacity(0.68))
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark)
+                            .frame(width: 6, height: 6)
+                            .shadow(
+                                color: (localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark).opacity(0.6),
+                                radius: 4
+                            )
+                        Text(localInstrument.hasActiveDaemonChallenge ? "扫码连接" : "等待服务")
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(Color.white.opacity(0.72))
+                    }
                 }
-            }
 
             Spacer(minLength: DesignMetrics.Spacing.s1)
+
+            if !localInstrument.pendingPairingRequests.isEmpty {
+                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
+                    Text("待确认连接")
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(CicadaPalette.amberDark)
+                    ForEach(localInstrument.pendingPairingRequests) { pending in
+                        HStack(spacing: DesignMetrics.Spacing.s2) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(pending.clientName)
+                                    .font(CicadaTypography.caption)
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text("请求访问本机")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Color.white.opacity(0.60))
+                            }
+                            Spacer()
+                            Button {
+                                localInstrument.rejectPendingPairing(requestId: pending.requestId)
+                            } label: {
+                                Text("拒绝").padding(.horizontal, DesignMetrics.Spacing.s2)
+                            }
+                            .buttonStyle(CicadaSoftPillButtonStyle(isDark: true, height: 28))
+
+                            Button {
+                                localInstrument.approvePendingPairing(
+                                    requestId: pending.requestId,
+                                    scopes: ControlScope.iosDefaultScopes
+                                )
+                            } label: {
+                                Text("允许连接").padding(.horizontal, DesignMetrics.Spacing.s3)
+                            }
+                            .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 28))
+                        }
+                        .padding(DesignMetrics.Spacing.s2)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: DesignMetrics.Radius.sm, style: .continuous))
+                    }
+                }
+            }
 
             if localInstrument.hasActiveDaemonChallenge,
                let qrImage = makeQRCodeImage(
@@ -667,6 +737,22 @@ struct OnboardingPermissionsSheet: View {
                     }
                 }
                 .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
+            } else if isAgentReady {
+                VStack(spacing: DesignMetrics.Spacing.s3) {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 38, weight: .ultraLight))
+                        .foregroundStyle(CicadaPalette.jadeDarkBright)
+                    Text("配对码已过期或已使用")
+                        .font(CicadaTypography.body)
+                        .foregroundStyle(Color.white.opacity(0.82))
+                    Button {
+                        copiedPairCode = false
+                        localInstrument.rotatePairingCode()
+                    } label: {
+                        Text("生成新配对码").padding(.horizontal, DesignMetrics.Spacing.s5)
+                    }
+                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 36))
+                }
             } else {
                 VStack(spacing: DesignMetrics.Spacing.s3) {
                     Image(systemName: "qrcode")
@@ -684,6 +770,13 @@ struct OnboardingPermissionsSheet: View {
                 }
             }
 
+            if let feedback = actionFeedback, !feedback.isEmpty {
+                Text(feedback)
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(Color.white.opacity(0.76))
+                    .multilineTextAlignment(.center)
+            }
+
             Spacer(minLength: DesignMetrics.Spacing.s1)
 
             if !localInstrument.authorizedClients.isEmpty {
@@ -696,6 +789,8 @@ struct OnboardingPermissionsSheet: View {
                         .foregroundStyle(.white)
                 }
             }
+            }
+            .frame(maxWidth: .infinity)
         }
         .padding(DesignMetrics.Spacing.s6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -803,7 +898,6 @@ struct OnboardingPermissionsSheet: View {
                 actionFeedback = "后台服务已开启"
             case .requiresApproval:
                 actionFeedback = "请在系统设置「登录项与扩展」中允许后台运行"
-                SystemSettings.open(.loginItems)
             case .failed:
                 actionFeedback = "开启未成功，可复制备用命令在终端执行"
             }
@@ -827,7 +921,6 @@ struct OnboardingPermissionsSheet: View {
                 _ = await localInstrument.setLidSleepPreventionAsync(enabled: true)
             case .requiresApproval:
                 actionFeedback = "请在系统设置「登录项与扩展」中允许后台运行"
-                SystemSettings.open(.loginItems)
             case .failed:
                 actionFeedback = "开启未成功，请稍后重试"
             }
@@ -850,8 +943,14 @@ struct OnboardingPermissionsSheet: View {
         cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
         locationPermission.refreshStatus()
 
-        appModel.config.load()
-        localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
+        if step == .welcome {
+            appModel.config.load()
+        }
+        if !localInstrument.isTogglingLidSleepPrevention {
+            sleepToggleEnabled = appModel.isSleepHoldActive || localInstrument.nativePowerAssertionActive
+        }
+        sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
+        await localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
         if localInstrument.isLocalDaemonReady {
             localInstrument.ensurePairingChallenge()
         }
