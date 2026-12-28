@@ -222,6 +222,8 @@ public final class PrivacyShieldModel: ObservableObject {
     /// 最近一次解锁失败提示与连续失败次数（达上限后自动升级系统锁屏防试探）。
     @Published public var authErrorMessage: String?
     @Published public private(set) var failedUnlockAttempts: Int = 0
+    /// 跨多块显示器共享的解锁并发锁：避免副屏与主屏同时发起两个 `LAContext` 认证导致重复扣次或弹窗打架。
+    @Published public private(set) var isUnlocking: Bool = false
     public let maxFailedUnlocksBeforeEscalation: Int
 
     @Published public var environment = ShieldEnvironment(.clock)
@@ -307,6 +309,10 @@ public final class PrivacyShieldModel: ObservableObject {
 
     /// 通过宿主 Touch ID / 密码鉴权后解除幕帘；主动取消不计入失败次数，仅真实失败达阈值时自动升级真实系统锁屏。
     public func requestUnlock() async {
+        guard !isUnlocking else { return }
+        isUnlocking = true
+        defer { isUnlocking = false }
+
         authErrorMessage = nil
         if let authenticateOutcome = onAuthenticateUnlockOutcome {
             switch await authenticateOutcome() {

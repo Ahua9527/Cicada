@@ -137,6 +137,17 @@ struct GalleryControlCenterView: View {
         return error
     }
 
+    private var relayURLInputBinding: Binding<String> {
+        Binding(
+            get: { config.draft.isPlaceholderRelayURL ? "" : config.draft.relayURL },
+            set: { config.draft.relayURL = $0 }
+        )
+    }
+
+    private var isSavingConnection: Bool {
+        config.connectionSaveState == .saving
+    }
+
     var body: some View {
         ZStack {
             canvasBg.ignoresSafeArea()
@@ -948,7 +959,7 @@ struct GalleryControlCenterView: View {
 
                 VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
                     HStack(spacing: DesignMetrics.Spacing.s3) {
-                        TextField("https://relay.cicada.app", text: $config.draft.relayURL)
+                        TextField("https://relay.cicada.app", text: relayURLInputBinding)
                             .textFieldStyle(.plain)
                             .font(CicadaTypography.code)
                             .foregroundStyle(inkPrimary)
@@ -971,6 +982,7 @@ struct GalleryControlCenterView: View {
                             .animation(CicadaMotion.focusGlow, value: relayURLFocused)
 
                         Button {
+                            guard !isSavingConnection else { return }
                             Task {
                                 let code = enrollmentCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
                                 await appModel.config.saveConnection(enrollmentCode: code.isEmpty ? nil : code)
@@ -990,9 +1002,18 @@ struct GalleryControlCenterView: View {
                                 }
                             }
                         } label: {
-                            Text("保存并连接").padding(.horizontal, DesignMetrics.Spacing.s5)
+                            HStack(spacing: 6) {
+                                if isSavingConnection {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(.white)
+                                }
+                                Text(isSavingConnection ? "连接中…" : "保存并连接")
+                            }
+                            .padding(.horizontal, DesignMetrics.Spacing.s5)
                         }
                         .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 42, cornerRadius: DesignMetrics.Radius.md))
+                        .disabled(isSavingConnection)
                     }
 
                     SecureField("首次注册码（新设备首次绑定 Relay 时填写，用后即清、不落盘）", text: $enrollmentCodeInput)
@@ -1148,8 +1169,9 @@ struct GalleryControlCenterView: View {
 
     private var settingsProtectionSection: some View {
         HStack(alignment: .top, spacing: DesignMetrics.Spacing.s5) {
-            // 左列：手机通知（渐进展开 Bark 地址） + 离席触发与警报
-            VStack(spacing: DesignMetrics.Spacing.s4) {
+            // 左列：手机通知（渐进展开 Bark 地址） + 离席触发与警报（支持小窗口下垂直滚动防裁切）
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: DesignMetrics.Spacing.s4) {
                 // Card 1: 手机通知（Bark，开启后才展开地址栏与测试按钮）
                 VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s3) {
                     HStack(spacing: DesignMetrics.Spacing.s3) {
@@ -1269,8 +1291,10 @@ struct GalleryControlCenterView: View {
                     )
                 }
                 .padding(DesignMetrics.Spacing.s5)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
                 .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+                }
+                .padding(.bottom, DesignMetrics.Spacing.s2)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -1400,6 +1424,15 @@ struct GalleryControlCenterView: View {
                         .multilineTextAlignment(.center)
                         .lineSpacing(3)
                         .padding(.horizontal, DesignMetrics.Spacing.s3)
+                    Button {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        Text("前往系统设置").padding(.horizontal, DesignMetrics.Spacing.s4)
+                    }
+                    .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 34))
+                    .padding(.top, DesignMetrics.Spacing.s1)
                 }
             }
         }
@@ -1418,7 +1451,8 @@ struct GalleryControlCenterView: View {
     private var settingsSystemSection: some View {
         HStack(alignment: .top, spacing: DesignMetrics.Spacing.s5) {
             // 左列：通用与引导 + 本地文件
-            VStack(spacing: DesignMetrics.Spacing.s4) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: DesignMetrics.Spacing.s4) {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("通用")
                         .font(CicadaTypography.cardTitle)
@@ -1555,13 +1589,16 @@ struct GalleryControlCenterView: View {
                     }
                 }
                 .padding(DesignMetrics.Spacing.s5)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
                 .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+                }
+                .padding(.bottom, DesignMetrics.Spacing.s2)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             // 右列：后台与唤醒服务 + 状态检查
-            VStack(spacing: DesignMetrics.Spacing.s4) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: DesignMetrics.Spacing.s4) {
                 VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s3) {
                     Text("后台服务")
                         .font(CicadaTypography.cardTitle)
@@ -1696,8 +1733,10 @@ struct GalleryControlCenterView: View {
                     }
                 }
                 .padding(DesignMetrics.Spacing.s5)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
                 .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
+                }
+                .padding(.bottom, DesignMetrics.Spacing.s2)
             }
             .frame(width: 356)
             .frame(maxHeight: .infinity)
@@ -2305,6 +2344,7 @@ private struct SystemLockSlideConfirmModal: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 42))
+                .keyboardShortcut(.cancelAction)
             }
             .padding(DesignMetrics.Spacing.s6)
             .frame(width: 420)

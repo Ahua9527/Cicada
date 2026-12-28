@@ -70,10 +70,9 @@ class LogMonitor {
     colorLog('\n[监控] 启动CicadaRelay日志监控', 'cyan');
     colorLog('=' .repeat(50), 'cyan');
 
-    // 使用wrangler tail命令获取实时日志
+    // 使用 wrangler tail 命令获取实时日志（必须使用 pipe，否则 wrangler.stdout 为 null 直接抛出 TypeError）
     const wrangler = spawn('wrangler', ['tail', '--format', 'json'], {
-      stdio: 'inherit',
-      stderr: 'inherit'
+      stdio: ['ignore', 'pipe', 'pipe']
     });
 
     wrangler.stdout.on('data', (data) => {

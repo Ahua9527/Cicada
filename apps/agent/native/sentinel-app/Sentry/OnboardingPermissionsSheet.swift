@@ -462,42 +462,43 @@ struct OnboardingPermissionsSheet: View {
     // MARK: - Step 2 Right: 权限与离席防护
 
     private var protectionRightStage: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Row 1: 合盖/熄屏防休眠守护
-            HStack(spacing: DesignMetrics.Spacing.s4) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(hardware.onboardingSleepTitle)
-                        .font(CicadaTypography.cardTitle)
-                        .foregroundStyle(inkPrimary)
-                    Text(hardware.onboardingSleepSubtitle)
-                        .font(CicadaTypography.caption)
-                        .foregroundStyle(inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: DesignMetrics.Spacing.s4)
-                if isSleepHoldReady {
-                    CicadaFluidToggle(
-                        isOn: $sleepToggleEnabled,
-                        isDark: isDark,
-                        width: 52,
-                        height: 28
-                    ) { enabled in
-                        Task {
-                            _ = await localInstrument.setLidSleepPreventionAsync(enabled: enabled)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                // Row 1: 合盖/熄屏防休眠守护（台式机直接走系统防休眠断言，无需安装 root 级合盖守护）
+                HStack(spacing: DesignMetrics.Spacing.s4) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(hardware.onboardingSleepTitle)
+                            .font(CicadaTypography.cardTitle)
+                            .foregroundStyle(inkPrimary)
+                        Text(hardware.onboardingSleepSubtitle)
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: DesignMetrics.Spacing.s4)
+                    if hardware.isDesktop || isSleepHoldReady {
+                        CicadaFluidToggle(
+                            isOn: $sleepToggleEnabled,
+                            isDark: isDark,
+                            width: 52,
+                            height: 28
+                        ) { enabled in
+                            Task {
+                                _ = await localInstrument.setLidSleepPreventionAsync(enabled: enabled)
+                            }
                         }
+                    } else {
+                        Button {
+                            enableSleepHoldService()
+                        } label: {
+                            Text(isInstallingSleepHold ? "开启中…" : "一键开启")
+                                .padding(.horizontal, DesignMetrics.Spacing.s4)
+                        }
+                        .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
+                        .disabled(isInstallingSleepHold)
                     }
-                } else {
-                    Button {
-                        enableSleepHoldService()
-                    } label: {
-                        Text(isInstallingSleepHold ? "开启中…" : "一键开启")
-                            .padding(.horizontal, DesignMetrics.Spacing.s4)
-                    }
-                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
-                    .disabled(isInstallingSleepHold)
                 }
-            }
-            .padding(.vertical, DesignMetrics.Spacing.s4)
+                .padding(.vertical, DesignMetrics.Spacing.s4)
 
             Rectangle().fill(hairline).frame(height: 1)
 
@@ -611,8 +612,8 @@ struct OnboardingPermissionsSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, DesignMetrics.Spacing.s2)
             }
-
-            Spacer()
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .padding(.horizontal, DesignMetrics.Spacing.s6)
         .padding(.vertical, DesignMetrics.Spacing.s2)
@@ -623,25 +624,26 @@ struct OnboardingPermissionsSheet: View {
     // MARK: - Step 3 Right: 阳极氧化黑曜石二维码票据
 
     private var pairRightStage: some View {
-        VStack(spacing: DesignMetrics.Spacing.s4) {
-            HStack {
-                Text("配对码")
-                    .font(CicadaTypography.caption)
-                    .foregroundStyle(Color.white.opacity(0.68))
-                Spacer()
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark)
-                        .frame(width: 6, height: 6)
-                        .shadow(
-                            color: (localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark).opacity(0.6),
-                            radius: 4
-                        )
-                    Text(localInstrument.hasActiveDaemonChallenge ? "扫码连接" : "等待服务")
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: DesignMetrics.Spacing.s4) {
+                HStack {
+                    Text("配对码")
                         .font(CicadaTypography.caption)
-                        .foregroundStyle(Color.white.opacity(0.72))
+                        .foregroundStyle(Color.white.opacity(0.68))
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark)
+                            .frame(width: 6, height: 6)
+                            .shadow(
+                                color: (localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark).opacity(0.6),
+                                radius: 4
+                            )
+                        Text(localInstrument.hasActiveDaemonChallenge ? "扫码连接" : "等待服务")
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(Color.white.opacity(0.72))
+                    }
                 }
-            }
 
             Spacer(minLength: DesignMetrics.Spacing.s1)
 
@@ -777,6 +779,8 @@ struct OnboardingPermissionsSheet: View {
                         .foregroundStyle(.white)
                 }
             }
+            }
+            .frame(maxWidth: .infinity)
         }
         .padding(DesignMetrics.Spacing.s6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -72,7 +72,10 @@ cat > "$APP_PATH/Contents/Library/LaunchAgents/com.cicada.agent.plist" <<'EOF'
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+  </dict>
 </dict>
 </plist>
 EOF
@@ -92,7 +95,10 @@ cat > "$APP_PATH/Contents/Library/LaunchDaemons/com.cicada.sleephold.plist" <<'E
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+  </dict>
 </dict>
 </plist>
 EOF

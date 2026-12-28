@@ -128,6 +128,7 @@ final class Sentry: NSObject, ObservableObject {
         clearAlarmState()
         stopAlarm()
         stopRecording()
+        restoreInitialSpeakerVolume()
 
         let runtime = runtime
         Task {
@@ -184,7 +185,7 @@ final class Sentry: NSObject, ObservableObject {
                     return
                 }
                 self.alarmVolumeModified = true
-                AlarmEngine.setSystemVolume(1)
+                self.setSystemVolume(1)
 
                 currentStep += 1
                 if currentStep <= 3 { return }

@@ -25,6 +25,7 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
     private var progress: CGFloat = 0
     private var lastTickBucket: Int = 0
     private var isLockClosed = false
+    private var isPendingLock = false
 
     private lazy var panGesture: UIPanGestureRecognizer = {
         let g = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
@@ -102,6 +103,7 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
         for label in [promptEmberLabel, promptWhiteLabel] {
             label.text = "滑动锁屏"
             label.font = GalleryTypography.bodyStrong
+            label.adjustsFontForContentSizeCategory = true
             label.textAlignment = .center
             label.isUserInteractionEnabled = false
             addSubview(label)
@@ -192,8 +194,37 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    public func setPending(_ pending: Bool) {
+        isPendingLock = pending
+        panGesture.isEnabled = !pending
+        let labelText = pending ? "正在锁屏…" : "滑动锁屏"
+        promptEmberLabel.text = labelText
+        promptWhiteLabel.text = labelText
+        if pending {
+            progress = 1
+            layoutCapsule()
+        } else {
+            resetAnimated()
+        }
+    }
+
+    public func reset(animated: Bool = true) {
+        isPendingLock = false
+        panGesture.isEnabled = true
+        promptEmberLabel.text = "滑动锁屏"
+        promptWhiteLabel.text = "滑动锁屏"
+        if animated {
+            resetAnimated()
+        } else {
+            lastTickBucket = 0
+            progress = 0
+            layoutCapsule()
+        }
+    }
+
     public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === panGesture {
+            guard !isPendingLock else { return false }
             let v = panGesture.velocity(in: self)
             return abs(v.x) >= abs(v.y) * 0.5
         }
@@ -239,12 +270,8 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
             }
             if confirmed {
                 confirmHaptic.impactOccurred()
-                progress = 1
-                layoutCapsule()
+                setPending(true)
                 onConfirmed?()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                    self?.resetAnimated()
-                }
             } else {
                 resetAnimated()
             }
@@ -254,7 +281,9 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
     }
 
     public override func accessibilityActivate() -> Bool {
+        guard !isPendingLock else { return false }
         confirmHaptic.impactOccurred()
+        setPending(true)
         onConfirmed?()
         return true
     }

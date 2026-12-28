@@ -267,6 +267,8 @@ public final class LocalControlServer: @unchecked Sendable {
     private var pathMonitor: NWPathMonitor?
     private var lastAdvertisedHost: String?
     private var failureRetryCount = 0
+    private var advertiseBonjourEnabled = true
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var seenNonces: [String: Int64] = [:]
 
     public init(
@@ -297,6 +299,7 @@ public final class LocalControlServer: @unchecked Sendable {
 
     public func start(advertiseBonjour: Bool = true, port: UInt16? = nil) throws {
         stop()
+        lock.withLock { advertiseBonjourEnabled = advertiseBonjour }
 
         let params = NWParameters.tcp
         params.includePeerToPeer = false
@@ -397,18 +400,28 @@ public final class LocalControlServer: @unchecked Sendable {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self, path.status == .satisfied else { return }
             let resolvedHost = Self.resolveLocalLANHost()
-            let target: (listener: NWListener, port: UInt16)? = self.lock.withLock {
-                guard let currentListener = self.listener,
-                      let currentPort = self.activePort,
-                      resolvedHost != self.lastAdvertisedHost
-                else {
-                    return nil
-                }
-                self.lastAdvertisedHost = resolvedHost
-                return (currentListener, currentPort)
+            enum Action {
+                case refresh(NWListener, UInt16)
+                case revive(Bool)
+                case none
             }
-            if let target {
-                self.updateBonjourServiceRecord(listener: target.listener, port: target.port, host: resolvedHost)
+            let action: Action = self.lock.withLock {
+                if let currentListener = self.listener, let currentPort = self.activePort {
+                    guard resolvedHost != self.lastAdvertisedHost else { return .none }
+                    self.lastAdvertisedHost = resolvedHost
+                    return .refresh(currentListener, currentPort)
+                }
+                // 若先前网络断开或本地网络授权耗时超过重试上限导致 listener 停止，网络恢复时自动复活。
+                self.failureRetryCount = 0
+                return .revive(self.advertiseBonjourEnabled)
+            }
+            switch action {
+            case let .refresh(targetListener, targetPort):
+                self.updateBonjourServiceRecord(listener: targetListener, port: targetPort, host: resolvedHost)
+            case let .revive(bonjour):
+                try? self.start(advertiseBonjour: bonjour, port: 18787)
+            case .none:
+                break
             }
         }
         lock.withLock {
@@ -419,17 +432,22 @@ public final class LocalControlServer: @unchecked Sendable {
     }
 
     public func stop() {
-        let (active, monitor): (NWListener?, NWPathMonitor?) = lock.withLock {
+        let (active, monitor, connections): (NWListener?, NWPathMonitor?, [NWConnection]) = lock.withLock {
             let current = listener
             let currentMonitor = pathMonitor
+            let conns = Array(activeConnections.values)
             listener = nil
             pathMonitor = nil
             activePort = nil
             lastAdvertisedHost = nil
-            return (current, currentMonitor)
+            activeConnections.removeAll()
+            return (current, currentMonitor, conns)
         }
         monitor?.cancel()
         active?.cancel()
+        for conn in connections {
+            conn.cancel()
+        }
     }
 
     /// 纯请求处理器：便于在单元测试与真实 NWConnection 中共用同一套安全边界逻辑。
@@ -744,19 +762,61 @@ public final class LocalControlServer: @unchecked Sendable {
     // MARK: - Minimal Bounded HTTP/1.1 Transport over NWConnection
 
     private static let maxHTTPRequestBytes = 65_536
+    private static let maxConcurrentConnections = 32
+    private static let connectionIdleTimeoutSeconds: TimeInterval = 8.0
 
     private func handleConnection(_ connection: NWConnection) {
+        let key = ObjectIdentifier(connection)
+        let accepted: Bool = lock.withLock {
+            guard activeConnections.count < Self.maxConcurrentConnections else { return false }
+            activeConnections[key] = connection
+            return true
+        }
+        guard accepted else {
+            connection.cancel()
+            return
+        }
+
+        let idleTimeout = DispatchWorkItem { [weak self, weak connection] in
+            guard let connection else { return }
+            self?.releaseConnection(connection)
+            connection.cancel()
+        }
+        queue.asyncAfter(deadline: .now() + Self.connectionIdleTimeoutSeconds, execute: idleTimeout)
+
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            switch state {
+            case .cancelled, .failed:
+                idleTimeout.cancel()
+                if let connection {
+                    self?.releaseConnection(connection)
+                }
+            default:
+                break
+            }
+        }
+
         connection.start(queue: queue)
-        receiveHTTPFrames(on: connection, accumulated: Data())
+        receiveHTTPFrames(on: connection, accumulated: Data(), idleTimeout: idleTimeout)
     }
 
-    private func receiveHTTPFrames(on connection: NWConnection, accumulated: Data) {
+    private func releaseConnection(_ connection: NWConnection) {
+        let key = ObjectIdentifier(connection)
+        _ = lock.withLock {
+            activeConnections.removeValue(forKey: key)
+        }
+    }
+
+    private func receiveHTTPFrames(on connection: NWConnection, accumulated: Data, idleTimeout: DispatchWorkItem) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
             guard let self else {
+                idleTimeout.cancel()
                 connection.cancel()
                 return
             }
             if error != nil {
+                idleTimeout.cancel()
+                self.releaseConnection(connection)
                 connection.cancel()
                 return
             }
@@ -767,6 +827,7 @@ public final class LocalControlServer: @unchecked Sendable {
             }
 
             if buffer.count > Self.maxHTTPRequestBytes {
+                idleTimeout.cancel()
                 let tooLarge = LocalControlHTTPResponse.json(400, object: [
                     "ok": false,
                     "code": "payload_too_large",
@@ -777,6 +838,7 @@ public final class LocalControlServer: @unchecked Sendable {
             }
 
             if Self.isCompleteHTTPRequest(buffer) || isComplete {
+                idleTimeout.cancel()
                 guard let parsed = Self.parseHTTPRequest(buffer) else {
                     let bad = LocalControlHTTPResponse.json(400, object: [
                         "ok": false,
@@ -797,7 +859,7 @@ public final class LocalControlServer: @unchecked Sendable {
                 return
             }
 
-            self.receiveHTTPFrames(on: connection, accumulated: buffer)
+            self.receiveHTTPFrames(on: connection, accumulated: buffer, idleTimeout: idleTimeout)
         }
     }
 

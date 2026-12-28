@@ -647,6 +647,62 @@ describe('SessionManagerDO real entry points', () => {
       expect(await response.json()).toEqual({ ok: true, deviceId: otherDeviceId, existed: false });
       expect(state.storage.put).not.toHaveBeenCalled();
     });
+
+    it('disconnects an active room WebSocket on admin device reset and skips registry SQLite loads in room DOs', async () => {
+      const roomState = createMockState(deviceId);
+      const room = new SessionManagerDO(roomState, {} as Env);
+      // Room DOs keyed by MAC_<32 hex> skip registry/session SQLite storage reads on Hibernation wakeup.
+      expect(roomState.storage.get).not.toHaveBeenCalled();
+
+      let closedCode: number | undefined;
+      let socketReadyState = 1;
+      const fakeSocket = {
+        get readyState() {
+          return socketReadyState;
+        },
+        send: () => undefined,
+        close: (code?: number) => {
+          closedCode = code;
+          socketReadyState = 3;
+        },
+        addEventListener: () => undefined,
+      } as unknown as WebSocket;
+
+      const added = await room.addRelaySocket('sess-active', fakeSocket, {
+        deviceId,
+        hibernated: true,
+      });
+      expect(added.success).toBe(true);
+
+      const storedValues: Record<string, any> = {};
+      const registryEnv = {
+        CICADA_SESSIONS: {
+          idFromName: (name: string) => ({ name, toString: () => name }),
+          get: (id: { name?: string }) =>
+            id.name === deviceId
+              ? { fetch: (req: Request) => room.fetch(req) }
+              : { fetch: async () => new Response('not found', { status: 404 }) },
+        },
+      } as unknown as Env;
+      const registry = new SessionManagerDO(
+        createMockState(SESSION_CONSTANTS.REGISTRY_DO_NAME, storedValues),
+        registryEnv
+      );
+      await enroll(registry);
+
+      const resetRes = await post(registry, '/registry/admin-reset-device', { deviceId });
+      expect(resetRes.status).toBe(200);
+      expect(closedCode).toBe(4001);
+
+      // Room rejects further control commands immediately after reset.
+      const cmdRes = await post(room, '/control/command', {
+        requestId: 'req-after-reset',
+        deviceId,
+        grantId: 'grant-1',
+        command: 'status',
+      });
+      expect(cmdRes.status).toBe(503);
+    });
   });
 
   describe('registry Controls command', () => {

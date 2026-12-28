@@ -28,18 +28,38 @@ public enum GalleryMetrics {
 }
 
 public enum GalleryTypography {
-    public static let brand = UIFont.systemFont(ofSize: 25, weight: .bold)
-    public static let displayMetric = UIFont.monospacedDigitSystemFont(ofSize: 28, weight: .bold)
-    public static let heroTitle = UIFont.systemFont(ofSize: 22, weight: .bold)
-    public static let cardTitle = UIFont.systemFont(ofSize: 15, weight: .semibold)
-    public static let body = UIFont.systemFont(ofSize: 13.5, weight: .regular)
-    public static let bodyStrong = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
-    public static let sectionHeader = UIFont.systemFont(ofSize: 13, weight: .semibold)
-    public static let caption = UIFont.systemFont(ofSize: 12, weight: .medium)
+    public static var brand: UIFont {
+        UIFontMetrics(forTextStyle: .title2).scaledFont(for: .systemFont(ofSize: 25, weight: .bold), maximumPointSize: 32)
+    }
+    public static var displayMetric: UIFont {
+        UIFontMetrics(forTextStyle: .title1).scaledFont(for: .monospacedDigitSystemFont(ofSize: 28, weight: .bold), maximumPointSize: 38)
+    }
+    public static var heroTitle: UIFont {
+        UIFontMetrics(forTextStyle: .title2).scaledFont(for: .systemFont(ofSize: 22, weight: .bold), maximumPointSize: 32)
+    }
+    public static var cardTitle: UIFont {
+        UIFontMetrics(forTextStyle: .headline).scaledFont(for: .systemFont(ofSize: 15, weight: .semibold), maximumPointSize: 22)
+    }
+    public static var body: UIFont {
+        UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 13.5, weight: .regular), maximumPointSize: 21)
+    }
+    public static var bodyStrong: UIFont {
+        UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 13.5, weight: .semibold), maximumPointSize: 21)
+    }
+    public static var sectionHeader: UIFont {
+        UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .systemFont(ofSize: 13, weight: .semibold), maximumPointSize: 19)
+    }
+    public static var caption: UIFont {
+        UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: 12, weight: .medium), maximumPointSize: 18)
+    }
     /// 中英混排 + 数字场景使用等宽数字系统字体，避免中文回退到僵硬等宽字形。
-    public static let tabularCaption = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+    public static var tabularCaption: UIFont {
+        UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .monospacedDigitSystemFont(ofSize: 12, weight: .semibold), maximumPointSize: 17)
+    }
     /// 纯 URL / 终端日志专用等宽字体。
-    public static let code = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+    public static var code: UIFont {
+        UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .monospacedSystemFont(ofSize: 12.5, weight: .regular), maximumPointSize: 18)
+    }
 }
 
 public enum GalleryPalette {
@@ -374,6 +394,8 @@ public struct GallerySegmentItem {
 public final class GallerySegmentedControl: UIControl, UIGestureRecognizerDelegate {
     public private(set) var selectedSegmentIndex: Int = 0
     public var onSelectionChanged: ((Int) -> Void)?
+    /// 点击任意分段（包括当前已选中的分段）时触发，便于在系统锁屏态下再次轻点「锁屏」重新展开滑动锁屏条。
+    public var onSegmentTapped: ((Int) -> Void)?
 
     private let items: [GallerySegmentItem]
     private let trackGlassView = UIVisualEffectView(effect: nil)
@@ -585,12 +607,19 @@ public final class GallerySegmentedControl: UIControl, UIGestureRecognizerDelega
         guard !buttons.isEmpty, bounds.width > inset * 2 else { return }
         let x = gesture.location(in: self).x
         let index = segmentIndex(forX: x)
-        guard index != selectedSegmentIndex else { return }
+        if index == selectedSegmentIndex {
+            onSegmentTapped?(index)
+            return
+        }
         commitSegmentSelection(index)
     }
 
     private func selectSegmentFromAccessibility(_ index: Int) {
-        guard index >= 0, index < items.count, index != selectedSegmentIndex else { return }
+        guard index >= 0, index < items.count else { return }
+        if index == selectedSegmentIndex {
+            onSegmentTapped?(index)
+            return
+        }
         commitSegmentSelection(index)
     }
 
@@ -733,7 +762,7 @@ public final class GallerySegmentedControl: UIControl, UIGestureRecognizerDelega
 /// - 左侧向右侧充盈的「蝉翼翡翠青」高光流液柱 + 前沿竖向触控拨杆 `|`
 /// - 左侧动态旋转表盘指针 + 轨道微刻度点 + 右侧 `4h` 像素级双层裁切反色
 public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
-    public var minimumMinutes: Int = 30
+    public var minimumMinutes: Int = 15
     public var maximumMinutes: Int = 240
     public var stepMinutes: Int = 15
     public private(set) var minutes: Int = 120
@@ -1048,9 +1077,12 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
     }
 
     private func updateForLocationX(_ locationX: CGFloat) {
+        let inset: CGFloat = 2
         let minFillW = bounds.height + 6
-        let usableWidth = max(1, bounds.width - minFillW)
-        let frac = min(max((locationX - minFillW * 0.5) / usableWidth, 0), 1)
+        let usableWidth = max(1, bounds.width - inset * 2 - minFillW)
+        // 对齐视觉上的竖向触控拨杆 `grabberBar` 中心（fillRect.maxX - 11.5），消除拖拽偏移感。
+        let grabberMinX = inset + minFillW - 11.5
+        let frac = min(max((locationX - grabberMinX) / usableWidth, 0), 1)
         let raw = Double(minimumMinutes) + Double(frac) * Double(maximumMinutes - minimumMinutes)
         let snapped = Int((raw / Double(stepMinutes)).rounded()) * stepMinutes
         let clamped = min(max(snapped, minimumMinutes), maximumMinutes)

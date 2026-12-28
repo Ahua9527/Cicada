@@ -5,7 +5,11 @@ import SwiftUI
 /// 避免监控刚启动但尚未告警时暴露「停止警戒」导致误按中断整次监控。
 /// 宿主按 `sentry.isAlrming` 在本视图与 `AlarmOverlayContent` 之间切换。
 public struct MonitoringOverlayContent: View {
-    public init() {}
+    public let triggersSummary: String
+
+    public init(triggersSummary: String = "断电或断网将立即报警") {
+        self.triggersSummary = triggersSummary
+    }
 
     public var body: some View {
         HStack(spacing: 0) {
@@ -39,7 +43,7 @@ public struct MonitoringOverlayContent: View {
                         .foregroundStyle(.white.opacity(0.76))
                 }
 
-                Text("合盖、断电或断网将立即报警")
+                Text(triggersSummary)
                     .font(CicadaTypography.caption)
                     .foregroundStyle(.white.opacity(0.56))
                     .padding(.top, DesignMetrics.Spacing.s2)

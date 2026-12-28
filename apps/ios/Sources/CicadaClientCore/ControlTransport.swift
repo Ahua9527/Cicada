@@ -412,8 +412,8 @@ public final class CicadaControlClient: @unchecked Sendable {
                         record.sentryArmed = (sentryRaw == "running" || sentryRaw == "warning")
                         record.sentryAlarming = (sentryRaw == "warning")
                     }
-                    if let remSecRaw = data["lease_remaining_sec"], let remSec = Int(remSecRaw), remSec > 0 {
-                        record.leaseMinutes = max(15, Int(ceil(Double(remSec) / 60.0)))
+                    if let remSecRaw = data["lease_remaining_sec"], let remSec = Int(remSecRaw) {
+                        record.leaseMinutes = remSec > 0 ? max(1, Int(ceil(Double(remSec) / 60.0))) : 0
                     }
                 }
             }

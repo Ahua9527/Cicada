@@ -123,6 +123,9 @@ enum RelayMessageCodec {
         ])
     }
 
+    /// 静态心跳载荷，与 Cloudflare DO `setWebSocketAutoResponse` 精确匹配，实现零唤醒真休眠。
+    static let staticHeartbeatPing = #"{"type":"ping"}"#
+
     static func ping(timestamp: Int64) -> String? {
         serialize([
             "type": "ping",

@@ -9,17 +9,28 @@ import Network
 public final class BonjourDeviceBrowser: @unchecked Sendable {
     public static let serviceType = "_cicada._tcp"
 
+    public enum BrowseState: Equatable, Sendable {
+        case idle
+        case scanning
+        case permissionDenied
+        case failed(String)
+    }
+
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.cicada.ios.bonjour.browser")
     private let pairingManager: PairingManager
     private var browser: NWBrowser?
+    private var state: BrowseState = .idle
     private var onDevicesChanged: (@Sendable ([BonjourDiscoveredDevice]) -> Void)?
+    private var onStateChanged: (@Sendable (BrowseState) -> Void)?
 
     public init(
         pairingManager: PairingManager,
+        onStateChanged: (@Sendable (BrowseState) -> Void)? = nil,
         onDevicesChanged: (@Sendable ([BonjourDiscoveredDevice]) -> Void)? = nil
     ) {
         self.pairingManager = pairingManager
+        self.onStateChanged = onStateChanged
         self.onDevicesChanged = onDevicesChanged
     }
 
@@ -31,6 +42,32 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
         lock.withLock { browser != nil }
     }
 
+    public var currentState: BrowseState {
+        lock.withLock { state }
+    }
+
+    private func updateState(_ next: BrowseState) {
+        let changed: Bool = lock.withLock {
+            guard state != next else { return false }
+            state = next
+            return true
+        }
+        if changed {
+            onStateChanged?(next)
+        }
+    }
+
+    private static func isLocalNetworkPermissionDenied(_ error: NWError) -> Bool {
+        // kDNSServiceErr_PolicyDenied (-65570) / kDNSServiceErr_NoAuth (-65555)
+        if case let .dns(code) = error, code == -65570 || code == -65555 {
+            return true
+        }
+        if case let .posix(code) = error, code == .EPERM {
+            return true
+        }
+        return false
+    }
+
     public func start() {
         stop()
         let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: Self.serviceType, domain: "local.")
@@ -40,14 +77,31 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
         newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
             self?.handleBrowseResults(results)
         }
-        newBrowser.stateUpdateHandler = { [weak self] state in
-            if case .failed = state {
-                self?.stop()
+        newBrowser.stateUpdateHandler = { [weak self] browserState in
+            guard let self else { return }
+            switch browserState {
+            case .ready:
+                self.updateState(.scanning)
+            case let .waiting(error):
+                if Self.isLocalNetworkPermissionDenied(error) {
+                    self.updateState(.permissionDenied)
+                }
+            case let .failed(error):
+                if Self.isLocalNetworkPermissionDenied(error) {
+                    self.updateState(.permissionDenied)
+                } else {
+                    self.updateState(.failed(error.localizedDescription))
+                }
+                self.stop()
+            default:
+                break
             }
         }
         lock.withLock {
             browser = newBrowser
+            state = .scanning
         }
+        onStateChanged?(.scanning)
         newBrowser.start(queue: queue)
     }
 

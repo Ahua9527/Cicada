@@ -677,4 +677,54 @@ final class CicadaClientCoreTests: XCTestCase {
         XCTAssertEqual(lockOut.route.channel, .relay)
         XCTAssertEqual(directory.device(for: deviceA)?.activeRoute, .relay)
     }
+
+    func testTruthfulShortLeaseHydrationAndKeychainOrphanNotAuthorized() async throws {
+        let lanURL = try XCTUnwrap(URL(string: "http://192.168.1.99:18787"))
+        let http = StubHTTPPerformer { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/v1/local/health") {
+                let body = """
+                {"ok":true,"auth_required":true,"device_id":"\(self.deviceA)","public_key_fingerprint":"\(self.fpA)"}
+                """
+                return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            let body = """
+            {"ok":true,"command":"status","message":"ok","latency_ms":2,"data":{"away_mode":"awake","lid_guard_active":"true","lease_remaining_sec":"300"}}
+            """
+            return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        // Orphan Keychain grant with empty DeviceDirectory must NOT report isAuthorized == true.
+        let emptyDirectory = DeviceDirectory(initialDevices: [])
+        let store = AuthorizationStore(keychain: InMemoryKeychainStore())
+        try store.save(
+            DeviceAuthorizationGrant(
+                grantId: "grant-orphan",
+                deviceId: deviceA,
+                publicKeyFingerprint: fpA,
+                bearerToken: "cicada_tk_orphan",
+                scopes: ClientScope.allCases,
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+        )
+        let pairing = PairingManager(directory: emptyDirectory, authorizationStore: store)
+        XCTAssertFalse(pairing.isAuthorized(deviceId: deviceA))
+
+        // Add device to directory and confirm 300s (5 min) lease hydrates truthfully without 15m/30m floor.
+        emptyDirectory.upsert(
+            MacDeviceRecord(
+                deviceId: deviceA,
+                displayName: "Short Lease Mac",
+                formFactor: .macBookPro,
+                publicKeyFingerprint: fpA,
+                lanEndpoint: lanURL
+            )
+        )
+        XCTAssertTrue(pairing.isAuthorized(deviceId: deviceA))
+
+        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http))
+        let client = CicadaControlClient(directory: emptyDirectory, authorizationStore: store, routeSelector: selector, http: http)
+        _ = try await client.execute(ControlCommandRequest(deviceId: deviceA, command: "status")).get()
+        XCTAssertEqual(emptyDirectory.device(for: deviceA)?.leaseMinutes, 5)
+    }
 }

@@ -35,7 +35,6 @@ export class CicadaRelayApp {
   constructor(env?: Env) {
     this.env = env;
     this.logger = getLogger({
-      minLevel: 'info',
       enableConsole: true,
       enableStructured: true,
       // The app lives for the isolate's lifetime; keep its in-memory log buffer small.

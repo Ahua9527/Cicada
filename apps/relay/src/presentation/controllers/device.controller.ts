@@ -33,7 +33,7 @@ export class DeviceController {
     const { env, logger, requestId } = context;
 
     try {
-      const registryDevices = await this.getRegistryDevices(env);
+      const registryDevices = await this.getRegistryDevices(env, requestId);
       const deviceStatus =
         registryDevices.devices.find(device => device.deviceId === deviceId) ?? {
           deviceId,
@@ -69,7 +69,7 @@ export class DeviceController {
     const { env, logger, requestId } = context;
 
     try {
-      const registryStatus = await this.getRegistryStatus(env);
+      const registryStatus = await this.getRegistryStatus(env, requestId);
       const systemStatus: SystemStatusResponse = {
         ok: true,
         data: {
@@ -108,7 +108,7 @@ export class DeviceController {
     const { env, logger, requestId } = context;
 
     try {
-      const registryDevices = await this.getRegistryDevices(env);
+      const registryDevices = await this.getRegistryDevices(env, requestId);
       const deviceListResponse: DeviceListResponse = {
         ok: true,
         data: registryDevices,
@@ -139,7 +139,7 @@ export class DeviceController {
     const { env, logger, requestId } = context;
 
     try {
-      await this.getRegistryStatus(env);
+      await this.getRegistryStatus(env, requestId);
       const health = {
         ok: true,
         status: 'healthy',
@@ -182,7 +182,8 @@ export class DeviceController {
   }
 
   private static async getRegistryDevices(
-    env: MiddlewareContext['env']
+    env: MiddlewareContext['env'],
+    requestId?: string
   ): Promise<NonNullable<DeviceListResponse['data']>> {
     if (!this.hasRegistryBinding(env)) {
       throw new Error('Registry binding unavailable');
@@ -191,6 +192,7 @@ export class DeviceController {
     const registry = this.getRegistryStub(env);
     const response = await registry.fetch('http://session/registry/devices', {
       method: 'GET',
+      headers: requestId ? { 'X-Request-ID': requestId } : undefined,
     });
 
     if (!response.ok) {
@@ -205,7 +207,10 @@ export class DeviceController {
     };
   }
 
-  private static async getRegistryStatus(env: MiddlewareContext['env']): Promise<RegistryStatus> {
+  private static async getRegistryStatus(
+    env: MiddlewareContext['env'],
+    requestId?: string
+  ): Promise<RegistryStatus> {
     if (!this.hasRegistryBinding(env)) {
       throw new Error('Registry binding unavailable');
     }
@@ -213,6 +218,7 @@ export class DeviceController {
     const registry = this.getRegistryStub(env);
     const response = await registry.fetch('http://session/registry/status', {
       method: 'GET',
+      headers: requestId ? { 'X-Request-ID': requestId } : undefined,
     });
 
     if (!response.ok) {

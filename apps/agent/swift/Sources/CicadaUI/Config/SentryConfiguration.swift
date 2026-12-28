@@ -20,7 +20,7 @@ public struct SentryConfiguration: Codable, Equatable, Hashable {
     public struct NotificationConfiguration_Bark: Codable, Equatable, Hashable {
         public var endpoint: String
 
-        public init(endpoint: String = "https://") {
+        public init(endpoint: String = "") {
             self.endpoint = endpoint
         }
     }
@@ -61,9 +61,49 @@ public struct SentryConfiguration: Codable, Equatable, Hashable {
         return count
     }
 
-    /// 是否有通知方式已配置。
+    /// Bark 推送地址是否为合法的 http(s) 绝对 URL（含非空主机名）。
+    public var hasValidBarkEndpoint: Bool {
+        let trimmed = sentryNotificationConfigBark.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = comps.host, !host.isEmpty
+        else {
+            return false
+        }
+        return true
+    }
+
+    /// 是否有真正可用的通知方式已配置（本机告警音，或已填有效地址的 Bark 推送）。
     public var hasNotificationEnabled: Bool {
-        sentryAlarmsNotificationType != .none || sentryAlarmsSoundsEnabled
+        sentryAlarmsSoundsEnabled || (sentryAlarmsNotificationType == .bark && hasValidBarkEndpoint)
+    }
+
+    /// 当前实际启用的触发条件中文摘要（自动适配机型，台式机不展示「合盖」）。
+    public var activeTriggersSummary: String {
+        activeTriggersSummary(isDesktop: MacHardwareProfile.current.isDesktop)
+    }
+
+    public func activeTriggersSummary(isDesktop: Bool) -> String {
+        var items: [String] = []
+        if sentryTriggersLidEnabled && !isDesktop {
+            items.append("合盖")
+        }
+        if sentryTriggersPowerEnabled {
+            items.append("断电")
+        }
+        if sentryTriggersInternetEnabled {
+            items.append("断网")
+        }
+        guard !items.isEmpty else {
+            return "未开启报警触发条件，可在设置中按需开启"
+        }
+        if items.count == 1 {
+            return "\(items[0])将立即报警"
+        }
+        let leading = items.dropLast().joined(separator: "、")
+        return "\(leading)或\(items.last!)将立即报警"
     }
 
     /// 是否已启用录像。

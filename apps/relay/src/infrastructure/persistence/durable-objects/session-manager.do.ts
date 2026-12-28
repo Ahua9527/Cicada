@@ -105,6 +105,7 @@ export class SessionManagerDO {
   private cleanupTimer: Timer | null = null;
   private saveInFlight = false;
   private saveDirty = false;
+  private registryLoaded = false;
 
   constructor(
     private state: DurableObjectState,
@@ -119,12 +120,61 @@ export class SessionManagerDO {
         options.controlCommandTimeoutMs ?? SESSION_CONSTANTS.CONTROL_COMMAND_TIMEOUT_MS,
     };
 
-    this.state.blockConcurrencyWhile(async () => {
-      await this.loadSessions();
-      if (this.sessionInfo.size > 0) {
-        this.startCleanupTimer();
+    const hibernatableState = this.state as DurableObjectState & {
+      setWebSocketAutoResponse?: (pair: unknown) => void;
+    };
+    const PairCtor = (
+      globalThis as { WebSocketRequestResponsePair?: new (req: string, res: string) => unknown }
+    ).WebSocketRequestResponsePair;
+    if (typeof hibernatableState.setWebSocketAutoResponse === 'function' && PairCtor) {
+      // 允许静态心跳包 {"type":"ping"} 在 Cloudflare DO 休眠态自动回 {"type":"pong"}，避免唤醒 JS isolate。
+      hibernatableState.setWebSocketAutoResponse(
+        new PairCtor('{"type":"ping"}', '{"type":"pong"}')
+      );
+    }
+
+    // 设备专属 Room DO（id.name 为 MAC_<32 hex>）只负责 WebSocket 房间与命令转发，
+    // 不保存全局注册表或历史会话，唤醒时跳过 SQLite 读取以降低延迟与计费开销。
+    if (!this.isDeviceRoomInstance()) {
+      this.state.blockConcurrencyWhile(async () => {
+        await this.loadSessions();
+        if (this.sessionInfo.size > 0) {
+          this.startCleanupTimer();
+        }
+      });
+    }
+  }
+
+  private isDeviceRoomInstance(): boolean {
+    return typeof this.state.id.name === 'string' && isValidDeviceId(this.state.id.name);
+  }
+
+  private async ensureRegistryLoaded(): Promise<void> {
+    if (this.registryLoaded) {
+      return;
+    }
+    try {
+      const registryData = await this.state.storage.get<DeviceRegistryRecord[]>(
+        SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY
+      );
+      if (registryData) {
+        registryData.forEach(record => {
+          if (record?.deviceId) {
+            this.registryDevices.set(record.deviceId, record);
+          }
+        });
       }
-    });
+
+      const enrollmentCodes = await this.state.storage.get<EnrollmentCodeRecord[]>(
+        SESSION_CONSTANTS.STORAGE_KEYS.ENROLLMENT_CODES
+      );
+      if (enrollmentCodes) {
+        this.enrollmentCodes = enrollmentCodes;
+      }
+      this.registryLoaded = true;
+    } catch (error) {
+      this.logStructured('error', 'Failed to load registry data', { error });
+    }
   }
 
   /**
@@ -146,24 +196,7 @@ export class SessionManagerDO {
         });
       }
 
-      const registryData = await this.state.storage.get<DeviceRegistryRecord[]>(
-        SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY
-      );
-      if (registryData) {
-        registryData.forEach(record => {
-          if (record?.deviceId) {
-            this.registryDevices.set(record.deviceId, record);
-          }
-        });
-      }
-
-      const enrollmentCodes = await this.state.storage.get<EnrollmentCodeRecord[]>(
-        SESSION_CONSTANTS.STORAGE_KEYS.ENROLLMENT_CODES
-      );
-      if (enrollmentCodes) {
-        this.enrollmentCodes = enrollmentCodes;
-      }
-
+      await this.ensureRegistryLoaded();
     } catch (error) {
       this.logStructured('error', 'Failed to load session data', { error });
     }
@@ -294,15 +327,23 @@ export class SessionManagerDO {
     }
   }
 
+  private isSocketOpen(ws: WebSocket): boolean {
+    const readyState = (ws as { readyState?: number }).readyState;
+    return readyState === undefined || readyState === 1;
+  }
+
   private resolveActiveAgentSocket(): WebSocket | undefined {
     const cached = this.relaySockets.get('agent');
     if (cached) {
-      return cached;
+      if (this.isSocketOpen(cached)) {
+        return cached;
+      }
+      this.relaySockets.delete('agent');
     }
     const hibernated = (
       this.state as DurableObjectState & { getWebSockets?: (tag?: string) => WebSocket[] }
     ).getWebSockets?.('agent');
-    const restored = hibernated?.[0];
+    const restored = hibernated?.find(ws => this.isSocketOpen(ws));
     if (restored) {
       this.relaySockets.set('agent', restored);
       const attachment = (
@@ -331,12 +372,28 @@ export class SessionManagerDO {
     this.handleRelayMessage(ws, { data } as MessageEvent);
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  async webSocketClose(ws: WebSocket, code?: number, reason?: string): Promise<void> {
+    // Cloudflare WebSocket Hibernation 要求在 webSocketClose 回调中回显 close 帧以完成双向关闭握手。
+    const safeCode =
+      typeof code === 'number' && (code === 1000 || (code >= 3000 && code <= 4999))
+        ? code
+        : 1000;
+    try {
+      ws.close(safeCode, reason ?? '');
+    } catch {
+      // Ignore already-closed sockets.
+    }
     this.handleRelaySocketClosed(ws);
   }
 
-  async webSocketError(_ws: WebSocket, error: unknown): Promise<void> {
+  async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
     this.logStructured('error', 'Relay agent WebSocket error', { error });
+    try {
+      ws.close(1011, 'WebSocket error');
+    } catch {
+      // Ignore already-closed sockets.
+    }
+    this.handleRelaySocketClosed(ws);
   }
 
   private handleRelaySocketClosed(ws: WebSocket): void {
@@ -1586,7 +1643,66 @@ export class SessionManagerDO {
     if (existed) {
       await this.saveRegistryDevices();
     }
+
+    // 同步断开目标设备房间 DO 中可能仍存活的 WebSocket 连接，避免旧会话在重置后继续保留控制通路。
+    if (
+      typeof this.env?.CICADA_SESSIONS?.idFromName === 'function' &&
+      typeof this.env?.CICADA_SESSIONS?.get === 'function'
+    ) {
+      try {
+        const room = this.env.CICADA_SESSIONS.get(
+          this.env.CICADA_SESSIONS.idFromName(payload.deviceId)
+        );
+        await room.fetch(
+          toDurableObjectRequest(
+            new Request('http://session/room/disconnect', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                deviceId: payload.deviceId,
+                reason: 'Device reset by administrator',
+              }),
+            })
+          )
+        );
+      } catch (error) {
+        this.logStructured('warn', 'Failed to disconnect room during admin device reset', {
+          error,
+          do_operation: 'registry_admin_reset_device',
+        });
+      }
+    }
+
     return this.jsonResponse({ ok: true, deviceId: payload.deviceId, existed });
+  }
+
+  private async handleRoomDisconnect(request: Request): Promise<Response> {
+    if (request.method !== 'POST') {
+      return methodNotAllowed(['POST']);
+    }
+
+    const payload = (await readJsonObject(request)) ?? {};
+    const reason =
+      typeof payload.reason === 'string' && payload.reason.trim()
+        ? payload.reason.trim()
+        : 'Session disconnected by administrator';
+    const active = this.resolveActiveAgentSocket();
+    this.clearAgentAbsenceTimer();
+    this.rejectPendingControlCommands(ErrorCode.AGENT_UNAVAILABLE, reason);
+    this.relaySockets.delete('agent');
+    this.relayRoomInfo = null;
+
+    let disconnected = false;
+    if (active) {
+      try {
+        active.close(RELAY_CLOSE_CODES.AGENT_REPLACED, reason);
+        disconnected = true;
+      } catch {
+        // Ignore already-closed sockets.
+      }
+    }
+
+    return this.jsonResponse({ ok: true, disconnected });
   }
 
   /// 签发一次性注册码：注册表只存哈希，明文只在这次响应里返回。
@@ -1863,31 +1979,43 @@ export class SessionManagerDO {
         case '/control/command':
           response = await this.handleRoomControlCommand(request);
           break;
+        case '/room/disconnect':
+          response = await this.handleRoomDisconnect(request);
+          break;
         case '/registry/agent-online':
+          await this.ensureRegistryLoaded();
           response = await this.handleRegistryAgentOnline(request, requestId);
           break;
         case '/registry/agent-offline':
+          await this.ensureRegistryLoaded();
           response = await this.handleRegistryAgentOffline(request);
           break;
         case '/registry/grant-update':
+          await this.ensureRegistryLoaded();
           response = await this.handleRegistryClientGrantUpdate(request);
           break;
         case '/registry/devices':
+          await this.ensureRegistryLoaded();
           response = this.handleRegistryDevices(request);
           break;
         case '/registry/mcp/authorized-devices':
+          await this.ensureRegistryLoaded();
           response = await this.handleRegistryMcpAuthorizedDevices(request);
           break;
         case '/registry/admin-reset-device':
+          await this.ensureRegistryLoaded();
           response = await this.handleRegistryAdminResetDevice(request);
           break;
         case '/registry/admin-enrollment-code':
+          await this.ensureRegistryLoaded();
           response = await this.handleRegistryAdminEnrollmentCode(request);
           break;
         case '/registry/status':
+          await this.ensureRegistryLoaded();
           response = this.handleRegistryStatus(request);
           break;
         case '/v1/control/command':
+          await this.ensureRegistryLoaded();
           response = await this.handleControlCommand(request);
           break;
         default:

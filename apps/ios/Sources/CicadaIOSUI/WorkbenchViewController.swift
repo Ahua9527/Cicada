@@ -327,9 +327,11 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         }
 
         heroDeviceNameLabel.font = GalleryTypography.heroTitle
+        heroDeviceNameLabel.adjustsFontForContentSizeCategory = true
         heroDeviceNameLabel.textColor = GalleryPalette.inkPrimary
 
         heroSubtitlePill.font = GalleryTypography.caption
+        heroSubtitlePill.adjustsFontForContentSizeCategory = true
         heroSubtitlePill.textColor = GalleryPalette.inkSecondary
 
         stack.addArrangedSubview(heroImageView)
@@ -358,12 +360,15 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         let caption = UILabel()
         caption.text = "唤醒时长"
         caption.font = GalleryTypography.sectionHeader
+        caption.adjustsFontForContentSizeCategory = true
         caption.textColor = GalleryPalette.inkSecondary
 
         leaseValueLabel.font = GalleryTypography.displayMetric
+        leaseValueLabel.adjustsFontForContentSizeCategory = true
         leaseValueLabel.textColor = GalleryPalette.inkPrimary
 
         leaseMinutesBadge.font = GalleryTypography.tabularCaption
+        leaseMinutesBadge.adjustsFontForContentSizeCategory = true
         leaseMinutesBadge.textColor = GalleryPalette.jadeText
         leaseMinutesBadge.text = "合盖保持运行"
 
@@ -434,18 +439,34 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         protectionSegment.onSelectionChanged = { [weak self] index in
             self?.handleProtectionModeSelection(index)
         }
+        protectionSegment.onSegmentTapped = { [weak self] index in
+            guard let self else { return }
+            let modes = ProtectionVisualMode.allCases
+            if index < modes.count, modes[index] == .systemLock, !self.showingLockConfirmation {
+                self.showingLockConfirmation = true
+                UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4) {
+                    self.slideToLockView.isHidden = false
+                    self.contentStack.layoutIfNeeded()
+                }
+            }
+        }
 
         slideToLockView.onConfirmed = { [weak self] in
-            guard let self, let device = self.client.directory.activeDevice else { return }
+            guard let self, let device = self.client.directory.activeDevice else {
+                self?.slideToLockView.setPending(false)
+                return
+            }
             let previousMode = device.protectionMode
             self.dispatchCommand(
                 "lock",
                 isHighRisk: true,
                 onSuccess: { [weak self] in
+                    self?.slideToLockView.setPending(false)
                     self?.showingLockConfirmation = false
                     self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .systemLock }
                 },
                 rollback: { [weak self] in
+                    self?.slideToLockView.setPending(false)
                     self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = previousMode }
                 }
             )
@@ -465,17 +486,22 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     private func updateLeaseDisplay(minutes: Int) {
-        let hours = minutes / 60
-        let mins = minutes % 60
+        let clampedNonNegative = max(0, minutes)
+        let hours = clampedNonNegative / 60
+        let mins = clampedNonNegative % 60
         leaseValueLabel.text = String(format: "%02d:%02d", hours, mins)
         let active = client.directory.activeDevice
         let activeForm = active?.formFactor ?? .macBookPro
         let guardWord = (activeForm == .macStudio || activeForm == .macMini) ? "熄屏保持运行" : "合盖保持运行"
-        if active?.lidCloseGuardEnabled == true {
-            leaseMinutesBadge.text = "\(minutes) 分钟 · 已开启\(guardWord)"
+        if clampedNonNegative == 0 {
+            leaseMinutesBadge.text = "未定时 · 拖动滑块开启\(guardWord)"
+            leaseMinutesBadge.textColor = GalleryPalette.inkSecondary
+        } else if active?.lidCloseGuardEnabled == true {
+            let extraHint = clampedNonNegative > 240 ? "（超 4h）" : ""
+            leaseMinutesBadge.text = "\(clampedNonNegative) 分钟\(extraHint) · 已开启\(guardWord)"
             leaseMinutesBadge.textColor = GalleryPalette.jadeText
         } else {
-            leaseMinutesBadge.text = "\(minutes) 分钟 · 拖动即开启\(guardWord)"
+            leaseMinutesBadge.text = "\(clampedNonNegative) 分钟 · 拖动即开启\(guardWord)"
             leaseMinutesBadge.textColor = GalleryPalette.inkSecondary
         }
     }
@@ -515,9 +541,9 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             }
             routeBadgeButton.configuration = config
 
-            let clampedMinutes = min(max(active.leaseMinutes, 30), 240)
-            leaseSlider.setMinutes(clampedMinutes, animated: false)
-            updateLeaseDisplay(minutes: clampedMinutes)
+            // 滑块轨道范围 15m~240m，但倒计时数值真实反映电脑剩余租约（不把 <30m 虚报成 00:30，也不截断 >4h）。
+            leaseSlider.setMinutes(max(15, active.leaseMinutes), animated: false)
+            updateLeaseDisplay(minutes: active.leaseMinutes)
 
             if active.protectionMode == .systemLock {
                 showingLockConfirmation = false
@@ -661,9 +687,13 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         meta.font = GalleryTypography.caption
 
         let progress = UIProgressView(progressViewStyle: .bar)
-        progress.progress = Float(min(max(Double(device.leaseMinutes) / 240.0, 0.08), 1.0))
+        let isActivelyHolding = device.isOnline && device.lidCloseGuardEnabled && device.leaseMinutes > 0
+        progress.progress = isActivelyHolding
+            ? Float(min(max(Double(device.leaseMinutes) / 240.0, 0.08), 1.0))
+            : 0.0
         progress.progressTintColor = isSelected ? GalleryPalette.jadeMid : GalleryPalette.jadeBright
         progress.trackTintColor = GalleryPalette.recessedTrack
+        progress.alpha = isActivelyHolding ? 1.0 : 0.45
         progress.layer.cornerRadius = 2
         progress.clipsToBounds = true
 

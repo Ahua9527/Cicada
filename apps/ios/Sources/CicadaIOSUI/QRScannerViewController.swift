@@ -68,7 +68,27 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        updatePreviewOrientation()
         updateReticleOverlayPaths()
+    }
+
+    private func updatePreviewOrientation() {
+        guard let connection = previewLayer?.connection else { return }
+        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+        let angle: CGFloat
+        switch orientation {
+        case .landscapeLeft:
+            angle = 180
+        case .landscapeRight:
+            angle = 0
+        case .portraitUpsideDown:
+            angle = 270
+        default:
+            angle = 90
+        }
+        if connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
+        }
     }
 
     public override func viewWillDisappear(_ animated: Bool) {
@@ -251,6 +271,7 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
             layer.frame = view.bounds
             view.layer.insertSublayer(layer, at: 0)
             previewLayer = layer
+            updatePreviewOrientation()
         }
 
         sessionQueue.async { [weak self] in

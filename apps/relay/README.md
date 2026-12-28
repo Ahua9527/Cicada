@@ -95,12 +95,12 @@ milliseconds), works once, and is not tied to a device ID in advance. The Mac se
 successful registration the code is void and the device ID stays bound to that identity key; later
 connections need no code. Devices bound before enrollment codes existed are not affected.
 
-A rejected first registration fails the WebSocket upgrade with 429 and a `code` such as
-`agent_enrollment_code_required`, `agent_enrollment_code_invalid`, `agent_enrollment_code_expired`,
-`agent_enrollment_code_used`, or `invalid_agent_registration_signature`. Guessing codes is not
-practical: each code has 128 random bits, every attempt is a WebSocket upgrade under the per-IP
-rate limit, and invalid, expired, or used codes are logged as
-`security_event=agent_enrollment_rejected` (without the code).
+A rejected first registration fails the WebSocket upgrade with a semantic status (`401`, `403`,
+`409`, or `503`) and a `code` such as `agent_enrollment_code_required`,
+`agent_enrollment_code_invalid`, `agent_enrollment_code_expired`, `agent_enrollment_code_used`, or
+`invalid_agent_registration_signature`. Guessing codes is not practical: each code has 128 random
+bits, every attempt is a WebSocket upgrade under the per-IP rate limit, and invalid, expired, or
+used codes are logged as `security_event=agent_enrollment_rejected` (without the code).
 
 #### Device reset
 

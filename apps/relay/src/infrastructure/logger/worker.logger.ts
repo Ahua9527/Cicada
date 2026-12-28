@@ -26,13 +26,15 @@ export class Logger {
   private minLevel: NormalizedLevel;
   private enableConsole: boolean;
   private enableDebug: boolean;
+  private enableStructured: boolean;
   private logs: LogEntry[] = [];
   private maxLogs: number;
 
   constructor(options: LoggerOptions = {}) {
+    this.enableStructured = options.enableStructured !== false;
     this.formatter =
       options.formatter ??
-      (options.enableStructured === false ? new TextFormatter() : new JsonFormatter());
+      (this.enableStructured ? new JsonFormatter() : new TextFormatter());
     this.minLevel = normalizeLogLevel(options.minLevel ?? LOG_LEVEL.INFO);
     this.enableConsole = options.enableConsole !== false;
     this.enableDebug = options.enableDebug !== false;
@@ -74,8 +76,8 @@ export class Logger {
     if (this.enableConsole && this.shouldLog(entry.level)) {
       let formatted: string;
 
-      // Use color formatter in debug mode
-      if (this.enableDebug) {
+      // 启用结构化日志时始终输出 JSON（避免 DEBUG_MODE=true 注入 ANSI 颜色破坏 Cloudflare Logpush/Observability 解析）。
+      if (this.enableDebug && !this.enableStructured) {
         formatted = ColorConsoleFormatter.format(entry);
       } else {
         formatted = this.formatter.format(entry);

@@ -15,11 +15,21 @@ import {
   type PrivacyShieldTheme,
 } from '@cicada/shared';
 import { API_CONSTANTS } from '../../config/constants';
+import { PUBLIC_CONTROL_ERROR_HEADER } from '../public-error-response';
+
+export interface McpToolAnnotations {
+  title: string;
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
 
 export interface McpToolDefinition {
   name: McpToolName;
   description: string;
   requiredScope: 'read:status' | 'control:work_session' | 'control:privacy_shield';
+  annotations: McpToolAnnotations;
   inputSchema: Record<string, unknown>;
 }
 
@@ -67,6 +77,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'device.list',
     description: '列出当前令牌已授权的 Mac 设备及其在线状态（只返回已显式授权的设备）',
     requiredScope: 'read:status',
+    annotations: {
+      title: 'List Authorized Devices',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {},
@@ -77,6 +94,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'device.status',
     description: '查询指定 Mac 设备的实时状态、电量与运行信息',
     requiredScope: 'read:status',
+    annotations: {
+      title: 'Get Device Status',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['device_id'],
@@ -90,6 +114,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'work_session.start',
     description: '为指定 Mac 开启防休眠工作会话（可附带隐私幕帘与租约时长）',
     requiredScope: 'control:work_session',
+    annotations: {
+      title: 'Start Work Session',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['device_id'],
@@ -106,6 +137,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'work_session.stop',
     description: '结束指定 Mac 的防休眠工作会话（可选同步关闭隐私幕帘）',
     requiredScope: 'control:work_session',
+    annotations: {
+      title: 'Stop Work Session',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['device_id'],
@@ -120,6 +158,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'privacy_shield.enable',
     description: '开启指定 Mac 的视觉隐私幕帘（保持 WindowServer 活跃以继续运行 GUI 测试）',
     requiredScope: 'control:privacy_shield',
+    annotations: {
+      title: 'Enable Privacy Shield',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['device_id'],
@@ -134,6 +179,13 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'privacy_shield.disable',
     description: '关闭指定 Mac 的视觉隐私幕帘',
     requiredScope: 'control:privacy_shield',
+    annotations: {
+      title: 'Disable Privacy Shield',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       required: ['device_id'],
@@ -177,6 +229,14 @@ function jsonRpcError(
   status = 400,
   data?: Record<string, unknown>
 ): Response {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
+  };
+  if (status === 503 || status === 504) {
+    // 保留 JSON-RPC 2.0 错误封包，避免被外层 REST 5xx 净化中间件改写成非 MCP 响应。
+    headers[PUBLIC_CONTROL_ERROR_HEADER] = '1';
+  }
   return Response.json(
     {
       jsonrpc: '2.0',
@@ -189,10 +249,7 @@ function jsonRpcError(
     },
     {
       status,
-      headers: {
-        'Content-Type': 'application/json',
-        'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
-      },
+      headers,
     }
   );
 }
@@ -285,9 +342,10 @@ export async function handleMcpJsonRpcRequest(
 
     case 'tools/list':
       return jsonRpcResult(id, {
-        tools: MCP_TOOL_DEFINITIONS.map(({ name, description, inputSchema }) => ({
+        tools: MCP_TOOL_DEFINITIONS.map(({ name, description, annotations, inputSchema }) => ({
           name,
           description,
+          annotations,
           inputSchema,
         })),
       });
