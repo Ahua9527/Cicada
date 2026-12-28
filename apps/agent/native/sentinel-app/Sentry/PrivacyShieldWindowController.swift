@@ -81,11 +81,6 @@ final class PrivacyShieldWindowController: NSObject {
         }
     }
 
-    private static var permissionName: String {
-        if #available(macOS 27, *) { return "设备控制和数据访问" }
-        return "辅助功能"
-    }
-
     private static func triggerImmediateScreenLock() {
         typealias LockFn = @convention(c) () -> Void
         let path = "/System/Library/PrivateFrameworks/login.framework/Versions/A/login"
@@ -178,14 +173,14 @@ final class PrivacyShieldWindowController: NSObject {
         case .authenticating:
             return
         case .localInteractive:
-            if AXIsProcessTrusted() { enableRemoteInput() }
+            if PrivacyShieldInputFilter.isAuthorized { enableRemoteInput() }
         case .remote:
-            if !inputFilter.isActive || !AXIsProcessTrusted() { fallBackToLocal() }
+            if !inputFilter.isActive || !PrivacyShieldInputFilter.isAuthorized { fallBackToLocal() }
         case .localOnly where !retry:
             return
         default:
             // 未授予辅助功能时，窗口直接接收本机手势。授予后自动切到事件过滤，不再让用户选模式。
-            if AXIsProcessTrusted() {
+            if PrivacyShieldInputFilter.isAuthorized {
                 enableRemoteInput()
             } else {
                 takeLocalFocus(.localInteractive)
@@ -259,13 +254,18 @@ final class PrivacyShieldWindowController: NSObject {
     }
 
     private func fallBackToLocal() {
-        let reason = AXIsProcessTrusted()
+        let reason = PrivacyShieldInputFilter.isAuthorized
             ? "无法拦截本机操作，屏幕仍完全遮挡。请解除后重试。"
-            : "屏幕仍完全遮挡，远程操作已暂停。请在「系统设置 → 隐私与安全性 → \(Self.permissionName)」中允许 Cicada 后重试。"
+            : "屏幕仍完全遮挡，远程操作已暂停。"
         takeLocalFocus(.localOnly(reason))
     }
 
     private func takeLocalFocus(_ mode: PrivacyShieldInputMode) {
+        if mode.allowsLocalControls && !PrivacyShieldInputFilter.isAuthorized {
+            boundModel?.onOpenControlSettings = { PrivacyShieldInputFilter.openPermissionSettings() }
+        } else {
+            boundModel?.onOpenControlSettings = nil
+        }
         boundModel?.inputMode = mode
         resetLocalPointer()
         windows.values.forEach { $0.applyInputMode(mode) }

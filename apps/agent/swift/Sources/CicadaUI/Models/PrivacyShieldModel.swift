@@ -275,6 +275,8 @@ public final class PrivacyShieldModel: ObservableObject {
 
     /// 宿主挂载钩子：开启/关闭全屏无边框窗口。
     public var onEngageChanged: ((Bool) -> Void)?
+    /// 缺少本机输入权限时，由宿主提供系统设置入口。
+    public var onOpenControlSettings: (() -> Void)?
     /// 宿主挂载钩子：带细粒度结果的 Touch ID / 系统认证（优先于 `onAuthenticateUnlock`，取消不计入失败次数）。
     public var onAuthenticateUnlockOutcome: (() async -> PrivacyShieldAuthOutcome)?
     /// 宿主挂载钩子：Touch ID / 系统认证（返回 true 即解除幕帘，兼容旧调用与单元测试）。
@@ -351,7 +353,7 @@ public final class PrivacyShieldModel: ObservableObject {
     }
 
     /// 通过宿主 Touch ID / 密码鉴权后解除幕帘；主动取消不计入失败次数，仅真实失败达阈值时自动升级真实系统锁屏。
-    public func requestUnlock() async {
+    public func requestUnlock(then afterUnlock: (() -> Void)? = nil) async {
         guard isEngaged, !isUnlocking, unlockID == nil, inputMode != .suspended else { return }
         isUnlocking = true
         let id = UUID()
@@ -370,6 +372,7 @@ public final class PrivacyShieldModel: ObservableObject {
             switch outcome {
             case .authenticated:
                 completeAuthenticatedUnlock()
+                afterUnlock?()
             case .cancelled:
                 authErrorMessage = nil
             case .failed(let reason):
@@ -385,6 +388,7 @@ public final class PrivacyShieldModel: ObservableObject {
         guard unlockID == id, isEngaged else { return }
         if ok {
             completeAuthenticatedUnlock()
+            afterUnlock?()
         } else {
             recordFailedUnlockAttempt()
         }

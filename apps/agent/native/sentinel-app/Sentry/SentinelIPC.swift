@@ -191,7 +191,7 @@ final class SentinelIPCServer {
                     case .remote:
                         message = "幕帘已开启（\(shield.activeTheme.displayName)）"
                     case .localInteractive:
-                        message = "幕帘已开启。要继续远程操作，请在 Mac 上允许 Cicada 使用辅助功能。"
+                        message = "幕帘已开启。如需操作远程桌面，请在 Mac 上点「解锁并授权」。"
                     case .localOnly(let reason):
                         message = reason
                     case .authenticating:

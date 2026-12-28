@@ -103,6 +103,7 @@ struct OnboardingPermissionsSheet: View {
     @State private var agentSMStatus: SMAppService.Status = .notFound
     @State private var sleepHoldSMStatus: SMAppService.Status = .notFound
     @State private var cameraAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+    @State private var controlAuthorized = PrivacyShieldInputFilter.isAuthorized
     @State private var isDaemonPortReachable = false
     @State private var isSleepHoldSocketReady = false
     @State private var isInstallingAgent = false
@@ -201,6 +202,9 @@ struct OnboardingPermissionsSheet: View {
         }
         .onChange(of: step) { _ in
             actionFeedback = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            controlAuthorized = PrivacyShieldInputFilter.isAuthorized
         }
         .task {
             await refreshAllStatuses()
@@ -464,7 +468,7 @@ struct OnboardingPermissionsSheet: View {
     private var protectionRightStage: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 0) {
-                // Row 1: 合盖/熄屏防休眠守护（台式机直接走系统防休眠断言，无需安装 root 级合盖守护）
+                // 合盖/熄屏防休眠守护（台式机直接走系统防休眠断言，无需安装 root 级合盖守护）
                 HStack(spacing: DesignMetrics.Spacing.s4) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(hardware.onboardingSleepTitle)
@@ -512,7 +516,31 @@ struct OnboardingPermissionsSheet: View {
 
             Rectangle().fill(hairline).frame(height: 1)
 
-            // Row 2: 天气光影定位权限
+            HStack(spacing: DesignMetrics.Spacing.s4) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(PrivacyShieldInputFilter.permissionName)
+                        .font(CicadaTypography.cardTitle)
+                        .foregroundStyle(inkPrimary)
+                    Text("让本机键鼠只操作幕帘，远程桌面仍可正常使用")
+                        .font(CicadaTypography.caption)
+                        .foregroundStyle(inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: DesignMetrics.Spacing.s4)
+                if controlAuthorized {
+                    readyBadge("已授权")
+                } else {
+                    Button(action: PrivacyShieldInputFilter.openPermissionSettings) {
+                        Text("去授权").padding(.horizontal, DesignMetrics.Spacing.s4)
+                    }
+                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
+                }
+            }
+            .padding(.vertical, DesignMetrics.Spacing.s4)
+
+            Rectangle().fill(hairline).frame(height: 1)
+
+            // 天气光影定位权限
             HStack(spacing: DesignMetrics.Spacing.s4) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("天气光影")
@@ -547,7 +575,7 @@ struct OnboardingPermissionsSheet: View {
 
             Rectangle().fill(hairline).frame(height: 1)
 
-            // Row 3: 异常抓拍权限
+            // 异常抓拍权限
             HStack(spacing: DesignMetrics.Spacing.s4) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("异常抓拍")
@@ -586,7 +614,7 @@ struct OnboardingPermissionsSheet: View {
 
             Rectangle().fill(hairline).frame(height: 1)
 
-            // Row 4: 离席守护开关
+            // 离席守护开关
             HStack(spacing: DesignMetrics.Spacing.s4) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(hardware.barkTriggerTitle)
@@ -939,6 +967,7 @@ struct OnboardingPermissionsSheet: View {
     }
 
     private func refreshAllStatuses() async {
+        controlAuthorized = PrivacyShieldInputFilter.isAuthorized
         agentSMStatus = SMAppService.agent(plistName: "com.cicada.agent.plist").status
         sleepHoldSMStatus = SMAppService.daemon(plistName: "com.cicada.sleephold.plist").status
         cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)

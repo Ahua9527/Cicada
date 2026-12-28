@@ -78,6 +78,7 @@ public struct PrivacyShieldOverlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isRevealing = false
+    @State private var controlHintDismissed = false
     @State private var recondenseNonce: Int = 0
     @State private var passiveTouchIDArmed: Bool = false
     @State private var supportsBiometry: Bool = Self.detectBiometrySupport()
@@ -116,10 +117,17 @@ public struct PrivacyShieldOverlayView: View {
             ZStack {
                 PrivacyShieldSurface(model: model, isRevealing: $isRevealing, recondenseNonce: recondenseNonce, pointer: router.surface)
                     .allowsHitTesting(model.inputMode.allowsLocalControls)
-                WeatherCredit(environment: model.environment, date: timeline.date, isDark: isDark)
-                    .allowsHitTesting(model.inputMode.allowsLocalControls)
-                    .padding(DesignMetrics.Spacing.s6)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                HStack(alignment: .top) {
+                    if model.inputMode.allowsLocalControls, let openSettings = model.onOpenControlSettings,
+                       !controlHintDismissed, !model.isThemeHubOpen {
+                        controlPermissionHint(isDark: isDark, openSettings: openSettings)
+                    }
+                    Spacer()
+                    WeatherCredit(environment: model.environment, date: timeline.date, isDark: isDark)
+                }
+                .allowsHitTesting(model.inputMode.allowsLocalControls)
+                .padding(DesignMetrics.Spacing.s6)
+                .frame(maxHeight: .infinity, alignment: .top)
 
                 // ========== LAYER 2：极净居中时刻与状态胶囊 ==========
                 Group {
@@ -206,6 +214,35 @@ public struct PrivacyShieldOverlayView: View {
             }
             .ignoresSafeArea()
         }
+    }
+
+    private func controlPermissionHint(isDark: Bool, openSettings: @escaping () -> Void) -> some View {
+        HStack(spacing: DesignMetrics.Spacing.s3) {
+            Text("远程操作需要授权")
+            Button {
+                Task { await model.requestUnlock(then: openSettings) }
+            } label: {
+                Text("解锁并授权")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                    .frame(height: 34)
+                    .contentShape(Rectangle())
+            }
+            Button {
+                controlHintDismissed = true
+            } label: {
+                Image(systemName: "xmark").frame(width: 24, height: 34).contentShape(Rectangle())
+            }
+            .accessibilityLabel("关闭授权提示")
+        }
+        .font(CicadaTypography.caption)
+        .buttonStyle(.plain)
+        .foregroundStyle(isDark ? Color.white : CicadaPalette.inkPrimary(isDark: false))
+        .padding(.leading, DesignMetrics.Spacing.s4)
+        .padding(.trailing, DesignMetrics.Spacing.s2)
+        .background(glassBackground(isDark: isDark))
+        .clipShape(Capsule())
+        .overlay(glassBorder(isDark: isDark, shape: Capsule()))
     }
 
     @ViewBuilder
