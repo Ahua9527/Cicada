@@ -708,14 +708,69 @@ public final class CicadaCLI {
         }
     }
 
+    private final class ProbeResultBox<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: T
+
+        init(_ initial: T) {
+            self.value = initial
+        }
+
+        func set(_ newValue: T) {
+            lock.lock()
+            value = newValue
+            lock.unlock()
+        }
+
+        func get() -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
     private func statusReport() -> [String: Any] {
+        let group = DispatchGroup()
+        let probeQueue = DispatchQueue.global(qos: .userInitiated)
+
+        let daemonBox = ProbeResultBox<DaemonStatus?>(nil)
+        let workSessionBox = ProbeResultBox<DaemonControlResponse?>(nil)
+        let sentinelBox = ProbeResultBox<SentinelAppStatus?>(nil)
+        let sleepHoldBox = ProbeResultBox<SleepHoldServiceStatus?>(nil)
+
+        group.enter()
+        probeQueue.async {
+            let status = self.daemonManager.status()
+            daemonBox.set(status)
+            if status.running {
+                workSessionBox.set(try? self.daemonControlClient.workSessionStatus())
+            }
+            group.leave()
+        }
+
+        group.enter()
+        probeQueue.async {
+            sentinelBox.set(self.sentinelAppManager.status())
+            group.leave()
+        }
+
+        group.enter()
+        probeQueue.async {
+            sleepHoldBox.set(self.sleepHoldManager.status())
+            group.leave()
+        }
+
         let configExists = configStore.exists()
         let loadedConfig = try? configStore.load()
-        let daemonStatus = daemonManager.status()
-        let sentinelStatus = sentinelAppManager.status()
-        let sleepHoldStatus = sleepHoldManager.status()
         let runtimeSnapshot = runtimeSnapshotLoader()
         var native = nativeCapabilities()
+
+        group.wait()
+
+        let daemonStatus = daemonBox.get()!
+        let sentinelStatus = sentinelBox.get()!
+        let sleepHoldStatus = sleepHoldBox.get()!
+
         if let daemonNative = runtimeSnapshot?["nativeCapabilities"] as? [String: Any] {
             native["daemonSnapshot"] = daemonNative
             if daemonStatus.running, let daemonNoSleep = daemonNative["noSleepAssertionActive"] as? Bool {
@@ -723,7 +778,7 @@ public final class CicadaCLI {
             }
         }
         if daemonStatus.running,
-           let wsResp = try? daemonControlClient.workSessionStatus(),
+           let wsResp = workSessionBox.get(),
            wsResp.ok,
            let data = wsResp.commandResult?.data
         {

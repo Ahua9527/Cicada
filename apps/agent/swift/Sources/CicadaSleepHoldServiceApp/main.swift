@@ -158,45 +158,45 @@ final class SleepHoldControlServer {
         case .ping:
             return .init(ok: true, message: "pong")
         case .status:
-            manager.cleanupExpiredSessions()
+            let snapshot = manager.statusSnapshot()
             return .init(
                 ok: true,
-                status: manager.currentPowerStatus(),
-                activeSessions: manager.activeSessionsCount()
+                status: snapshot.status,
+                activeSessions: snapshot.activeSessions
             )
         case .sessionCreate:
-            let sessionId = manager.createSession()
+            let snapshot = manager.createSessionSnapshot()
             return .init(
                 ok: true,
-                sessionId: sessionId,
-                status: manager.currentPowerStatus(),
-                activeSessions: manager.activeSessionsCount()
+                sessionId: snapshot.sessionId,
+                status: snapshot.status,
+                activeSessions: snapshot.activeSessions
             )
         case .sessionExtend:
             guard let sessionId = request.sessionId else {
                 return .init(ok: false, code: "session_id_required", error: "sessionId is required")
             }
-            guard manager.extendSession(sessionId) else {
+            guard let snapshot = manager.extendSessionSnapshot(sessionId) else {
                 return .init(ok: false, code: "session_not_found", error: "Session not found")
             }
             return .init(
                 ok: true,
-                sessionId: sessionId,
-                status: manager.currentPowerStatus(),
-                activeSessions: manager.activeSessionsCount()
+                sessionId: snapshot.sessionId,
+                status: snapshot.status,
+                activeSessions: snapshot.activeSessions
             )
         case .sessionTerminate:
             guard let sessionId = request.sessionId else {
                 return .init(ok: false, code: "session_id_required", error: "sessionId is required")
             }
-            guard manager.terminateSession(sessionId) else {
+            guard let snapshot = manager.terminateSessionSnapshot(sessionId) else {
                 return .init(ok: false, code: "session_not_found", error: "Session not found")
             }
             return .init(
                 ok: true,
-                sessionId: sessionId,
-                status: manager.currentPowerStatus(),
-                activeSessions: manager.activeSessionsCount()
+                sessionId: snapshot.sessionId,
+                status: snapshot.status,
+                activeSessions: snapshot.activeSessions
             )
         }
     }

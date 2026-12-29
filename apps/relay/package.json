@@ -1,7 +1,7 @@
 {
   "name": "@cicada/relay",
   "version": "1.0.0",
-  "description": "Cicada Relay - 远程 Mac 控制系统中间服务",
+  "description": "Self-hosted Cloudflare Workers + Durable Objects control plane and Streamable HTTP MCP gateway for Cicada Mac agents and iOS controllers.",
   "main": "src/index.ts",
   "scripts": {
     "deploy": "wrangler deploy",
@@ -27,9 +27,18 @@
     "url": "git+https://github.com/Ahua9527/Cicada.git",
     "directory": "apps/relay"
   },
-  "keywords": ["cicada", "remote-control", "cloudflare-workers"],
-  "author": "",
-  "license": "ISC",
+  "keywords": [
+    "cicada",
+    "macos",
+    "ios",
+    "mcp",
+    "remote-control",
+    "cloudflare-workers",
+    "durable-objects",
+    "self-hosted"
+  ],
+  "author": "Ahua9527",
+  "license": "MIT",
   "type": "module",
   "bugs": {
     "url": "https://github.com/Ahua9527/Cicada/issues"

@@ -86,9 +86,6 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
     }
 
     func handleTimerTick() {
-        print("[*] interface timer tik: \(viewModel.status)")
-        defer { print("[*] interface timer tik out: \(viewModel.status)") }
-
         switch viewModel.status {
         case .welcome:
             startFromWelcomeIfLocked()
@@ -218,6 +215,7 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
         sentry?.stop()
         sentry = nil
         activityHint = ""
+        sawLockedDuringSession = false
         AppModel.shared.alarm.reset()
         AppModel.shared.alarm.delegate = nil
         viewModel.status = .welcome

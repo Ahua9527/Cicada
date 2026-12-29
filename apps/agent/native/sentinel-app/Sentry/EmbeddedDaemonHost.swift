@@ -128,16 +128,37 @@ final class EmbeddedDaemonHost {
         runtime.stop()
     }
 
+    static let legacyMigrationDefaultsKey = "didMigrateLegacyLaunchAgentV1"
+
     /// 升级迁移：清理旧版本注册的独立 `SMAppService.agent` 与用户级 LaunchAgent plist，
     /// 并平滑退出仍在占用 `daemon.sock.lock` 的旧 `cicada-agent` 进程，由主程序接管。
-    private static func cleanupLegacyStandaloneAgent(daemonSocketPath: String) {
-        let legacyService = SMAppService.agent(plistName: "com.cicada.agent.plist")
-        if legacyService.status == .enabled || legacyService.status == .requiresApproval {
-            try? legacyService.unregister()
+    /// 迁移完成后通过 `UserDefaults` 持久化标记，后续冷启动不再每次发起 `SMAppService.status` BTM XPC（约 6ms），
+    /// 仅当磁盘上再次出现旧版 LaunchAgent plist 时重新执行清理。
+    static func cleanupLegacyStandaloneAgent(
+        daemonSocketPath: String,
+        defaults: UserDefaults = .standard,
+        legacyPlistPath: String = RuntimePaths.daemonPlistPath,
+        unregisterLegacySMService: () -> Bool = {
+            let legacyService = SMAppService.agent(plistName: "com.cicada.agent.plist")
+            let status = legacyService.status
+            if status == .enabled || status == .requiresApproval {
+                try? legacyService.unregister()
+                let statusAfter = legacyService.status
+                return statusAfter != .enabled && statusAfter != .requiresApproval
+            }
+            return true
+        }
+    ) {
+        let legacyPlistExists = FileManager.default.fileExists(atPath: legacyPlistPath)
+        let alreadyMigrated = defaults.bool(forKey: legacyMigrationDefaultsKey)
+        guard !alreadyMigrated || legacyPlistExists else { return }
+
+        var smServiceMigrated = alreadyMigrated
+        if !alreadyMigrated || legacyPlistExists {
+            smServiceMigrated = unregisterLegacySMService()
         }
 
-        let legacyPlistPath = RuntimePaths.daemonPlistPath
-        if FileManager.default.fileExists(atPath: legacyPlistPath) {
+        if legacyPlistExists {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
             process.arguments = ["unload", legacyPlistPath]
@@ -149,6 +170,10 @@ final class EmbeddedDaemonHost {
         }
 
         terminateLegacyStandaloneAgentIfHoldingLock(daemonSocketPath: daemonSocketPath)
+
+        if smServiceMigrated && !FileManager.default.fileExists(atPath: legacyPlistPath) {
+            defaults.set(true, forKey: legacyMigrationDefaultsKey)
+        }
     }
 
     private static func terminateLegacyStandaloneAgentIfHoldingLock(daemonSocketPath: String) {
@@ -168,9 +193,6 @@ final class EmbeddedDaemonHost {
         }
 
         _ = kill(pid, SIGTERM)
-        for _ in 0 ..< 20 {
-            if kill(pid, 0) != 0 { break }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
+        _ = ProcessExitWaiter.waitForExit(of: [pid], timeout: 2.0)
     }
 }

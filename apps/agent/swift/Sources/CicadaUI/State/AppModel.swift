@@ -17,13 +17,31 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var localInstrument: LocalInstrumentModel
     /// 启动检查诊断：宿主 `runStartupChecks` 后将失败项映射写入，供维护页诊断卡展示。
     @Published private(set) var startupDiagnostic: Diagnostic?
+    /// 缓存的系统锁屏态（由 `DistributedNotificationCenter` 即时驱动 + 后台轮询异步校验），
+    /// 彻底消除 SwiftUI `body` 内高频调用 `CGSessionCopyCurrentDictionary()` 的 WindowServer Mach IPC。
+    @Published public private(set) var isScreenLocked: Bool = false
 
     private var pollTask: Task<Void, Never>?
+    private var isPollingActive: Bool = false
+    private var visibleSurfaceCount: Int = 0
+    private var screenLockObservers: [NSObjectProtocol] = []
 
-    /// 轮询基础周期（纳秒）。连续失败时会按指数退避拉长，恢复后回到此值。
-    private static let basePollInterval: UInt64 = 3_000_000_000
+    /// 有可见界面（控制中心 / 菜单栏）时的轮询基础周期（3s）。
+    internal static let visiblePollInterval: UInt64 = 3_000_000_000
+    /// 后台无可见界面（`.accessory` 常驻）时的低功耗轮询周期（30s）。
+    internal static let hiddenPollInterval: UInt64 = 30_000_000_000
+    /// 有可见界面时的失败退避上限（6s），确保开启后台服务后快速收敛且无需视图内冗余 2s 轮询。
+    internal static let maxVisibleBackoffInterval: UInt64 = 6_000_000_000
     /// 退避上限，避免无限拉长。
-    private static let maxPollInterval: UInt64 = 30_000_000_000
+    internal static let maxPollInterval: UInt64 = 30_000_000_000
+
+    public var hasVisibleSurface: Bool {
+        visibleSurfaceCount > 0
+    }
+
+    internal var activePollIntervalNs: UInt64 {
+        hasVisibleSurface ? Self.visiblePollInterval : Self.hiddenPollInterval
+    }
 
     public convenience init() {
         self.init(
@@ -65,6 +83,74 @@ public final class AppModel: ObservableObject {
             daemonClient: daemonClient ?? UdsDaemonControlClient(),
             inProcessSnapshotProvider: inProcessDaemonSnapshotProvider
         )
+
+        installScreenLockObservers()
+    }
+
+    deinit {
+        let center = DistributedNotificationCenter.default()
+        for observer in screenLockObservers {
+            center.removeObserver(observer)
+        }
+    }
+
+    private func installScreenLockObservers() {
+        let center = DistributedNotificationCenter.default()
+        let lockedObserver = center.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.isScreenLocked {
+                    self.isScreenLocked = true
+                }
+            }
+        }
+        let unlockedObserver = center.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.isScreenLocked {
+                    self.isScreenLocked = false
+                }
+            }
+        }
+        screenLockObservers = [lockedObserver, unlockedObserver]
+    }
+
+    /// 供 `ControlCenterRoot` / `MenuBarDropdown` 在 `.onAppear` 注册可见界面：
+    /// 从隐藏切到可见时立即刷新状态并切回 3s 活跃周期。
+    public func registerVisibleSurface() {
+        let wasHidden = (visibleSurfaceCount == 0)
+        visibleSurfaceCount += 1
+        guard wasHidden else { return }
+        if isPollingActive {
+            restartPollLoop()
+        } else {
+            Task { [weak self] in
+                await self?.refreshScreenLockedAsync()
+            }
+        }
+    }
+
+    /// 供 `ControlCenterRoot` / `MenuBarDropdown` 在 `.onDisappear` 注销可见界面：
+    /// 全部界面关闭后自动降频到 30s 后台低功耗周期。
+    public func unregisterVisibleSurface() {
+        visibleSurfaceCount = max(0, visibleSurfaceCount - 1)
+    }
+
+    internal func refreshScreenLockedAsync() async {
+        let locked = await Task.detached(priority: .utility) {
+            MacSession.isScreenLocked == true
+        }.value
+        if isScreenLocked != locked {
+            isScreenLocked = locked
+        }
     }
 
     /// SleepHold 合盖防休眠守护是否已安装并正常响应（供宿主权限引导中心读取）。
@@ -90,15 +176,22 @@ public final class AppModel: ObservableObject {
         await sleepHold.refresh()
     }
 
-    /// 启动轮询。周期稳定（sleep 不计入 IPC 耗时），连续失败时指数退避拉长间隔，
-    /// 恢复成功后立即回到 base 周期。在 `applicationDidFinishLaunching` 或 `.onAppear` 调。
+    /// 启动轮询。周期按可见性自适应（可见 UI 时 3s，后台 `.accessory` 隐藏时 30s），
+    /// 连续失败时指数退避拉长间隔，恢复成功后立即回到基础周期。在 `applicationDidFinishLaunching` 或 `.onAppear` 调。
     ///
     /// 退避只跟 Sentinel 结果：SleepHold 是可选服务，其不可用不应拖慢
     /// 主状态（Sentinel/告警）刷新——否则无 SleepHold 的机器状态 UI 长期停留在 30s 周期。
     public func startPolling() {
+        isPollingActive = true
+        // 仅在尚未落盘或磁盘文件发生变化时加载配置，避免紧跟 `ConfigModel.init()` 后的重复主线程磁盘读取。
+        if !config.hasLoadedConfigFromDisk {
+            config.load()
+        }
+        restartPollLoop()
+    }
+
+    private func restartPollLoop() {
         pollTask?.cancel()
-        // 后台可能在引导中才开启，先让首轮身份读取和配对二维码使用同一份本机配置。
-        config.load()
         pollTask = Task { [weak self] in
             var consecutiveFailures = 0
             while !Task.isCancelled {
@@ -109,13 +202,16 @@ public final class AppModel: ObservableObject {
                 } else {
                     consecutiveFailures += 1
                 }
-                // 退避：连续失败时每次翻倍，上限 maxPollInterval；成功立即回 base。
-                var interval = Self.basePollInterval
+                let isVisible = self?.hasVisibleSurface ?? false
+                let baseInterval = isVisible ? Self.visiblePollInterval : Self.hiddenPollInterval
+                let maxInterval = isVisible ? Self.maxVisibleBackoffInterval : Self.maxPollInterval
+                // 退避：连续失败时每次翻倍，上限 maxInterval；成功立即回 baseInterval。
+                var interval = baseInterval
                 if consecutiveFailures > 0 {
-                    let backoffShift = min(consecutiveFailures - 1, 10) // 最多 2^10 ≈ 17min
-                    interval = Self.basePollInterval &<< backoffShift
-                    if interval > Self.maxPollInterval || interval < Self.basePollInterval {
-                        interval = Self.maxPollInterval
+                    let backoffShift = min(consecutiveFailures - 1, 10)
+                    interval = baseInterval &<< backoffShift
+                    if interval > maxInterval || interval < baseInterval {
+                        interval = maxInterval
                     }
                 }
                 // 减去本 tick 已耗时的 IPC 时间，保证周期稳定（不短于 0）。
@@ -132,6 +228,7 @@ public final class AppModel: ObservableObject {
 
     /// 停止轮询。
     public func stopPolling() {
+        isPollingActive = false
         pollTask?.cancel()
         pollTask = nil
     }
@@ -140,20 +237,32 @@ public final class AppModel: ObservableObject {
     /// SleepHold 失败不影响返回值（可选服务，见 startPolling 注释）。
     @discardableResult
     func refreshAll() async -> Bool {
+        if !localInstrument.isLocalDaemonReady {
+            await config.loadIfChangedAsync()
+        }
         async let s = sentinels.refresh()
         async let h = sleepHold.refresh()
         async let l: Void = localInstrument.refreshFromHostAsync(deviceId: config.draft.deviceId)
-        let (sentinelOk, _, _) = await (s, h, l)
+        async let locked = Task.detached(priority: .utility) {
+            MacSession.isScreenLocked == true
+        }.value
+        let (sentinelOk, _, _, nextLocked) = await (s, h, l, locked)
+        if isScreenLocked != nextLocked {
+            isScreenLocked = nextLocked
+        }
         return sentinelOk
     }
 
     /// 宿主写入启动检查诊断：非空 message 生成 danger 级诊断，空则清空。
     /// 由 `MaintenanceHostInjections` 在 `runStartupChecks` 后调用。
     public func setStartupDiagnostic(message: String?) {
-        if let message, !message.isEmpty {
-            startupDiagnostic = Diagnostic(level: .danger, message: message)
+        let next: Diagnostic? = if let message, !message.isEmpty {
+            Diagnostic(level: .danger, message: message)
         } else {
-            startupDiagnostic = nil
+            nil
+        }
+        if startupDiagnostic != next {
+            startupDiagnostic = next
         }
     }
 }

@@ -102,6 +102,9 @@ export const SESSION_CONSTANTS = {
   ENROLLMENT_CODE_TTL_MS: 10 * 60 * 1000,
   ENROLLMENT_CODE_RETENTION_MS: 24 * 60 * 60 * 1000,
   MAX_ENROLLMENT_CODES: 100,
+  MAX_USED_REGISTRATION_NONCES: 10_000,
+  NONCE_PRUNE_INTERVAL_MS: 5_000,
+  STORAGE_PUT_BATCH_SIZE: 128,
 
   // 消息配置
   MESSAGE_HISTORY_SIZE: 100,
@@ -115,6 +118,7 @@ export const SESSION_CONSTANTS = {
     METADATA: 'metadata',
     NONCES: 'nonces',
     DEVICE_REGISTRY: 'device_registry',
+    DEVICE_REGISTRY_PREFIX: 'device_registry:',
     ENROLLMENT_CODES: 'enrollment_codes',
     CLIENT_GRANTS: 'client_grants',
     MESSAGES: 'messages',

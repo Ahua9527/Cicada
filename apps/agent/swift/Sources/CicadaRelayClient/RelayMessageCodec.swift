@@ -13,54 +13,87 @@ struct GrantUpdateAcknowledgement: Equatable {
     let code: String
 }
 
+enum RelayIncomingMessage: Equatable {
+    case pong
+    case grantUpdateAck(GrantUpdateAcknowledgement)
+    case controlCommand(ControlRelayCommand)
+    case ignored
+}
+
 enum RelayMessageCodec {
-    static func isPong(_ raw: String) -> Bool {
-        guard let object = jsonObject(raw), let type = object["type"] as? String else {
-            return raw.contains("\"type\":\"pong\"") || raw.contains("\"type\": \"pong\"")
+    /// Single-pass incoming WebSocket frame decoder: parses UTF-8 JSON at most once per frame,
+    /// with a zero-allocation fast path for Cloudflare DO's static `{"type":"pong"}` auto-response.
+    static func decodeIncoming(_ raw: String) -> RelayIncomingMessage {
+        if raw == #"{"type":"pong"}"# {
+            return .pong
         }
-        return type == "pong"
+        guard let object = jsonObject(raw) else {
+            if raw.contains("\"type\":\"pong\"") || raw.contains("\"type\": \"pong\"") {
+                return .pong
+            }
+            if raw.contains("\"type\":\"grant_update_ack\"") || raw.contains("\"type\": \"grant_update_ack\"") {
+                return .grantUpdateAck(GrantUpdateAcknowledgement(accepted: true, code: "unknown"))
+            }
+            return .ignored
+        }
+        guard let type = object["type"] as? String else {
+            return .ignored
+        }
+        switch type {
+        case "pong":
+            return .pong
+        case "grant_update_ack":
+            return .grantUpdateAck(GrantUpdateAcknowledgement(
+                accepted: object["ok"] as? Bool != false,
+                code: object["code"] as? String ?? "unknown"
+            ))
+        case "control_command":
+            guard let data = object["data"] as? [String: Any] else {
+                return .ignored
+            }
+            return .controlCommand(ControlRelayCommand(
+                requestId: data["requestId"] as? String ?? object["id"] as? String ?? "",
+                grantId: data["grantId"] as? String ?? "",
+                command: data["command"] as? String ?? "",
+                params: (data["params"] as? [String: Any])?.compactMapValues { value in
+                    switch value {
+                    case let string as String:
+                        return string
+                    case let number as NSNumber:
+                        return number.stringValue
+                    case let bool as Bool:
+                        return bool ? "true" : "false"
+                    default:
+                        return nil
+                    }
+                } ?? [:]
+            ))
+        default:
+            return .ignored
+        }
+    }
+
+    static func isPong(_ raw: String) -> Bool {
+        if case .pong = decodeIncoming(raw) {
+            return true
+        }
+        return false
     }
 
     static func grantUpdateAcknowledgement(
         _ raw: String
     ) -> GrantUpdateAcknowledgement? {
-        guard let object = jsonObject(raw), let type = object["type"] as? String else {
-            let recognized = raw.contains("\"type\":\"grant_update_ack\"")
-                || raw.contains("\"type\": \"grant_update_ack\"")
-            return recognized
-                ? GrantUpdateAcknowledgement(accepted: true, code: "unknown")
-                : nil
+        if case let .grantUpdateAck(ack) = decodeIncoming(raw) {
+            return ack
         }
-        guard type == "grant_update_ack" else { return nil }
-        return GrantUpdateAcknowledgement(
-            accepted: object["ok"] as? Bool != false,
-            code: object["code"] as? String ?? "unknown"
-        )
+        return nil
     }
 
     static func controlCommand(_ raw: String) -> ControlRelayCommand? {
-        guard let object = jsonObject(raw),
-              object["type"] as? String == "control_command",
-              let data = object["data"] as? [String: Any] else {
-            return nil
+        if case let .controlCommand(cmd) = decodeIncoming(raw) {
+            return cmd
         }
-        return ControlRelayCommand(
-            requestId: data["requestId"] as? String ?? object["id"] as? String ?? "",
-            grantId: data["grantId"] as? String ?? "",
-            command: data["command"] as? String ?? "",
-            params: (data["params"] as? [String: Any])?.compactMapValues { value in
-                switch value {
-                case let string as String:
-                    return string
-                case let number as NSNumber:
-                    return number.stringValue
-                case let bool as Bool:
-                    return bool ? "true" : "false"
-                default:
-                    return nil
-                }
-            } ?? [:]
-        )
+        return nil
     }
 
     static func controlResult(
@@ -134,13 +167,11 @@ enum RelayMessageCodec {
     }
 
     private static func jsonObject(_ raw: String) -> [String: Any]? {
-        guard let data = raw.data(using: .utf8) else { return nil }
-        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
     }
 
     private static func serialize(_ object: [String: Any]) -> String? {
-        guard JSONSerialization.isValidJSONObject(object),
-              let data = try? JSONSerialization.data(withJSONObject: object) else {
+        guard let data = try? JSONSerialization.data(withJSONObject: object) else {
             return nil
         }
         return String(data: data, encoding: .utf8)

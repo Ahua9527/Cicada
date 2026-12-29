@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import ApplicationServices
 import AVFoundation
 import CicadaCore
 import CicadaUI
@@ -99,8 +100,8 @@ struct OnboardingPermissionsSheet: View {
 
     @State private var step: OnboardingStep = .welcome
     @State private var sleepHoldSMStatus: SMAppService.Status = .notFound
-    @State private var cameraAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
-    @State private var controlAuthorized = PrivacyShieldInputFilter.isAuthorized
+    @State private var cameraAuthStatus: AVAuthorizationStatus = .notDetermined
+    @State private var controlAuthorized = false
     @State private var isDaemonPortReachable = false
     @State private var isSleepHoldSocketReady = false
     @State private var isInstallingAgent = false
@@ -109,6 +110,8 @@ struct OnboardingPermissionsSheet: View {
     @State private var copiedPairCode = false
     @State private var sleepToggleEnabled = false
     @State private var sentryToggleEnabled = false
+    @State private var lastLoadedConfigModDate: Date?
+    @State private var didLoadWelcomeConfig = false
     @StateObject private var locationPermission = OnboardingLocationPermissionController()
 
     init(appModel: AppModel, onClose: @escaping () -> Void) {
@@ -189,7 +192,14 @@ struct OnboardingPermissionsSheet: View {
             actionFeedback = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            controlAuthorized = PrivacyShieldInputFilter.isAuthorized
+            Task.detached(priority: .userInitiated) {
+                let trusted = AXIsProcessTrusted()
+                await MainActor.run {
+                    if controlAuthorized != trusted {
+                        controlAuthorized = trusted
+                    }
+                }
+            }
         }
         .task {
             while !Task.isCancelled {
@@ -855,29 +865,90 @@ struct OnboardingPermissionsSheet: View {
     private func requestCameraAccess() {
         Task {
             _ = await AVCaptureDevice.requestAccess(for: .video)
-            cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            let updatedStatus = await Task.detached(priority: .userInitiated) {
+                AVCaptureDevice.authorizationStatus(for: .video)
+            }.value
+            if cameraAuthStatus != updatedStatus {
+                cameraAuthStatus = updatedStatus
+            }
         }
     }
 
+    private struct OffMainStatusSnapshot: Sendable {
+        let controlAuthorized: Bool
+        let sleepHoldSMStatus: SMAppService.Status
+        let cameraAuthStatus: AVAuthorizationStatus
+        let isSleepHoldSocketReady: Bool
+        let configModDate: Date?
+    }
+
     private func refreshAllStatuses() async {
-        controlAuthorized = PrivacyShieldInputFilter.isAuthorized
-        sleepHoldSMStatus = SMAppService.daemon(plistName: "com.cicada.sleephold.plist").status
-        cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        let candidateSockets = [RuntimePaths.systemSleepHoldSocketPath, RuntimePaths.sleepHoldSocketPath]
+        let shouldCheckConfig = step == .welcome
+        let configPath = CicadaSentinelPaths.configPath()
+
+        let snapshot = await Task.detached(priority: .utility) {
+            let controlAuthorized = AXIsProcessTrusted()
+            let sleepHoldSMStatus = SMAppService.daemon(plistName: "com.cicada.sleephold.plist").status
+            let cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            let isSleepHoldSocketReady = candidateSockets.contains { Self.probeSleepHoldPing(path: $0) }
+            let configModDate: Date? = shouldCheckConfig
+                ? (try? FileManager.default.attributesOfItem(atPath: configPath)[.modificationDate] as? Date)
+                : nil
+            return OffMainStatusSnapshot(
+                controlAuthorized: controlAuthorized,
+                sleepHoldSMStatus: sleepHoldSMStatus,
+                cameraAuthStatus: cameraAuthStatus,
+                isSleepHoldSocketReady: isSleepHoldSocketReady,
+                configModDate: configModDate
+            )
+        }.value
+
+        guard !Task.isCancelled else { return }
+
+        if controlAuthorized != snapshot.controlAuthorized {
+            controlAuthorized = snapshot.controlAuthorized
+        }
+        if sleepHoldSMStatus != snapshot.sleepHoldSMStatus {
+            sleepHoldSMStatus = snapshot.sleepHoldSMStatus
+        }
+        if cameraAuthStatus != snapshot.cameraAuthStatus {
+            cameraAuthStatus = snapshot.cameraAuthStatus
+        }
+        if isSleepHoldSocketReady != snapshot.isSleepHoldSocketReady {
+            isSleepHoldSocketReady = snapshot.isSleepHoldSocketReady
+        }
         locationPermission.refreshStatus()
 
-        if step == .welcome {
+        if step == .welcome && (!didLoadWelcomeConfig || snapshot.configModDate != lastLoadedConfigModDate) {
             appModel.config.load()
+            didLoadWelcomeConfig = true
+            lastLoadedConfigModDate = snapshot.configModDate
         }
         await localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
+        guard !Task.isCancelled else { return }
+
         if !localInstrument.isTogglingLidSleepPrevention {
-            sleepToggleEnabled = appModel.isSleepGuardEnabled
+            let expectedSleep = appModel.isSleepGuardEnabled
+            if sleepToggleEnabled != expectedSleep {
+                sleepToggleEnabled = expectedSleep
+            }
         }
-        sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
-        isDaemonPortReachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 18787))
-        let candidateSockets = [RuntimePaths.systemSleepHoldSocketPath, RuntimePaths.sleepHoldSocketPath]
-        isSleepHoldSocketReady = await Task.detached(priority: .utility) {
-            candidateSockets.contains { Self.probeSleepHoldPing(path: $0) }
-        }.value
+        let expectedSentry = appModel.config.sentry.hasTriggerEnabled
+        if sentryToggleEnabled != expectedSentry {
+            sentryToggleEnabled = expectedSentry
+        }
+
+        if localInstrument.isLocalDaemonReady {
+            if !isDaemonPortReachable {
+                isDaemonPortReachable = true
+            }
+        } else if !isDaemonPortReachable {
+            let reachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 18787))
+            if !Task.isCancelled && isDaemonPortReachable != reachable {
+                isDaemonPortReachable = reachable
+            }
+        }
     }
 
     private nonisolated static func probeSleepHoldPing(path: String) -> Bool {
@@ -941,13 +1012,48 @@ struct OnboardingPermissionsSheet: View {
     }
 
     private func makeQRCodeImage(from text: String) -> NSImage? {
-        let context = CIContext()
+        OnboardingQRCodeCache.image(for: text)
+    }
+}
+
+/// 复用单一软件渲染 `CIContext` 并按 payload 缓存生成的二维码 `NSImage`，
+/// 避免 SwiftUI 每次 body 刷新重建 Metal `CIContext()`（消除 32–60ms 主线程卡顿与 +40MB+ RSS 飙升）。
+enum OnboardingQRCodeCache {
+    private static let context = CIContext(options: [
+        .useSoftwareRenderer: true,
+        .cacheIntermediates: false,
+    ])
+    private static let lock = NSLock()
+    private static var cachedPayload: String?
+    private static var cachedImage: NSImage?
+
+    static func image(for text: String, size: NSSize = NSSize(width: 148, height: 148)) -> NSImage? {
+        lock.lock()
+        if cachedPayload == text, let cachedImage {
+            lock.unlock()
+            return cachedImage
+        }
+        lock.unlock()
+
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"
         guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 6, y: 6)),
               let cgImage = context.createCGImage(output, from: output.extent)
         else { return nil }
-        return NSImage(cgImage: cgImage, size: NSSize(width: 148, height: 148))
+        let image = NSImage(cgImage: cgImage, size: size)
+
+        lock.lock()
+        cachedPayload = text
+        cachedImage = image
+        lock.unlock()
+        return image
+    }
+
+    static func resetForTesting() {
+        lock.lock()
+        cachedPayload = nil
+        cachedImage = nil
+        lock.unlock()
     }
 }

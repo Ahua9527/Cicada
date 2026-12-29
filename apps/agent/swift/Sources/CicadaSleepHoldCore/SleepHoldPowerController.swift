@@ -8,33 +8,42 @@ public protocol SleepHoldPowerControlling: AnyObject {
 }
 
 public final class SleepHoldIOPowerController: SleepHoldPowerControlling {
-    public init() {}
+    private static let rootDomainPath = "IOPower:/IOPowerConnection/IOPMrootDomain"
+    private static let sleepDisabledKey: CFString = "SleepDisabled" as CFString
 
+    private let lock = NSLock()
+    private var rootDomainEntry: io_registry_entry_t
+
+    public init() {
+        self.rootDomainEntry = IORegistryEntryFromPath(kIOMainPortDefault, Self.rootDomainPath)
+    }
+
+    deinit {
+        if rootDomainEntry != 0 {
+            IOObjectRelease(rootDomainEntry)
+            rootDomainEntry = 0
+        }
+    }
+
+    private func cachedRootDomainEntry() -> io_registry_entry_t {
+        lock.lock()
+        defer { lock.unlock() }
+        if rootDomainEntry == 0 {
+            rootDomainEntry = IORegistryEntryFromPath(kIOMainPortDefault, Self.rootDomainPath)
+        }
+        return rootDomainEntry
+    }
+
+    /// 直接通过缓存的 `IOPMrootDomain` 句柄调用 `IORegistryEntryCreateCFProperty`：
+    /// 避免每次 `IORegistryEntryFromPath` + 必败的 `IORegistryEntryGetProperty` (`kIOReturnUnsupported`) + `IOObjectRelease` 三次 Mach 往返。
     public func read() -> SleepHoldPowerStatus {
-        let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IOPower:/IOPowerConnection/IOPMrootDomain")
+        let entry = cachedRootDomainEntry()
         guard entry != 0 else {
             return .unknown
         }
-        defer { IOObjectRelease(entry) }
-
-        var sleepDisabled = false
-        let ret = "SleepDisabled".withCString { bytes in
-            var valueSize = UInt32(MemoryLayout<Bool>.size)
-            return IORegistryEntryGetProperty(entry, bytes, &sleepDisabled, &valueSize)
-        }
-
-        guard ret == KERN_SUCCESS else {
-            return fallbackRead(entry: entry)
-        }
-        return sleepDisabled ? .hold : .canSleep
-    }
-
-    /// IORegistryEntryGetProperty 对 CFBoolean 属性的字节布局依赖内核版本，
-    /// 不可靠时回退到 CreateCFProperty 拿真值。
-    private func fallbackRead(entry: io_registry_entry_t) -> SleepHoldPowerStatus {
         guard let prop = IORegistryEntryCreateCFProperty(
             entry,
-            "SleepDisabled" as CFString,
+            Self.sleepDisabledKey,
             kCFAllocatorDefault,
             0
         )?.takeRetainedValue(), let value = prop as? Bool else {
@@ -54,7 +63,7 @@ public final class SleepHoldIOPowerController: SleepHoldPowerControlling {
             return .failure(SleepHoldPowerError.invalidStatus)
         }
 
-        let ret = Self.ioPMSetSystemPowerSetting("SleepDisabled" as CFString, value)
+        let ret = Self.ioPMSetSystemPowerSetting(Self.sleepDisabledKey, value)
         guard ret == kIOReturnSuccess else {
             return .failure(NSError(domain: "IOPMSetSystemPowerSetting", code: Int(ret)))
         }

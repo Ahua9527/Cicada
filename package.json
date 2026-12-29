@@ -2,6 +2,29 @@
   "name": "cicada-workspace",
   "version": "1.0.0",
   "private": true,
+  "description": "Self-hosted multi-Mac remote control, optical Privacy Shield, Away Sentry, and clamshell keep-awake workbench for macOS, iOS, and AI Agents (LAN / VPN / Cloudflare Relay + Streamable HTTP MCP).",
+  "license": "MIT",
+  "homepage": "https://ota.ahua.space/products/cicada",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ahua9527/Cicada.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Ahua9527/Cicada/issues"
+  },
+  "keywords": [
+    "cicada",
+    "macos",
+    "ios",
+    "swift",
+    "uikit",
+    "mcp",
+    "cloudflare-workers",
+    "durable-objects",
+    "remote-control",
+    "privacy-shield",
+    "self-hosted"
+  ],
   "packageManager": "bun@1.4.2",
   "scripts": {
     "build": "bun run build:relay && bun run build:agent",

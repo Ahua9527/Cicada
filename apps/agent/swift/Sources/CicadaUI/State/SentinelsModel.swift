@@ -71,9 +71,10 @@ final class SentinelsModel: ObservableObject {
         lastAppliedTriggerCount = triggerCount
         let nextState = SnapshotMapper.toState(snap)
         if state != nextState { state = nextState }
-        readiness = SnapshotMapper.toReadiness(snap, triggersOn: triggersOn, notifOn: notifOn)
+        let nextReadiness = SnapshotMapper.toReadiness(snap, triggersOn: triggersOn, notifOn: notifOn)
+        if readiness != nextReadiness { readiness = nextReadiness }
         let nextDiag = SnapshotMapper.toDiagnostic(snap)
-        if diagnostic?.motionKey != nextDiag?.motionKey {
+        if diagnostic != nextDiag {
             diagnostic = nextDiag
         }
         if activeTriggerCount != triggerCount { activeTriggerCount = triggerCount }
@@ -87,7 +88,7 @@ final class SentinelsModel: ObservableObject {
         if !readiness.isEmpty { readiness = [] }
         if activeTriggerCount != 0 { activeTriggerCount = 0 }
         if state != .idle { state = .idle }
-        if diagnostic?.motionKey != nextDiag?.motionKey {
+        if diagnostic != nextDiag {
             diagnostic = nextDiag
         }
     }

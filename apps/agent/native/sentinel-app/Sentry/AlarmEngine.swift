@@ -8,6 +8,58 @@
 import CoreAudioKit
 
 enum AlarmEngine {
+    private struct SpeakerCacheEntry {
+        let builtInSpeakerID: AudioDeviceID
+        let resolvedSpeakerID: AudioDeviceID
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cachedSpeaker: SpeakerCacheEntry?
+    private static var cacheGeneration: UInt64 = 0
+    private static var enumerationCount: Int = 0
+    private static let listenerQueue = DispatchQueue(label: "com.cicada.sentry.audio-device-listener")
+
+    private static let installListenersOnce: Void = {
+        let systemObject = AudioObjectID(kAudioObjectSystemObject)
+        var devicesAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var defaultOutputAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectAddPropertyListenerBlock(systemObject, &devicesAddress, listenerQueue) { _, _ in
+            invalidateSpeakerCache()
+        }
+        _ = AudioObjectAddPropertyListenerBlock(systemObject, &defaultOutputAddress, listenerQueue) { _, _ in
+            invalidateSpeakerCache()
+        }
+    }()
+
+    static var speakerEnumerationCountForTesting: Int {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return enumerationCount
+    }
+
+    static func invalidateSpeakerCache() {
+        cacheLock.lock()
+        cachedSpeaker = nil
+        cacheGeneration &+= 1
+        cacheLock.unlock()
+    }
+
+    static func resetCacheForTesting() {
+        cacheLock.lock()
+        cachedSpeaker = nil
+        cacheGeneration &+= 1
+        enumerationCount = 0
+        cacheLock.unlock()
+    }
+
     static func defaultDevice() -> AudioDeviceID? {
         var deviceID: AudioDeviceID = kAudioObjectUnknown
         var address = AudioObjectPropertyAddress()
@@ -25,56 +77,52 @@ enum AlarmEngine {
     }
 
     static func hasBuiltInSpeaker() -> Bool {
+        resolveSpeakerCache().builtInSpeakerID != kAudioObjectUnknown
+    }
+
+    static func defaultSpeakerDevice() -> AudioDeviceID {
+        resolveSpeakerCache().resolvedSpeakerID
+    }
+
+    private static func resolveSpeakerCache() -> SpeakerCacheEntry {
+        cacheLock.lock()
+        if let entry = cachedSpeaker {
+            cacheLock.unlock()
+            return entry
+        }
+        let startGeneration = cacheGeneration
+        cacheLock.unlock()
+
+        // 在 HAL 枚举前确保监听器已注册，避免枚举期间设备热插拔丢失失效事件。
+        _ = installListenersOnce
+
+        let builtInID = enumerateBuiltInSpeakerDevice()
+        let resolvedID = builtInID != kAudioObjectUnknown
+            ? builtInID
+            : (defaultDevice() ?? kAudioObjectUnknown)
+        let entry = SpeakerCacheEntry(builtInSpeakerID: builtInID, resolvedSpeakerID: resolvedID)
+
+        cacheLock.lock()
+        enumerationCount += 1
+        if cacheGeneration == startGeneration {
+            cachedSpeaker = entry
+        }
+        let result = cachedSpeaker ?? entry
+        cacheLock.unlock()
+        return result
+    }
+
+    private static func enumerateBuiltInSpeakerDevice() -> AudioDeviceID {
         var aopa = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var propSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &aopa, 0, nil, &propSize) == noErr,
-              propSize > 0
-        else { return false }
-        let count = Int(propSize) / MemoryLayout<AudioDeviceID>.size
-        let devices = UnsafeMutablePointer<AudioDeviceID>.allocate(capacity: count)
-        defer { devices.deallocate() }
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &aopa, 0, nil, &propSize, devices) == noErr else {
-            return false
-        }
-        for i in 0 ..< count {
-            let id = devices[i]
-            var transport: UInt32 = 0
-            var size = UInt32(MemoryLayout<UInt32>.size)
-            var tAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyTransportType,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            guard AudioObjectGetPropertyData(id, &tAddr, 0, nil, &size, &transport) == noErr,
-                  transport == kAudioDeviceTransportTypeBuiltIn
-            else { continue }
-            var streamSize: UInt32 = 0
-            var sAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyStreams,
-                mScope: kAudioDevicePropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            if AudioObjectGetPropertyDataSize(id, &sAddr, 0, nil, &streamSize) == noErr, streamSize > 0 {
-                return true
-            }
-        }
-        return false
-    }
-
-    static func defaultSpeakerDevice() -> AudioDeviceID {
-        var aopa = AudioObjectPropertyAddress()
-        aopa.mSelector = kAudioHardwarePropertyDevices
-        aopa.mScope = kAudioObjectPropertyScopeGlobal
-        aopa.mElement = kAudioObjectPropertyElementMain
 
         var propSize: UInt32 = 0
         var error = AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &aopa, 0, nil, &propSize)
 
-        guard error == noErr else { return kAudioObjectUnknown }
+        guard error == noErr, propSize > 0 else { return kAudioObjectUnknown }
 
         let deviceCount = Int(propSize) / MemoryLayout<AudioDeviceID>.size
         let audioDevices = UnsafeMutablePointer<AudioDeviceID>.allocate(capacity: deviceCount)
@@ -86,16 +134,16 @@ enum AlarmEngine {
         for i in 0 ..< deviceCount {
             let deviceID = audioDevices[i]
 
-            aopa.mSelector = kAudioDevicePropertyTransportType
-            aopa.mScope = kAudioObjectPropertyScopeGlobal
-
+            var transportAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyTransportType,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
             var size = UInt32(MemoryLayout<UInt32>.size)
             var transportType: UInt32 = 0
 
-            error = AudioObjectGetPropertyData(deviceID, &aopa, 0, nil, &size, &transportType)
-
-            guard error == noErr else { continue }
-            guard transportType == kAudioDeviceTransportTypeBuiltIn else { continue }
+            error = AudioObjectGetPropertyData(deviceID, &transportAddress, 0, nil, &size, &transportType)
+            guard error == noErr, transportType == kAudioDeviceTransportTypeBuiltIn else { continue }
 
             // 必须校验该内置设备存在输出声道，防止命中内置麦克风（BuiltInMicrophoneDevice）导致警报静音。
             var streamAddress = AudioObjectPropertyAddress(
@@ -110,36 +158,39 @@ enum AlarmEngine {
             return deviceID
         }
 
-        // 台式 Mac 若无内置扬声器，回退到系统默认输出设备。
-        return defaultDevice() ?? kAudioObjectUnknown
+        return kAudioObjectUnknown
     }
 
     static func builtInSpeakerUID() -> String? {
         let deviceID = defaultSpeakerDevice()
         guard deviceID != kAudioObjectUnknown else { return nil }
-        var uid: CFString = "" as CFString
-        var size = UInt32(MemoryLayout<CFString>.size)
+        var rawUID: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceUID,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        let status = withUnsafeMutablePointer(to: &uid) { ptr in
+        let status = withUnsafeMutablePointer(to: &rawUID) { ptr in
             AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, ptr)
         }
-        guard status == noErr else { return nil }
-        let value = uid as String
+        guard status == noErr, let value = rawUID?.takeRetainedValue() as String? else { return nil }
         return value.isEmpty ? nil : value
     }
 
     static func readSystemVolume() -> Float? {
+        readSystemVolume(device: defaultSpeakerDevice())
+    }
+
+    static func readSystemVolume(device: AudioDeviceID) -> Float? {
+        guard device != kAudioObjectUnknown else { return nil }
         var volume: Float32 = -1
         var size = UInt32(MemoryLayout.size(ofValue: volume))
         var address = AudioObjectPropertyAddress()
         address.mSelector = AudioObjectPropertySelector(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
         address.mScope = AudioObjectPropertyScope(kAudioDevicePropertyScopeOutput)
         address.mElement = AudioObjectPropertyElement(kAudioObjectPropertyElementMain)
-        AudioObjectGetPropertyData(defaultSpeakerDevice(), &address, 0, nil, &size, &volume)
+        AudioObjectGetPropertyData(device, &address, 0, nil, &size, &volume)
         guard volume >= 0, volume <= 1 else { return nil }
         return volume
     }
@@ -160,7 +211,10 @@ enum AlarmEngine {
     }
 
     static func setSystemMuted(_ muted: Bool) {
-        let device = defaultSpeakerDevice()
+        setSystemMuted(muted, device: defaultSpeakerDevice())
+    }
+
+    private static func setSystemMuted(_ muted: Bool, device: AudioDeviceID) {
         guard device != kAudioObjectUnknown else { return }
         var muteVal: UInt32 = muted ? 1 : 0
         let size = UInt32(MemoryLayout.size(ofValue: muteVal))
@@ -173,9 +227,11 @@ enum AlarmEngine {
     }
 
     static func setSystemVolume(_ volume: Float) {
+        let device = defaultSpeakerDevice()
+        guard device != kAudioObjectUnknown else { return }
         if volume > 0 {
             // 必须使用 UInt32 (4 字节) 解除静音，避免 Int (8 字节) 触发 kAudioHardwareBadPropertySizeError 导致静音机告警无声。
-            setSystemMuted(false)
+            setSystemMuted(false, device: device)
         }
         var volume = volume
 
@@ -188,7 +244,7 @@ enum AlarmEngine {
         address.mScope = AudioObjectPropertyScope(kAudioDevicePropertyScopeOutput)
         address.mElement = AudioObjectPropertyElement(kAudioObjectPropertyElementMain)
         address.mSelector = AudioObjectPropertySelector(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
-        AudioObjectSetPropertyData(defaultSpeakerDevice(), &address, 0, nil, size, &volume)
+        AudioObjectSetPropertyData(device, &address, 0, nil, size, &volume)
     }
 
     static func setOutputDevice() {}

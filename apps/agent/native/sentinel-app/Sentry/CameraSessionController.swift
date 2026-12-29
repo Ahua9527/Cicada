@@ -1,9 +1,35 @@
 import AVFoundation
+import CoreMedia
 import Foundation
 
 enum CameraSessionControllerError: Error {
     case unavailableDevice
     case failedToAddOutput
+}
+
+struct CameraRecordingPolicy: Equatable {
+    /// 单次告警录像最长时长（默认 30 分钟），避免无人值守过夜录满磁盘。
+    let maxRecordedDuration: CMTime
+    /// 单次告警录像最大体积（默认 512 MB）。
+    let maxRecordedFileSize: Int64
+    /// 录像目录保留的最大 `.mov` 片段数量（默认 50）。
+    let maxRetainedClipCount: Int
+    /// 录像目录保留的最大总字节数（默认 2 GB）。
+    let maxRetainedTotalBytes: Int64
+
+    static let `default` = CameraRecordingPolicy(
+        maxRecordedDuration: CMTime(seconds: 30 * 60, preferredTimescale: 1),
+        maxRecordedFileSize: 512 * 1024 * 1024,
+        maxRetainedClipCount: 50,
+        maxRetainedTotalBytes: 2 * 1024 * 1024 * 1024
+    )
+}
+
+struct CameraClipPruneReport: Equatable {
+    let removedCount: Int
+    let removedBytes: Int64
+    let remainingCount: Int
+    let remainingBytes: Int64
 }
 
 final class CameraSessionController: NSObject {
@@ -16,8 +42,13 @@ final class CameraSessionController: NSObject {
     }
 
     let captureSession = AVCaptureSession()
+    let recordingPolicy: CameraRecordingPolicy
 
     private let captureQueue = DispatchQueue(label: "wiki.qaq.Sentry.camera-session")
+    private let clipMaintenanceQueue = DispatchQueue(
+        label: "wiki.qaq.Sentry.camera-clip-maintenance",
+        qos: .utility
+    )
     private var videoDeviceInput: AVCaptureDeviceInput?
     private var movieFileOutput: AVCaptureMovieFileOutput?
     private var recordingCompletion: RecordingCompletion?
@@ -26,6 +57,11 @@ final class CameraSessionController: NSObject {
     /// 解决 AVFoundation 异步启动窗口竞态：若在 `startRecording` 调用后、`isRecording` 变为 true 前收到 `stop()`，
     /// 延迟到 `didStartRecordingTo` 回调时立刻停止，避免摄像头指示灯和录屏永不关闭。
     private var pendingStopAfterStart = false
+
+    init(recordingPolicy: CameraRecordingPolicy = .default) {
+        self.recordingPolicy = recordingPolicy
+        super.init()
+    }
 
     func startPreview(device: AVCaptureDevice?) {
         guard let device else {
@@ -97,12 +133,19 @@ final class CameraSessionController: NSObject {
         return true
     }
 
+    func applyRecordingLimits(to output: AVCaptureMovieFileOutput) {
+        output.maxRecordedDuration = recordingPolicy.maxRecordedDuration
+        output.maxRecordedFileSize = recordingPolicy.maxRecordedFileSize
+    }
+
     private func ensureMovieFileOutput() -> Bool {
-        if movieFileOutput != nil {
+        if let existing = movieFileOutput {
+            applyRecordingLimits(to: existing)
             return true
         }
 
         let movieFileOutput = AVCaptureMovieFileOutput()
+        applyRecordingLimits(to: movieFileOutput)
         guard captureSession.canAddOutput(movieFileOutput) else {
             return false
         }
@@ -130,9 +173,24 @@ final class CameraSessionController: NSObject {
             return
         }
 
+        scheduleClipPruning(for: start.outputURL, reserveSlotForIncomingClip: true)
+
         recordingCompletion = start.completion
         pendingStopAfterStart = false
         movieFileOutput.startRecording(to: start.outputURL, recordingDelegate: self)
+    }
+
+    private func scheduleClipPruning(for outputURL: URL, reserveSlotForIncomingClip: Bool) {
+        let directory = outputURL.deletingLastPathComponent()
+        let policy = recordingPolicy
+        clipMaintenanceQueue.async {
+            _ = Self.pruneClips(
+                in: directory,
+                policy: policy,
+                excluding: [outputURL],
+                reserveSlotForIncomingClip: reserveSlotForIncomingClip
+            )
+        }
     }
 
     private func requestRecordingStop(clearPendingStart: Bool) {
@@ -210,6 +268,8 @@ final class CameraSessionController: NSObject {
         let completion = recordingCompletion
         clearRecordingState()
 
+        scheduleClipPruning(for: outputFileURL, reserveSlotForIncomingClip: false)
+
         if let pendingStart = takePendingRecordingStart() {
             startRecordingNow(pendingStart)
         } else {
@@ -231,16 +291,149 @@ final class CameraSessionController: NSObject {
         captureSession.stopRunning()
     }
 
-    private static func loadDevice(for deviceID: String?) -> AVCaptureDevice? {
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .externalUnknown],
-            mediaType: .video,
-            position: .unspecified
-        )
+    static func resolveDevice<Device>(
+        for deviceID: String?,
+        lookupByUniqueID: (String) -> Device?,
+        defaultFrontCamera: () -> Device?,
+        fallbackDiscovery: () -> Device?
+    ) -> Device? {
+        if let deviceID, !deviceID.isEmpty, let direct = lookupByUniqueID(deviceID) {
+            return direct
+        }
+        if let front = defaultFrontCamera() {
+            return front
+        }
+        return fallbackDiscovery()
+    }
 
-        return discovery.devices.first(where: { $0.uniqueID == deviceID })
-            ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
-            ?? discovery.devices.first
+    static func loadDevice(for deviceID: String?) -> AVCaptureDevice? {
+        resolveDevice(
+            for: deviceID,
+            lookupByUniqueID: { id in
+                guard let device = AVCaptureDevice(uniqueID: id),
+                      device.hasMediaType(.video),
+                      device.isConnected
+                else {
+                    return nil
+                }
+                return device
+            },
+            defaultFrontCamera: {
+                AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+            },
+            fallbackDiscovery: {
+                let deviceTypes: [AVCaptureDevice.DeviceType]
+                if #available(macOS 14.0, *) {
+                    deviceTypes = [.builtInWideAngleCamera, .external]
+                } else {
+                    deviceTypes = [.builtInWideAngleCamera, .externalUnknown]
+                }
+                return AVCaptureDevice.DiscoverySession(
+                    deviceTypes: deviceTypes,
+                    mediaType: .video,
+                    position: .unspecified
+                ).devices.first
+            }
+        )
+    }
+
+    @discardableResult
+    static func pruneClips(
+        in directory: URL,
+        policy: CameraRecordingPolicy = .default,
+        excluding excludedURLs: Set<URL> = [],
+        reserveSlotForIncomingClip: Bool = false,
+        fileManager: FileManager = .default
+    ) -> CameraClipPruneReport {
+        let resourceKeys: [URLResourceKey] = [
+            .isRegularFileKey,
+            .fileSizeKey,
+            .contentModificationDateKey,
+            .creationDateKey,
+        ]
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: resourceKeys,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return CameraClipPruneReport(removedCount: 0, removedBytes: 0, remainingCount: 0, remainingBytes: 0)
+        }
+
+        let excludedPaths = Set(excludedURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path })
+
+        struct ClipEntry {
+            let url: URL
+            let size: Int64
+            let sortDate: Date
+        }
+
+        var prunable: [ClipEntry] = []
+        prunable.reserveCapacity(urls.count)
+        var protectedCount = 0
+        var protectedBytes: Int64 = 0
+        var prunableBytes: Int64 = 0
+
+        let keySet = Set(resourceKeys)
+        for url in urls where url.pathExtension.lowercased() == "mov" {
+            guard let values = try? url.resourceValues(forKeys: keySet),
+                  values.isRegularFile == true
+            else {
+                continue
+            }
+
+            let fileSize = Int64(max(0, values.fileSize ?? 0))
+            let normalizedPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if excludedPaths.contains(normalizedPath) {
+                protectedCount += 1
+                protectedBytes += fileSize
+                continue
+            }
+
+            let sortDate = values.contentModificationDate ?? values.creationDate ?? .distantPast
+            prunable.append(ClipEntry(url: url, size: fileSize, sortDate: sortDate))
+            prunableBytes += fileSize
+        }
+
+        prunable.sort { lhs, rhs in
+            if lhs.sortDate != rhs.sortDate {
+                return lhs.sortDate < rhs.sortDate
+            }
+            return lhs.url.lastPathComponent < rhs.url.lastPathComponent
+        }
+
+        let baseMaxCount = max(0, policy.maxRetainedClipCount)
+        let effectiveMaxCount = reserveSlotForIncomingClip && protectedCount == 0
+            ? max(0, baseMaxCount - 1)
+            : baseMaxCount
+        let effectiveMaxBytes = max(0, policy.maxRetainedTotalBytes)
+
+        var remainingCount = protectedCount + prunable.count
+        var remainingBytes = protectedBytes + prunableBytes
+        var removedCount = 0
+        var removedBytes: Int64 = 0
+
+        for entry in prunable {
+            if remainingCount <= effectiveMaxCount && remainingBytes <= effectiveMaxBytes {
+                break
+            }
+            do {
+                try fileManager.removeItem(at: entry.url)
+                remainingCount -= 1
+                remainingBytes -= entry.size
+                removedCount += 1
+                removedBytes += entry.size
+            } catch {
+                // 若文件已被并发清理或暂不可删，跳过继续处理其余旧片段，保持统计准确。
+                continue
+            }
+        }
+
+        return CameraClipPruneReport(
+            removedCount: removedCount,
+            removedBytes: removedBytes,
+            remainingCount: remainingCount,
+            remainingBytes: remainingBytes
+        )
     }
 
     deinit {
