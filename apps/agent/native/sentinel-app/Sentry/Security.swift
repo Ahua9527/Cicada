@@ -34,18 +34,68 @@ enum Security {
         return value
     }
 
+    private static let deepValidationQueue = DispatchQueue(
+        label: "com.ahua.cicada.security.deep-signature-validation",
+        qos: .utility
+    )
+
+    /// 快速同步校验当前运行进程的内核动态代码签名与证书需求（~3-5ms，不阻塞冷启动遍历全盘 sealed resources）。
+    static func validateDynamicSelfSignature(requirementString: String = requirementText) -> Bool {
+        do {
+            let req = try secCall { SecRequirementCreateWithString(requirementString as NSString, [], $0) }
+            let selfCode = try secCall { SecCodeCopySelf([], $0) }
+            let err = SecCodeCheckValidityWithErrors(selfCode, [], req, nil)
+            return err == errSecSuccess
+        } catch {
+            return false
+        }
+    }
+
+    /// 完整静态校验磁盘上可执行文件与全部 sealed resources（在后台 `.utility` 队列异步执行）。
+    static func validateStaticBundleSignature(
+        at url: URL? = nil,
+        requirementString: String = requirementText
+    ) -> Bool {
+        do {
+            let req = try secCall { SecRequirementCreateWithString(requirementString as NSString, [], $0) }
+            let targetURL = url
+                ?? CommandLine.arguments.first.map { URL(fileURLWithPath: $0) }
+                ?? Bundle.main.bundleURL
+            let code = try secCall { SecStaticCodeCreateWithPath(targetURL as NSURL, [], $0) }
+            let err = SecStaticCodeCheckValidityWithErrors(code, [], req, nil)
+            return err == errSecSuccess
+        } catch {
+            return false
+        }
+    }
+
     @inline(__always)
     static func validateAppSignature() -> Bool {
-        do {
-            let req = try secCall { SecRequirementCreateWithString(requirementText as NSString, [], $0) }
-            let url = URL(fileURLWithPath: CommandLine.arguments.first!)
-            let code = try secCall { SecStaticCodeCreateWithPath(url as NSURL, [], $0) }
+        validateAppSignature(
+            fastValidator: { validateDynamicSelfSignature() },
+            deepValidator: { validateStaticBundleSignature() },
+            backgroundQueue: deepValidationQueue,
+            onDeepValidationFailure: { crashOut() }
+        )
+    }
 
-            var errorQ: Unmanaged<CFError>?
-            let err = SecStaticCodeCheckValidityWithErrors(code, [], req, &errorQ)
-            if err == errSecSuccess { return true }
-        } catch {}
-        return false
+    static func validateAppSignature(
+        fastValidator: () -> Bool,
+        deepValidator: @escaping () -> Bool,
+        backgroundQueue: DispatchQueue = deepValidationQueue,
+        onDeepValidationFailure: @escaping () -> Void
+    ) -> Bool {
+        guard fastValidator() else {
+            return false
+        }
+
+        backgroundQueue.async {
+            guard deepValidator() else {
+                onDeepValidationFailure()
+                return
+            }
+        }
+        return true
     }
 
     static func removeDebugger() {

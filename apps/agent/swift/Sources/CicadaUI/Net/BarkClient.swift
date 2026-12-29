@@ -6,16 +6,26 @@ import Foundation
 /// GET 请求，title/body/level 等全部作为 queryItem 由系统 percent-encode，
 /// 避免手工编码路径段的双重转义与路径注入问题。
 struct BarkClient {
+    /// 默认推送超时（秒），避免黑洞/不可达主机沿用 URLRequest 60s 默认值长时间阻塞测试按钮。
+    static let defaultTimeoutInterval: TimeInterval = 8
+
     let endpoint: URL
     let session: URLSession
+    let timeoutInterval: TimeInterval
 
     /// 创建 BarkClient。
     /// - Parameters:
     ///   - endpoint: Bark 服务端基础 URL（如 `https://api.day.app/xxx`）。
     ///   - session: 自定义 URLSession（默认 `.shared`，单测可注入 mock）。
-    init(endpoint: URL, session: URLSession = .shared) {
+    ///   - timeoutInterval: 单次推送请求超时时间（默认 8 秒）。
+    init(
+        endpoint: URL,
+        session: URLSession = .shared,
+        timeoutInterval: TimeInterval = BarkClient.defaultTimeoutInterval
+    ) {
         self.endpoint = endpoint
         self.session = session
+        self.timeoutInterval = timeoutInterval
     }
 
     /// 推送一条 Bark 消息。
@@ -48,7 +58,7 @@ struct BarkClient {
             throw BarkError.invalidURL
         }
 
-        var req = URLRequest(url: finalURL)
+        var req = URLRequest(url: finalURL, timeoutInterval: timeoutInterval)
         req.httpMethod = "GET"
 
         let (_, resp) = try await session.data(for: req)

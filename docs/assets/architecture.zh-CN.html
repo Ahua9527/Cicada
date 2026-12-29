@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1320" />
+<title>Cicada 系统架构</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1320px;
+    height: 880px;
+    overflow: hidden;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro SC", "SF Pro Text", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: #0F172A;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .canvas {
+    position: relative;
+    width: 1320px;
+    height: 880px;
+    background: linear-gradient(180deg, #F8FAFC 0%, #F1F5F9 100%);
+    border: 1px solid #E2E8F0;
+    border-radius: 20px;
+    overflow: hidden;
+  }
+
+  .canvas::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(#CBD5E1 1px, transparent 1px);
+    background-size: 24px 24px;
+    opacity: 0.42;
+    pointer-events: none;
+  }
+
+  .header {
+    position: absolute;
+    top: 22px;
+    left: 36px;
+    right: 36px;
+    height: 58px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    z-index: 2;
+  }
+
+  .brand {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .brand-logo {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #059669 0%, #0D9488 100%);
+    color: #FFFFFF;
+    font-weight: 800;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    letter-spacing: -0.02em;
+    box-shadow: 0 2px 6px rgba(5, 150, 105, 0.28);
+  }
+
+  .brand-title {
+    font-size: 22px;
+    font-weight: 750;
+    letter-spacing: -0.025em;
+    color: #0F172A;
+  }
+
+  .brand-badge {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #047857;
+    background: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    padding: 2px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  .brand-sub {
+    font-size: 12.5px;
+    color: #475569;
+    white-space: nowrap;
+  }
+
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+    padding: 9px 16px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    flex-shrink: 0;
+  }
+
+  .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #334155;
+    white-space: nowrap;
+  }
+
+  .legend-line {
+    width: 18px;
+    height: 3px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+  .legend-line.indigo { background: #4F46E5; }
+  .legend-line.emerald { background: #059669; }
+  .legend-line.amber { background: #D97706; }
+  .legend-line.slate {
+    background: repeating-linear-gradient(90deg, #64748B 0 5px, transparent 5px 8px);
+  }
+
+  .col-label {
+    position: absolute;
+    top: 96px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: #64748B;
+    z-index: 2;
+  }
+  .col-label.left { left: 38px; }
+  .col-label.center { left: 452px; }
+  .col-label.right { left: 980px; }
+
+  .card {
+    position: absolute;
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 14px;
+    padding: 14px 16px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.03);
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .card.indigo {
+    border-color: #C7D2FE;
+    box-shadow: 0 4px 16px rgba(79, 70, 229, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+  .card.vps {
+    border: 1.5px solid #818CF8;
+    background: linear-gradient(180deg, #FFFFFF 0%, #FAFBFF 100%);
+    box-shadow: 0 8px 24px rgba(79, 70, 229, 0.10), 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .card.emerald {
+    border: 1.5px solid #6EE7B7;
+    background: linear-gradient(180deg, #FFFFFF 0%, #F4FBF8 100%);
+    box-shadow: 0 6px 20px rgba(5, 150, 105, 0.09), 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .card.amber {
+    border-color: #FCD34D;
+    background: linear-gradient(180deg, #FFFFFF 0%, #FFFDF7 100%);
+    box-shadow: 0 4px 16px rgba(217, 119, 6, 0.07), 0 1px 2px rgba(15, 23, 42, 0.03);
+  }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .card-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .dot.indigo { background: #4F46E5; }
+  .dot.emerald { background: #059669; }
+  .dot.amber { background: #D97706; }
+  .dot.slate { background: #475569; }
+
+  .card-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: #0F172A;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+
+  .pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .pill.indigo { background: #EEF2FF; color: #4338CA; border: 1px solid #C7D2FE; }
+  .pill.emerald { background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0; }
+  .pill.amber { background: #FFFBEB; color: #B45309; border: 1px solid #FDE68A; }
+  .pill.slate { background: #F1F5F9; color: #475569; border: 1px solid #E2E8F0; }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .chip {
+    font-size: 10px;
+    font-weight: 600;
+    color: #334155;
+    background: #F1F5F9;
+    border: 1px solid #E2E8F0;
+    padding: 2px 6.5px;
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+
+  .list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 5.5px;
+  }
+
+  .list li {
+    position: relative;
+    padding-left: 12px;
+    font-size: 11.4px;
+    line-height: 1.44;
+    color: #334155;
+  }
+
+  .list li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 6px;
+    width: 4.5px;
+    height: 4.5px;
+    border-radius: 50%;
+    background: #94A3B8;
+  }
+  .card.emerald .list li::before { background: #10B981; }
+  .card.indigo .list li::before, .card.vps .list li::before { background: #6366F1; }
+  .card.amber .list li::before { background: #F59E0B; }
+
+  code {
+    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.3px;
+    background: #F1F5F9;
+    color: #0F172A;
+    padding: 1px 4px;
+    border-radius: 4px;
+    border: 1px solid #E2E8F0;
+    white-space: nowrap;
+  }
+
+  .subgrid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  .subtile {
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 10px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .subtile-title {
+    font-size: 11.8px;
+    font-weight: 700;
+    color: #1E293B;
+  }
+
+  .subtile-desc {
+    font-size: 10.8px;
+    line-height: 1.42;
+    color: #475569;
+  }
+
+  .vps-footer {
+    margin-top: auto;
+    background: #EEF2FF;
+    border: 1px solid #C7D2FE;
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 10.8px;
+    font-weight: 600;
+    color: #3730A3;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    white-space: nowrap;
+  }
+
+  .cache-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  .cache-row {
+    background: #FFFFFF;
+    border: 1px solid #D1FAE5;
+    border-radius: 10px;
+    padding: 8px 11px;
+  }
+
+  .cache-row-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #065F46;
+    margin-bottom: 2px;
+  }
+
+  .cache-row-desc {
+    font-size: 10.8px;
+    line-height: 1.42;
+    color: #334155;
+  }
+
+  /* Column 1: x=36..342 (w=306) */
+  #card-agents  { left: 36px; top: 120px; width: 306px; height: 184px; }
+  #card-ios     { left: 36px; top: 324px; width: 306px; height: 294px; }
+  #card-localui { left: 36px; top: 638px; width: 306px; height: 190px; }
+
+  /* Column 2: x=450..870 (w=420) */
+  #card-relay   { left: 450px; top: 120px; width: 420px; height: 344px; }
+  #card-runtime { left: 450px; top: 538px; width: 420px; height: 290px; }
+
+  /* Column 3: x=978..1284 (w=306) */
+  #card-shield  { left: 978px; top: 120px; width: 306px; height: 220px; }
+  #card-sentry  { left: 978px; top: 360px; width: 306px; height: 230px; }
+  #card-power   { left: 978px; top: 610px; width: 306px; height: 218px; }
+
+  .connectors {
+    position: absolute;
+    inset: 0;
+    width: 1320px;
+    height: 880px;
+    z-index: 3;
+    pointer-events: none;
+  }
+
+  .edge-label {
+    position: absolute;
+    z-index: 4;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2.5px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    transform: translate(-50%, -50%);
+  }
+  .edge-label.indigo { background: #EEF2FF; color: #3730A3; border: 1px solid #C7D2FE; }
+  .edge-label.emerald { background: #ECFDF5; color: #065F46; border: 1px solid #6EE7B7; }
+  .edge-label.amber { background: #FFFBEB; color: #92400E; border: 1px solid #FCD34D; }
+  .edge-label.slate { background: #FFFFFF; color: #334155; border: 1px solid #CBD5E1; }
+
+  .footnote {
+    position: absolute;
+    bottom: 16px;
+    left: 38px;
+    right: 38px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: #64748B;
+    z-index: 2;
+  }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="header">
+    <div class="brand">
+      <div class="brand-row">
+        <div class="brand-logo">CI</div>
+        <div class="brand-title">Cicada</div>
+        <span class="brand-badge">系统架构</span>
+      </div>
+      <div class="brand-sub">多台 Mac 远程操控 · 光学隐私幕帘 · 离席防盗守护 · 合盖常亮唤醒 · 远程 MCP 网关</div>
+    </div>
+    <div class="legend">
+      <div class="legend-item"><span class="legend-line indigo"></span>Relay / MCP</div>
+      <div class="legend-item"><span class="legend-line emerald"></span>局域网 / VPN 直连</div>
+      <div class="legend-item"><span class="legend-line amber"></span>锁屏与离席守护</div>
+      <div class="legend-item"><span class="legend-line slate"></span>出站长连接</div>
+    </div>
+  </div>
+
+  <div class="col-label left">1 · 控制端与 AI Agent</div>
+  <div class="col-label center">2 · 自托管 Relay 与进程内控制运行时</div>
+  <div class="col-label right">3 · macOS 原生离席防护与电源引擎</div>
+
+  <!-- Column 1 -->
+  <div id="card-agents" class="card indigo">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot indigo"></span><div class="card-title">AI Agents</div></div>
+      <span class="pill indigo">Streamable MCP</span>
+    </div>
+    <div class="chips">
+      <span class="chip">Claude Code</span>
+      <span class="chip">Codex</span>
+      <span class="chip">Cursor</span>
+      <span class="chip">T3 Code</span>
+    </div>
+    <ul class="list">
+      <li>持能力令牌 <code>cicada_tk_*</code> 调用 <code>POST /mcp</code></li>
+      <li>统一 6 项能力工具，按 <code>device_id</code> 操控多台 Mac</li>
+      <li>设备离线立即快速失败，不提供任意远程 Shell</li>
+    </ul>
+  </div>
+
+  <div id="card-ios" class="card emerald">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot emerald"></span><div class="card-title">iOS UIKit 掌上工作台</div></div>
+      <span class="pill emerald">CicadaClientCore</span>
+    </div>
+    <div class="chips">
+      <span class="chip">Bonjour 发现</span>
+      <span class="chip">LAN &gt; VPN &gt; Relay</span>
+      <span class="chip">Ed25519 指纹固定</span>
+    </div>
+    <ul class="list">
+      <li>扫码 / 6 位码两步配对（X25519 + AES-GCM 密文发证）</li>
+      <li>优先级自动选路与高风险指令粘性路由锁定</li>
+      <li>同网 / VPN 指令采用 HMAC-SHA256 签名与防重放校验</li>
+      <li>同网刷新时自动验签同步 Mac 端配置的 Relay 地址</li>
+      <li>点「熄灭屏幕」一步锁屏撤帘、启动守护并熄灭显示器</li>
+    </ul>
+  </div>
+
+  <div id="card-localui" class="card">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot slate"></span><div class="card-title">Mac 控制中心与 CLI</div></div>
+      <span class="pill slate">Cicada.app · cicada</span>
+    </div>
+    <ul class="list">
+      <li>画廊级主界面、菜单栏快捷面板与 Sparkle 自动更新</li>
+      <li>启动主程序即在进程内自动拉起控制服务，免后台授权</li>
+      <li><code>cicada grant create --mcp</code> 签发一次性能力令牌</li>
+    </ul>
+  </div>
+
+  <!-- Column 2 -->
+  <div id="card-relay" class="card vps">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot indigo"></span><div class="card-title">自托管 Serverless Relay</div></div>
+      <span class="pill indigo">Cloudflare Workers · DO</span>
+    </div>
+    <div class="subgrid">
+      <div class="subtile">
+        <div class="subtile-title">统一控制与 MCP 网关</div>
+        <div class="subtile-desc"><code>POST /v1/control/command</code> 与 <code>POST /mcp</code>，校验范围与超时</div>
+      </div>
+      <div class="subtile">
+        <div class="subtile-title">全局注册表 DO</div>
+        <div class="subtile-desc"><code>__cicada_device_registry__</code>，绑定设备公钥与令牌哈希</div>
+      </div>
+      <div class="subtile">
+        <div class="subtile-title">单设备房间 DO</div>
+        <div class="subtile-desc">持有每台 Mac 的出站 WebSocket（<code>/relay/:id</code>）与心跳</div>
+      </div>
+      <div class="subtile">
+        <div class="subtile-title">配对自助登记</div>
+        <div class="subtile-desc">验证 Mac 签名的 <code>x-agent-pairing</code> 声明或管理员注册码</div>
+      </div>
+    </div>
+    <div class="vps-footer">
+      <span>离线不排队 · 快速失败</span>
+      <span>仅保存令牌 SHA-256 哈希</span>
+    </div>
+  </div>
+
+  <div id="card-runtime" class="card emerald">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot emerald"></span><div class="card-title">Mac 进程内控制运行时</div></div>
+      <span class="pill emerald">CicadaDaemonRuntime</span>
+    </div>
+    <div class="cache-rows">
+      <div class="cache-row">
+        <div class="cache-row-title">发现绝不等于授权</div>
+        <div class="cache-row-desc">Bonjour <code>_cicada._tcp</code> 仅广播基础元数据，首次连接须在 Mac 本机确认</div>
+      </div>
+      <div class="cache-row">
+        <div class="cache-row-title">局域网 / VPN 直连服务与本机 UDS</div>
+        <div class="cache-row-desc"><code>POST /v1/local/command</code>（Nonce 防重放）与 <code>~/.cicada/run/daemon.sock</code></div>
+      </div>
+      <div class="cache-row">
+        <div class="cache-row-title">双重策略校验与固定原生执行边界</div>
+        <div class="cache-row-desc">本机二次核验 <code>ClientGrantStore</code> + <code>LocalPolicyStore</code>，仅执行 13 条收敛命令</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Column 3 -->
+  <div id="card-shield" class="card indigo">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot indigo"></span><div class="card-title">光学隐私幕帘</div></div>
+      <span class="pill indigo">3 套物理材质</span>
+    </div>
+    <div class="chips">
+      <span class="chip">日照白纱</span>
+      <span class="chip">长虹玻璃</span>
+      <span class="chip">擦雾雨窗</span>
+    </div>
+    <ul class="list">
+      <li>按所在地日照方位角与 Apple Weather 实时演化光影</li>
+      <li><code>CGEvent</code> 过滤本机键鼠手势，支持 Touch ID 解锁</li>
+      <li><code>sharingType = .none</code> 遮蔽现场视线且不影响远程桌面</li>
+      <li>连续 3 次验证失败自动升级为 macOS 系统锁屏</li>
+    </ul>
+  </div>
+
+  <div id="card-sentry" class="card amber">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot amber"></span><div class="card-title">离席防盗守护</div></div>
+      <span class="pill amber">SkyLight 锁屏浮层</span>
+    </div>
+    <div class="chips">
+      <span class="chip">合盖监测</span>
+      <span class="chip">断电监测</span>
+      <span class="chip">断网监测</span>
+      <span class="chip">抓拍与 Bark</span>
+    </div>
+    <ul class="list">
+      <li>系统锁屏层实时监测物理异动，触发渐强警报音</li>
+      <li>支持前置摄像头异常录像留证与 Bark 紧急推送</li>
+      <li><code>sleep_displays</code> 先确认锁屏撤帘，再布防并真熄屏</li>
+      <li>唤醒后只需解一次系统锁，守护自动收尾无二次解锁</li>
+    </ul>
+  </div>
+
+  <div id="card-power" class="card emerald">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot emerald"></span><div class="card-title">常亮唤醒与合盖防休眠</div></div>
+      <span class="pill emerald">IOPM · SleepHold</span>
+    </div>
+    <div class="chips">
+      <span class="chip">30m – 4h 定时</span>
+      <span class="chip">持续常开</span>
+      <span class="chip">笔记本防合盖</span>
+    </div>
+    <ul class="list">
+      <li>按持有人隔离电源租约（手动常开与离席守护互不误关）</li>
+      <li>笔记本按需启用 <code>SMAppService.daemon</code>（<code>cicada-sleephold</code>）</li>
+      <li>30 秒 <code>SleepDisabled</code> 短租约 + 15 秒心跳续期防残留</li>
+    </ul>
+  </div>
+
+  <!-- SVG Connectors (Zero Crossings) -->
+  <svg class="connectors" viewBox="0 0 1320 880" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4F46E5" />
+      </marker>
+      <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669" />
+      </marker>
+      <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706" />
+      </marker>
+      <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748B" />
+      </marker>
+    </defs>
+
+    <path d="M 342 212 L 448 212" stroke="#4F46E5" stroke-width="2.2" marker-end="url(#arr-indigo)" />
+    <path d="M 342 396 L 448 396" stroke="#4F46E5" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr-indigo)" />
+    <path d="M 342 576 L 448 576" stroke="#059669" stroke-width="2.6" marker-end="url(#arr-emerald)" />
+    <path d="M 342 733 L 448 733" stroke="#64748B" stroke-width="2" marker-end="url(#arr-slate)" />
+    <path d="M 660 538 L 660 466" stroke="#64748B" stroke-width="2.1" stroke-dasharray="5 4" marker-end="url(#arr-slate)" />
+
+    <path d="M 870 582 L 906 582 Q 916 582 916 572 L 916 240 Q 916 230 926 230 L 976 230"
+          stroke="#4F46E5" stroke-width="2.1" marker-end="url(#arr-indigo)" />
+    <path d="M 870 648 L 932 648 Q 942 648 942 638 L 942 485 Q 942 475 952 475 L 976 475"
+          stroke="#D97706" stroke-width="2.1" marker-end="url(#arr-amber)" />
+    <path d="M 870 724 L 976 724" stroke="#059669" stroke-width="2.4" marker-end="url(#arr-emerald)" />
+  </svg>
+
+  <div class="edge-label indigo" style="left: 395px; top: 192px;">POST /mcp</div>
+  <div class="edge-label indigo" style="left: 395px; top: 376px;">Relay HTTPS</div>
+  <div class="edge-label emerald" style="left: 395px; top: 556px;">同网 / VPN</div>
+  <div class="edge-label slate" style="left: 395px; top: 713px;">daemon.sock</div>
+
+  <div class="edge-label slate" style="left: 660px; top: 502px;">出站 WSS · Ed25519</div>
+
+  <div class="edge-label indigo" style="left: 924px; top: 210px;">sentinel.sock</div>
+  <div class="edge-label amber" style="left: 912px; top: 628px;">锁屏 · 守护</div>
+  <div class="edge-label emerald" style="left: 924px; top: 704px;">IOPM · SleepHold</div>
+
+  <div class="footnote">
+    <span>Mac 仅向 Relay 发起出站长连接，无需公网 IP 或端口映射；未配置 Relay 时也可纯局域网 / VPN 离线直连使用。</span>
+    <span>Cicada · 开源自托管 macOS / iOS / MCP 远程操控与离席防护工作台（MIT）</span>
+  </div>
+</div>
+</body>
+</html>

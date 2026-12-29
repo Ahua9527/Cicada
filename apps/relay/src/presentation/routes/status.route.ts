@@ -12,8 +12,7 @@ import { DeviceController } from '../controllers';
  * Status route handler
  */
 export async function handleStatusRoute(context: MiddlewareContext): Promise<Response> {
-  const url = new URL(context.request.url);
-  const rawDeviceId = url.searchParams.get('device_id');
+  const rawDeviceId = context.url.searchParams.get('device_id');
 
   if (!rawDeviceId) {
     // Return system status

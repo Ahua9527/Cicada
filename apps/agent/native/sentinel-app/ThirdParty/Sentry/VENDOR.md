@@ -1,5 +1,6 @@
 Sentry vendor notice
 
+- Upstream: https://github.com/Lakr233/Sentry
 - Source: https://github.com/Ahua9527/Sentry
 - Baseline commit: 7961a0365f39d1e72ba4e587c79f6ef147fd613e
 - License: MIT, preserved in ../../LICENSE

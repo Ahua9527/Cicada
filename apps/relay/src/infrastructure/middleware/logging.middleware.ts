@@ -3,10 +3,27 @@
  */
 
 import type { Middleware } from './types';
-import { extractResponse, isControlResult, isWebSocketUpgradeResponse } from './types';
-import { sanitizeRequestUrl } from '../../presentation/request-url-sanitizer';
+import {
+  applyPendingHeadersToResponse,
+  extractResponse,
+  isControlResult,
+  isWebSocketUpgradeResponse,
+  readContextHeader,
+  replaceMiddlewareResponse,
+} from './types';
+import { generateRequestId } from '../../presentation/public-error-response';
 
 const SAFE_REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+const STATIC_DO_OPERATIONS: Readonly<Record<string, string>> = {
+  '/v1/control/command': 'control_command',
+  '/mcp': 'mcp_gateway',
+  '/devices': 'registry_devices',
+  '/status': 'registry_status',
+  '/health': 'registry_health',
+  '/v1/admin/device-reset': 'registry_admin_reset_device',
+  '/v1/admin/enrollment-codes': 'registry_admin_enrollment_code',
+};
 
 /**
  * 生成请求ID中间件
@@ -14,15 +31,14 @@ const SAFE_REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 export function requestIdMiddleware(): Middleware {
   return async (context, next) => {
     // 仅接受安全字符集且长度受控的客户端 X-Request-ID，防止控制字符、超长日志注入或敏感串回显。
-    const rawRequestId = context.headers['x-request-id']?.trim();
+    const rawRequestId = readContextHeader(context, 'x-request-id')?.trim();
     if (rawRequestId && SAFE_REQUEST_ID_PATTERN.test(rawRequestId)) {
       context.requestId = rawRequestId;
     } else {
-      context.requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+      context.requestId = generateRequestId();
     }
 
-    const sanitizedUrl = new URL(sanitizeRequestUrl(context.url));
-    const route = normalizeRoute(sanitizedUrl.pathname);
+    const route = normalizeRoute(context.url.pathname);
 
     context.logger.info(`Request started: ${context.method} ${route}`, {
       requestId: context.requestId,
@@ -36,14 +52,19 @@ export function requestIdMiddleware(): Middleware {
       return result;
     }
 
-    const headers = new Headers(response.headers);
-    headers.set('X-Request-ID', context.requestId);
-    const decorated = new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers,
-    });
-    return isControlResult(result) ? { ...result, response: decorated } : decorated;
+    if (context.pendingResponseHeaders) {
+      context.pendingResponseHeaders.push({
+        name: 'X-Request-ID',
+        value: context.requestId,
+        ifAbsent: true,
+      });
+      return result;
+    }
+
+    const decorated = applyPendingHeadersToResponse(response, [
+      { name: 'X-Request-ID', value: context.requestId, ifAbsent: true },
+    ]);
+    return decorated === response ? result : replaceMiddlewareResponse(result, decorated);
   };
 }
 
@@ -53,8 +74,9 @@ export function requestIdMiddleware(): Middleware {
 export function loggingMiddleware(): Middleware {
   return async (context, next) => {
     const startTime = Date.now();
-    const route = normalizeRoute(context.url.pathname);
-    const doOperation = getDurableObjectOperation(context.url.pathname);
+    const pathname = context.url.pathname;
+    const route = normalizeRoute(pathname);
+    const doOperation = getDurableObjectOperation(pathname);
     const isWebSocketUpgrade =
       context.request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
 
@@ -128,26 +150,5 @@ function getDurableObjectOperation(pathname: string): string | undefined {
   if (pathname.startsWith('/relay/')) {
     return 'websocket_upgrade';
   }
-  if (pathname === '/v1/control/command') {
-    return 'control_command';
-  }
-  if (pathname === '/mcp') {
-    return 'mcp_gateway';
-  }
-  if (pathname === '/devices') {
-    return 'registry_devices';
-  }
-  if (pathname === '/status') {
-    return 'registry_status';
-  }
-  if (pathname === '/health') {
-    return 'registry_health';
-  }
-  if (pathname === '/v1/admin/device-reset') {
-    return 'registry_admin_reset_device';
-  }
-  if (pathname === '/v1/admin/enrollment-codes') {
-    return 'registry_admin_enrollment_code';
-  }
-  return undefined;
+  return STATIC_DO_OPERATIONS[pathname];
 }

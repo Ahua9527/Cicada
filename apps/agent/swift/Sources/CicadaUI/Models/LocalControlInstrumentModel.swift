@@ -39,7 +39,9 @@ public struct AuthorizedClientRecord: Identifiable, Codable, Equatable, Sendable
         let expiresDate = Date(timeIntervalSince1970: Double(grant.expiresAt) / 1000.0)
         let createdDate = Date(timeIntervalSince1970: Double(grant.createdAt) / 1000.0)
         let daysLeft = max(0, Int(ceil(expiresDate.timeIntervalSinceNow / 86_400.0)))
-        let paired = Self.pairedTimeFormatter.string(from: createdDate)
+        let paired = Self.pairedTimeFormatterLock.withLock {
+            Self.pairedTimeFormatter.string(from: createdDate)
+        }
         return AuthorizedClientRecord(
             id: grant.grantId,
             name: grant.name,
@@ -50,6 +52,7 @@ public struct AuthorizedClientRecord: Identifiable, Codable, Equatable, Sendable
         )
     }
 
+    private static let pairedTimeFormatterLock = NSLock()
     private static let pairedTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "MM/dd HH:mm"
@@ -144,13 +147,221 @@ public final class LocalInstrumentModel: ObservableObject {
     private let daemonClient: UdsDaemonControlClient?
     private let daemonStatePath: String?
     private let lanAddressProvider: () -> String?
+    private let inProcessSnapshotProvider: (@Sendable () -> DaemonUISnapshotPayload?)?
     private let cachedHostName: String = Host.current().localizedName ?? "Mac"
+    private let fileCache: HostFileCache
+    private var cachedLANAddress: String?
+    private var hasResolvedLANAddress = false
     private var isRefreshingHost = false
     private var isPreparingPairingCode = false
     private var lastSyncedPolicyLeaseMinutes: Int?
     private var policyMutationGeneration: UInt64 = 0
+    private var inFlightPolicyMutations: Int = 0
     @Published private var pairingMutationGeneration: UInt64 = 0
     private var lastObservedDaemonStateUpdatedAt: Int64?
+    private var lastAppliedActiveGrants: [ClientGrant]?
+    private var lastAppliedGrantsMinute: Int64?
+
+    private static let policySaveQueue = DispatchQueue(
+        label: "com.cicada.ui.local-policy-save",
+        qos: .userInitiated
+    )
+
+    private final class GenerationBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UInt64 = 0
+
+        func set(_ next: UInt64) {
+            lock.withLock { value = next }
+        }
+
+        func isCurrent(_ generation: UInt64) -> Bool {
+            lock.withLock { value == generation }
+        }
+    }
+
+    private let latestPolicySaveGeneration = GenerationBox()
+
+    /// 按 `stat(2)` `(st_dev, st_ino, st_size, st_mtimespec)` 缓存离线回退与身份/运行态文件读取，
+    /// 避免每 3 秒重复读取并反序列化数百 KB JSON 或重复计算两次 Ed25519 SHA-256 指纹。
+    private final class HostFileCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let identityPath: String?
+        private let daemonStatePath: String?
+        private let policyPath: String?
+        private let grantPath: String?
+
+        private var identitySig: FileStatSignature?
+        private var cachedFullFp: String?
+        private var cachedShortFp: String?
+
+        private var daemonStateSig: FileStatSignature?
+        private var cachedDaemonRuntime: DaemonRuntimeFileSnapshot?
+
+        private var policySig: FileStatSignature?
+        private var cachedPolicy: LocalPolicy?
+
+        private var grantSig: FileStatSignature?
+        private var cachedGrants: [AuthorizedClientRecord]?
+        private var cachedGrantsEarliestExpiryMs: Int64?
+        private var cachedGrantsAt: TimeInterval = 0
+
+        init(
+            identityPath: String?,
+            daemonStatePath: String?,
+            policyPath: String?,
+            grantPath: String?
+        ) {
+            self.identityPath = identityPath
+            self.daemonStatePath = daemonStatePath
+            self.policyPath = policyPath
+            self.grantPath = grantPath
+        }
+
+        func seedIdentity(fullFp: String, shortFp: String) {
+            guard let path = identityPath, let sig = FileStatSignature.read(atPath: path) else { return }
+            lock.withLock {
+                identitySig = sig
+                cachedFullFp = fullFp
+                cachedShortFp = shortFp
+            }
+        }
+
+        func loadIdentity(store: RelayIdentityStore, deviceId: String?) -> (full: String, short: String)? {
+            if let path = identityPath, let sig = FileStatSignature.read(atPath: path) {
+                if let hit = lock.withLock({ () -> (String, String)? in
+                    guard identitySig == sig, let full = cachedFullFp, let short = cachedShortFp else { return nil }
+                    return (full, short)
+                }) {
+                    return hit
+                }
+            }
+
+            guard let identity = (try? store.load()) ?? (deviceId.flatMap { try? store.loadOrCreate(identityId: $0) }) else {
+                return nil
+            }
+            // 只计算一次 SHA-256，直接从 fullFp 截取短指纹，避免 `shortPublicKeyFingerprint` 二次哈希。
+            let full = identity.publicKeyFingerprint
+            let short = "\(full.prefix(4))…\(full.suffix(4))"
+            if let path = identityPath, let sig = FileStatSignature.read(atPath: path) {
+                lock.withLock {
+                    identitySig = sig
+                    cachedFullFp = full
+                    cachedShortFp = short
+                }
+            }
+            return (full, short)
+        }
+
+        func loadDaemonRuntime() -> DaemonRuntimeFileSnapshot? {
+            guard let path = daemonStatePath else { return nil }
+            guard let sig = FileStatSignature.read(atPath: path) else {
+                lock.withLock {
+                    daemonStateSig = nil
+                    cachedDaemonRuntime = nil
+                }
+                return nil
+            }
+            if let hit = lock.withLock({ () -> DaemonRuntimeFileSnapshot? in
+                guard daemonStateSig == sig else { return nil }
+                return cachedDaemonRuntime
+            }) {
+                return hit
+            }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                  let runtime = try? JSONDecoder().decode(DaemonRuntimeFileSnapshot.self, from: data)
+            else {
+                return nil
+            }
+            lock.withLock {
+                daemonStateSig = sig
+                cachedDaemonRuntime = runtime
+            }
+            return runtime
+        }
+
+        func loadPolicy(store: LocalPolicyStore) -> LocalPolicy {
+            if let path = policyPath, let sig = FileStatSignature.read(atPath: path) {
+                if let hit = lock.withLock({ () -> LocalPolicy? in
+                    guard policySig == sig else { return nil }
+                    return cachedPolicy
+                }) {
+                    return hit
+                }
+            }
+            let policy = store.load()
+            if let path = policyPath, let sig = FileStatSignature.read(atPath: path) {
+                lock.withLock {
+                    policySig = sig
+                    cachedPolicy = policy
+                }
+            }
+            return policy
+        }
+
+        func loadActiveGrants(store: ClientGrantStore) -> [AuthorizedClientRecord]? {
+            let now = Date()
+            let nowSec = now.timeIntervalSince1970
+            let nowMs = Int64(nowSec * 1000)
+
+            if let path = grantPath {
+                guard let sig = FileStatSignature.read(atPath: path) else {
+                    lock.withLock {
+                        grantSig = nil
+                        cachedGrants = []
+                        cachedGrantsEarliestExpiryMs = nil
+                        cachedGrantsAt = nowSec
+                    }
+                    return []
+                }
+                if let hit = lock.withLock({ () -> [AuthorizedClientRecord]? in
+                    guard grantSig == sig,
+                          let cached = cachedGrants,
+                          nowSec - cachedGrantsAt < 60,
+                          cachedGrantsEarliestExpiryMs == nil || nowMs < cachedGrantsEarliestExpiryMs!
+                    else {
+                        return nil
+                    }
+                    return cached
+                }) {
+                    return hit
+                }
+                guard let active = try? store.activeGrants(now: now) else { return nil }
+                let mapped = active.map(AuthorizedClientRecord.fromGrant)
+                let earliestExpiry = active.map(\.expiresAt).min()
+                lock.withLock {
+                    grantSig = sig
+                    cachedGrants = mapped
+                    cachedGrantsEarliestExpiryMs = earliestExpiry
+                    cachedGrantsAt = nowSec
+                }
+                return mapped
+            }
+
+            guard let active = try? store.activeGrants(now: now) else { return nil }
+            return active.map(AuthorizedClientRecord.fromGrant)
+        }
+
+        func invalidatePolicy() {
+            lock.withLock {
+                policySig = nil
+                cachedPolicy = nil
+            }
+        }
+
+        func invalidateGrants() {
+            lock.withLock {
+                grantSig = nil
+                cachedGrants = nil
+                cachedGrantsEarliestExpiryMs = nil
+            }
+        }
+    }
+
+    private static func extractStorePath(from store: Any?) -> String? {
+        guard let store else { return nil }
+        return Mirror(reflecting: store).children.first(where: { $0.label == "path" })?.value as? String
+    }
 
     public init(
         pairingCode: String? = nil,
@@ -160,7 +371,8 @@ public final class LocalInstrumentModel: ObservableObject {
         identityStore: RelayIdentityStore? = nil,
         daemonClient: UdsDaemonControlClient? = nil,
         daemonStatePath: String? = nil,
-        lanAddressProvider: @escaping () -> String? = LocalInstrumentModel.resolveLocalLANIPv4
+        lanAddressProvider: @escaping () -> String? = LocalInstrumentModel.resolveLocalLANIPv4,
+        inProcessSnapshotProvider: (@Sendable () -> DaemonUISnapshotPayload?)? = nil
     ) {
         self.policyStore = policyStore
         self.grantStore = grantStore
@@ -168,6 +380,13 @@ public final class LocalInstrumentModel: ObservableObject {
         self.daemonClient = daemonClient
         self.daemonStatePath = daemonStatePath
         self.lanAddressProvider = lanAddressProvider
+        self.inProcessSnapshotProvider = inProcessSnapshotProvider
+        self.fileCache = HostFileCache(
+            identityPath: Self.extractStorePath(from: identityStore),
+            daemonStatePath: daemonStatePath,
+            policyPath: Self.extractStorePath(from: policyStore),
+            grantPath: Self.extractStorePath(from: grantStore)
+        )
         self.pairingCode = pairingCode ?? ""
         self.authorizedClients = authorizedClients ?? []
 
@@ -175,23 +394,40 @@ public final class LocalInstrumentModel: ObservableObject {
             applyPolicy(policyStore.load())
         }
         if let identityStore, let identity = try? identityStore.load() {
-            self.fullPublicKeyFingerprint = identity.publicKeyFingerprint
-            self.publicKeyFingerprint = identity.shortPublicKeyFingerprint
+            let fullFp = identity.publicKeyFingerprint
+            let shortFp = "\(fullFp.prefix(4))…\(fullFp.suffix(4))"
+            self.fullPublicKeyFingerprint = fullFp
+            self.publicKeyFingerprint = shortFp
+            self.fileCache.seedIdentity(fullFp: fullFp, shortFp: shortFp)
         }
         if authorizedClients == nil, let grantStore, let active = try? grantStore.activeGrants() {
             self.authorizedClients = active.map(AuthorizedClientRecord.fromGrant)
         }
     }
 
-    public static func live() -> LocalInstrumentModel {
+    public static func live(
+        daemonClient: UdsDaemonControlClient = UdsDaemonControlClient(),
+        inProcessSnapshotProvider: (@Sendable () -> DaemonUISnapshotPayload?)? = nil
+    ) -> LocalInstrumentModel {
         let model = LocalInstrumentModel(
             policyStore: LocalPolicyStore(),
             grantStore: ClientGrantStore(),
             identityStore: RelayIdentityStore(),
-            daemonClient: UdsDaemonControlClient(),
-            daemonStatePath: RuntimePaths.daemonStatePath
+            daemonClient: daemonClient,
+            daemonStatePath: RuntimePaths.daemonStatePath,
+            inProcessSnapshotProvider: inProcessSnapshotProvider
         )
         return model
+    }
+
+    private enum HostRefreshResult: Sendable {
+        case batched(
+            snapshot: DaemonUISnapshotPayload,
+            fallbackFullFingerprint: String?,
+            fallbackShortFingerprint: String?,
+            fallbackRuntimeState: DaemonRuntimeSnapshot?
+        )
+        case legacy(HostRefreshSnapshot)
     }
 
     private struct HostRefreshSnapshot: Sendable {
@@ -210,9 +446,12 @@ public final class LocalInstrumentModel: ObservableObject {
         let noSleepActive: Bool?
         let continuousProtection: Bool?
         let daemonReachable: Bool
+        let lanAddressResolved: Bool
+        let lanAddress: String?
     }
 
-    /// 异步刷新真实本机状态（所有 UDS POSIX socket 与文件 I/O 均在后台线程执行，零主线程阻塞）。
+    /// 异步刷新真实本机状态：优先走进程内直连快照（零 socket / 零 JSON / 零磁盘 I/O）；
+    /// 外部 daemon 场景优先单次 `ui_snapshot` 聚合 UDS RPC，仅在旧版 daemon 不支持时回退到 4 次传统 RPC。
     public func refreshFromHost(deviceId: String? = nil) {
         Task { [weak self] in
             await self?.refreshFromHostAsync(deviceId: deviceId)
@@ -224,33 +463,141 @@ public final class LocalInstrumentModel: ObservableObject {
         isRefreshingHost = true
         defer { isRefreshingHost = false }
 
-        let identityStore = self.identityStore
-        let daemonStatePath = self.daemonStatePath
-        let daemonClient = self.daemonClient
-        let policyStore = self.policyStore
-        let grantStore = self.grantStore
-
         let startPolicyGeneration = policyMutationGeneration
         let startPairingGeneration = pairingMutationGeneration
 
-        let snapshot = await Task.detached(priority: .utility) { () -> HostRefreshSnapshot in
+        // 快速路径 1：同进程内 EmbeddedDaemonHost 直接桥接（零 socket / 零 JSON / 零磁盘 I/O / 零线程切换）。
+        if let inProcessSnapshotProvider, let directSnapshot = inProcessSnapshotProvider() {
+            if fullPublicKeyFingerprint.isEmpty,
+               directSnapshot.runtimeState?.publicKeyFingerprint == nil,
+               let identityStore
+            {
+                let fileCache = self.fileCache
+                let identityStoreBox = UncheckedSendableBox(value: identityStore)
+                let loadedFp = await Task.detached(priority: .utility) { () -> (String, String)? in
+                    fileCache.loadIdentity(store: identityStoreBox.value, deviceId: deviceId)
+                }.value
+                if let (fullFp, shortFp) = loadedFp {
+                    applyFingerprint(full: fullFp, short: shortFp)
+                }
+            }
+            applyDaemonUISnapshot(
+                directSnapshot,
+                fallbackRuntimeState: nil,
+                startPolicyGeneration: startPolicyGeneration,
+                startPairingGeneration: startPairingGeneration
+            )
+            if directSnapshot.localControlPort != nil && !hasResolvedLANAddress {
+                let lanProviderBox = UncheckedSendableBox(value: self.lanAddressProvider)
+                let resolvedLAN = await Task.detached(priority: .utility) {
+                    lanProviderBox.value()
+                }.value
+                let lanChanged = (!hasResolvedLANAddress || cachedLANAddress != resolvedLAN)
+                cachedLANAddress = resolvedLAN
+                hasResolvedLANAddress = true
+                if lanChanged {
+                    objectWillChange.send()
+                }
+            }
+            return
+        }
+
+        let identityStoreBox = UncheckedSendableBox(value: self.identityStore)
+        let grantStoreBox = UncheckedSendableBox(value: self.grantStore)
+        let daemonClient = self.daemonClient
+        let policyStore = self.policyStore
+        let fileCache = self.fileCache
+        let lanProviderBox = UncheckedSendableBox(value: self.lanAddressProvider)
+        let hasCachedFingerprint = !fullPublicKeyFingerprint.isEmpty
+
+        let result = await Task.detached(priority: .utility) { () -> HostRefreshResult in
+            // 快速路径 2：跨进程外部 daemon 先试单次聚合 `ui_snapshot` RPC。
+            if let daemonClient {
+                do {
+                    let uiSnapshot = try daemonClient.uiSnapshot()
+                    var fallbackFullFp: String?
+                    var fallbackShortFp: String?
+                    if uiSnapshot.runtimeState?.publicKeyFingerprint == nil,
+                       !hasCachedFingerprint,
+                       let identityStore = identityStoreBox.value,
+                       let loaded = fileCache.loadIdentity(store: identityStore, deviceId: deviceId)
+                    {
+                        fallbackFullFp = loaded.full
+                        fallbackShortFp = loaded.short
+                    }
+                    var fallbackRuntime: DaemonRuntimeSnapshot?
+                    if uiSnapshot.runtimeState == nil,
+                       let runtime = fileCache.loadDaemonRuntime()
+                    {
+                        fallbackRuntime = DaemonRuntimeSnapshot(
+                            connectionState: runtime.connectionState ?? "idle",
+                            updatedAt: runtime.updatedAt,
+                            lastRttMs: runtime.lastRttMs,
+                            lastHttpStatus: runtime.lastHttpStatus,
+                            lastError: runtime.lastError,
+                            publicKeyFingerprint: runtime.publicKeyFingerprint
+                        )
+                    }
+                    return .batched(
+                        snapshot: uiSnapshot,
+                        fallbackFullFingerprint: fallbackFullFp,
+                        fallbackShortFingerprint: fallbackShortFp,
+                        fallbackRuntimeState: fallbackRuntime
+                    )
+                } catch DaemonControlError.unsupportedAction {
+                    // 旧版外部 daemon 不认识 `ui_snapshot`，透明降级到传统 4 次 RPC。
+                } catch {
+                    // 外部 daemon 离线或超时：单次 fail-fast，绝不再连续阻塞 4 次超时。
+                    var fullFp: String?
+                    var shortFp: String?
+                    if !hasCachedFingerprint,
+                       let identityStore = identityStoreBox.value,
+                       let loaded = fileCache.loadIdentity(store: identityStore, deviceId: deviceId)
+                    {
+                        fullFp = loaded.full
+                        shortFp = loaded.short
+                    }
+                    let fallbackPolicy = policyStore.map { fileCache.loadPolicy(store: $0) }
+                    let fallbackGrants = grantStoreBox.value.flatMap { fileCache.loadActiveGrants(store: $0) }
+                    return .legacy(
+                        HostRefreshSnapshot(
+                            fullFingerprint: fullFp,
+                            shortFingerprint: shortFp,
+                            connectionState: nil,
+                            daemonStateUpdatedAt: nil,
+                            lastRttMs: nil,
+                            lastError: nil,
+                            policy: fallbackPolicy,
+                            localControlPort: nil,
+                            grants: fallbackGrants,
+                            pendingRequests: nil,
+                            activePairingCode: nil,
+                            activeLeaseRemainingSeconds: nil,
+                            noSleepActive: nil,
+                            continuousProtection: nil,
+                            daemonReachable: false,
+                            lanAddressResolved: false,
+                            lanAddress: nil
+                        )
+                    )
+                }
+            }
+
+            // 兼容路径 3：旧版外部 daemon 4 次顺序 UDS RPC 或无 daemonClient 的纯本地存储模式。
             var fullFp: String?
             var shortFp: String?
-            if let identityStore {
-                if let identity = (try? identityStore.load()) ?? (deviceId.flatMap { try? identityStore.loadOrCreate(identityId: $0) }) {
-                    fullFp = identity.publicKeyFingerprint
-                    shortFp = identity.shortPublicKeyFingerprint
-                }
+            if let identityStore = identityStoreBox.value,
+               let loaded = fileCache.loadIdentity(store: identityStore, deviceId: deviceId)
+            {
+                fullFp = loaded.full
+                shortFp = loaded.short
             }
 
             var connState: String?
             var stateUpdatedAt: Int64?
             var rttMs: Int?
             var lastErr: String?
-            if let daemonStatePath,
-               let data = try? Data(contentsOf: URL(fileURLWithPath: daemonStatePath)),
-               let runtime = try? JSONDecoder().decode(DaemonRuntimeFileSnapshot.self, from: data)
-            {
+            if let runtime = fileCache.loadDaemonRuntime() {
                 connState = runtime.connectionState ?? "idle"
                 stateUpdatedAt = runtime.updatedAt
                 rttMs = runtime.lastRttMs
@@ -272,120 +619,293 @@ public final class LocalInstrumentModel: ObservableObject {
             var responded = false
 
             if let daemonClient {
-                if let policyResp = try? daemonClient.localPolicyGet(), policyResp.ok {
-                    responded = true
-                    policy = policyResp.localPolicy
-                    port = policyResp.localControlPort
-                } else if let policyStore {
-                    policy = policyStore.load()
+                // 首个 UDS RPC 若发生连接/超时传输错误立即 fail-fast，避免挂死守护进程放大为 4×3s=12s 阻塞。
+                var daemonTransportFailed = false
+
+                do {
+                    let policyResp = try daemonClient.localPolicyGet()
+                    if policyResp.ok {
+                        responded = true
+                        policy = policyResp.localPolicy
+                        port = policyResp.localControlPort
+                    } else if let policyStore {
+                        policy = fileCache.loadPolicy(store: policyStore)
+                    }
+                } catch {
+                    daemonTransportFailed = true
+                    if let policyStore {
+                        policy = fileCache.loadPolicy(store: policyStore)
+                    }
                 }
 
-                if let grantsResp = try? daemonClient.grantList(),
-                   grantsResp.ok,
-                   let list = grantsResp.clientGrants
-                {
-                    responded = true
-                    grants = list.filter(\.active).map(AuthorizedClientRecord.fromGrant)
-                } else if let grantStore, let active = try? grantStore.activeGrants() {
-                    grants = active.map(AuthorizedClientRecord.fromGrant)
+                if daemonTransportFailed {
+                    if let grantStore = grantStoreBox.value {
+                        grants = fileCache.loadActiveGrants(store: grantStore)
+                    }
+                } else {
+                    do {
+                        let grantsResp = try daemonClient.grantList()
+                        if grantsResp.ok, let list = grantsResp.clientGrants {
+                            responded = true
+                            grants = list.filter(\.active).map(AuthorizedClientRecord.fromGrant)
+                        } else if let grantStore = grantStoreBox.value {
+                            grants = fileCache.loadActiveGrants(store: grantStore)
+                        }
+                    } catch {
+                        daemonTransportFailed = true
+                        if let grantStore = grantStoreBox.value {
+                            grants = fileCache.loadActiveGrants(store: grantStore)
+                        }
+                    }
                 }
 
-                if let pendingResp = try? daemonClient.pairingPendingList(),
-                   pendingResp.ok
-                {
-                    responded = true
-                    pendingRequests = pendingResp.pendingPairingRequests
-                    activeCode = pendingResp.pairingCode
-                    port = pendingResp.localControlPort
+                if !daemonTransportFailed {
+                    do {
+                        let pendingResp = try daemonClient.pairingPendingList()
+                        if pendingResp.ok {
+                            responded = true
+                            pendingRequests = pendingResp.pendingPairingRequests
+                            activeCode = pendingResp.pairingCode
+                            port = pendingResp.localControlPort ?? port
+                        }
+                    } catch {
+                        daemonTransportFailed = true
+                    }
                 }
 
-                if let wsResp = try? daemonClient.workSessionStatus(), wsResp.ok {
-                    responded = true
-                    remainingSec = max(0, wsResp.workSessionRemainingSeconds ?? 0)
-                    continuous = wsResp.commandResult?.data?["continuous"].flatMap(Bool.init)
-                    if let rawNoSleep = wsResp.commandResult?.data?["no_sleep_active"] {
-                        noSleepActive = (rawNoSleep == "true")
+                if !daemonTransportFailed {
+                    do {
+                        let wsResp = try daemonClient.workSessionStatus()
+                        if wsResp.ok {
+                            responded = true
+                            remainingSec = max(0, wsResp.workSessionRemainingSeconds ?? 0)
+                            continuous = wsResp.commandResult?.data?["continuous"].flatMap(Bool.init)
+                            if let rawNoSleep = wsResp.commandResult?.data?["no_sleep_active"] {
+                                noSleepActive = (rawNoSleep == "true")
+                            }
+                        }
+                    } catch {
+                        daemonTransportFailed = true
                     }
                 }
             } else {
                 if let policyStore {
-                    policy = policyStore.load()
+                    policy = fileCache.loadPolicy(store: policyStore)
                 }
-                if let grantStore, let active = try? grantStore.activeGrants() {
-                    grants = active.map(AuthorizedClientRecord.fromGrant)
+                if let grantStore = grantStoreBox.value {
+                    grants = fileCache.loadActiveGrants(store: grantStore)
                 }
             }
 
-            return HostRefreshSnapshot(
-                fullFingerprint: fullFp,
-                shortFingerprint: shortFp,
-                connectionState: connState,
-                daemonStateUpdatedAt: stateUpdatedAt,
-                lastRttMs: rttMs,
-                lastError: lastErr,
-                policy: policy,
-                localControlPort: responded ? port : nil,
-                grants: grants,
-                pendingRequests: pendingRequests,
-                activePairingCode: activeCode,
-                activeLeaseRemainingSeconds: remainingSec,
-                noSleepActive: noSleepActive,
-                continuousProtection: continuous,
-                daemonReachable: responded
+            let effectivePort = responded ? port : nil
+            let shouldResolveLAN = (effectivePort != nil)
+            let resolvedLAN = shouldResolveLAN ? lanProviderBox.value() : nil
+
+            return .legacy(
+                HostRefreshSnapshot(
+                    fullFingerprint: fullFp,
+                    shortFingerprint: shortFp,
+                    connectionState: connState,
+                    daemonStateUpdatedAt: stateUpdatedAt,
+                    lastRttMs: rttMs,
+                    lastError: lastErr,
+                    policy: policy,
+                    localControlPort: effectivePort,
+                    grants: grants,
+                    pendingRequests: pendingRequests,
+                    activePairingCode: activeCode,
+                    activeLeaseRemainingSeconds: remainingSec,
+                    noSleepActive: noSleepActive,
+                    continuousProtection: continuous,
+                    daemonReachable: responded,
+                    lanAddressResolved: shouldResolveLAN,
+                    lanAddress: resolvedLAN
+                )
             )
         }.value
 
+        switch result {
+        case let .batched(uiSnapshot, fallbackFullFp, fallbackShortFp, fallbackRuntime):
+            if let fullFp = fallbackFullFp, let shortFp = fallbackShortFp {
+                applyFingerprint(full: fullFp, short: shortFp)
+            }
+            applyDaemonUISnapshot(
+                uiSnapshot,
+                fallbackRuntimeState: fallbackRuntime,
+                startPolicyGeneration: startPolicyGeneration,
+                startPairingGeneration: startPairingGeneration
+            )
+        case let .legacy(snapshot):
+            applyLegacyHostRefreshSnapshot(
+                snapshot,
+                startPolicyGeneration: startPolicyGeneration,
+                startPairingGeneration: startPairingGeneration
+            )
+        }
+    }
+
+    private func applyFingerprint(full: String, short: String) {
+        if fullPublicKeyFingerprint != full {
+            fullPublicKeyFingerprint = full
+        }
+        if publicKeyFingerprint != short {
+            publicKeyFingerprint = short
+        }
+    }
+
+    private func applyRuntimeState(_ runtime: DaemonRuntimeSnapshot) {
+        if let fp = runtime.publicKeyFingerprint, fp.count >= 8 {
+            let shortFp = "\(fp.prefix(4))…\(fp.suffix(4))"
+            applyFingerprint(full: fp, short: shortFp)
+        }
+        let connState = runtime.connectionState
+        if daemonConnectionState != connState {
+            daemonConnectionState = connState
+        }
+        if relayRttMs != runtime.lastRttMs {
+            relayRttMs = runtime.lastRttMs
+        }
+        let nextError = (connState == "connected") ? nil : runtime.lastError
+        if relayLastError != nextError {
+            relayLastError = nextError
+        }
+        if connState == "connected",
+           let rtt = runtime.lastRttMs,
+           rtt > 0,
+           runtime.updatedAt == nil || runtime.updatedAt != lastObservedDaemonStateUpdatedAt
+        {
+            lastObservedDaemonStateUpdatedAt = runtime.updatedAt
+            rttHistory.append(rtt)
+            if rttHistory.count > 12 {
+                rttHistory.removeFirst(rttHistory.count - 12)
+            }
+        }
+    }
+
+    private func applyDaemonUISnapshot(
+        _ uiSnapshot: DaemonUISnapshotPayload,
+        fallbackRuntimeState: DaemonRuntimeSnapshot?,
+        startPolicyGeneration: UInt64,
+        startPairingGeneration: UInt64
+    ) {
+        if let runtime = uiSnapshot.runtimeState ?? fallbackRuntimeState {
+            applyRuntimeState(runtime)
+        }
+        if policyMutationGeneration == startPolicyGeneration && inFlightPolicyMutations == 0 {
+            applyPolicy(uiSnapshot.localPolicy)
+        }
+        if pairingMutationGeneration == startPairingGeneration {
+            let currentMinute = Int64(Date().timeIntervalSince1970 / 60.0)
+            if lastAppliedActiveGrants != uiSnapshot.activeGrants || lastAppliedGrantsMinute != currentMinute {
+                lastAppliedActiveGrants = uiSnapshot.activeGrants
+                lastAppliedGrantsMinute = currentMinute
+                let records = uiSnapshot.activeGrants.map(AuthorizedClientRecord.fromGrant)
+                if authorizedClients != records {
+                    authorizedClients = records
+                }
+            }
+            if pendingPairingRequests != uiSnapshot.pendingRequests {
+                pendingPairingRequests = uiSnapshot.pendingRequests
+            }
+            let nextCode = uiSnapshot.pairingCode?.code ?? ""
+            if pairingCode != nextCode {
+                pairingCode = nextCode
+            }
+        }
+        if !isDaemonReachable {
+            isDaemonReachable = true
+        }
+        if localControlPort != uiSnapshot.localControlPort {
+            localControlPort = uiSnapshot.localControlPort
+        }
+        let remaining = max(0, uiSnapshot.workSession.remainingSeconds)
+        if activeLeaseRemainingSeconds != remaining {
+            activeLeaseRemainingSeconds = remaining
+        }
+        if continuousProtection != uiSnapshot.workSession.continuous {
+            continuousProtection = uiSnapshot.workSession.continuous
+        }
+        if nativePowerAssertionActive != uiSnapshot.workSession.noSleepActive {
+            nativePowerAssertionActive = uiSnapshot.workSession.noSleepActive
+        }
+    }
+
+    private func applyLegacyHostRefreshSnapshot(
+        _ snapshot: HostRefreshSnapshot,
+        startPolicyGeneration: UInt64,
+        startPairingGeneration: UInt64
+    ) {
         if let fullFp = snapshot.fullFingerprint, let shortFp = snapshot.shortFingerprint {
-            fullPublicKeyFingerprint = fullFp
-            publicKeyFingerprint = shortFp
+            applyFingerprint(full: fullFp, short: shortFp)
         }
         if daemonClient != nil && !snapshot.daemonReachable {
             // 守护进程离线时绝不凭磁盘旧 daemon.state.json 伪报「远程已连接」。
-            daemonConnectionState = "disconnected"
-            relayRttMs = nil
-            relayLastError = nil
+            if daemonConnectionState != "disconnected" { daemonConnectionState = "disconnected" }
+            if relayRttMs != nil { relayRttMs = nil }
+            if relayLastError != nil { relayLastError = nil }
         } else if let connState = snapshot.connectionState {
-            daemonConnectionState = connState
-            relayRttMs = snapshot.lastRttMs
-            relayLastError = (connState == "connected") ? nil : snapshot.lastError
-            if connState == "connected",
-               let rtt = snapshot.lastRttMs,
-               rtt > 0,
-               snapshot.daemonStateUpdatedAt == nil || snapshot.daemonStateUpdatedAt != lastObservedDaemonStateUpdatedAt
-            {
-                lastObservedDaemonStateUpdatedAt = snapshot.daemonStateUpdatedAt
-                rttHistory.append(rtt)
-                if rttHistory.count > 12 {
-                    rttHistory.removeFirst(rttHistory.count - 12)
-                }
-            }
+            applyRuntimeState(
+                DaemonRuntimeSnapshot(
+                    connectionState: connState,
+                    updatedAt: snapshot.daemonStateUpdatedAt,
+                    lastRttMs: snapshot.lastRttMs,
+                    lastError: snapshot.lastError
+                )
+            )
         }
-        if let policy = snapshot.policy, policyMutationGeneration == startPolicyGeneration {
+        if let policy = snapshot.policy, policyMutationGeneration == startPolicyGeneration && inFlightPolicyMutations == 0 {
             applyPolicy(policy)
         }
         // 审批前发出的轮询可能更晚返回，不能把已处理的卡片重新放回待批列表。
         if pairingMutationGeneration == startPairingGeneration {
             if let grants = snapshot.grants {
-                authorizedClients = grants
+                lastAppliedActiveGrants = nil
+                if authorizedClients != grants {
+                    authorizedClients = grants
+                }
             }
-            if let pending = snapshot.pendingRequests {
+            if let pending = snapshot.pendingRequests, pendingPairingRequests != pending {
                 pendingPairingRequests = pending
             }
             if daemonClient != nil {
-                pairingCode = snapshot.activePairingCode ?? ""
+                let nextCode = snapshot.activePairingCode ?? ""
+                if pairingCode != nextCode {
+                    pairingCode = nextCode
+                }
             }
         }
         if daemonClient != nil {
-            isDaemonReachable = snapshot.daemonReachable
-            localControlPort = snapshot.localControlPort
+            if isDaemonReachable != snapshot.daemonReachable {
+                isDaemonReachable = snapshot.daemonReachable
+            }
+            if localControlPort != snapshot.localControlPort {
+                localControlPort = snapshot.localControlPort
+            }
             if let remaining = snapshot.activeLeaseRemainingSeconds {
-                activeLeaseRemainingSeconds = remaining
-                continuousProtection = snapshot.continuousProtection
+                if activeLeaseRemainingSeconds != remaining {
+                    activeLeaseRemainingSeconds = remaining
+                }
+                if continuousProtection != snapshot.continuousProtection {
+                    continuousProtection = snapshot.continuousProtection
+                }
             }
             if let liveNoSleep = snapshot.noSleepActive {
-                nativePowerAssertionActive = liveNoSleep
+                if nativePowerAssertionActive != liveNoSleep {
+                    nativePowerAssertionActive = liveNoSleep
+                }
             } else if let remaining = snapshot.activeLeaseRemainingSeconds {
-                nativePowerAssertionActive = remaining > 0
+                let nextNoSleep = remaining > 0
+                if nativePowerAssertionActive != nextNoSleep {
+                    nativePowerAssertionActive = nextNoSleep
+                }
+            }
+        }
+        if snapshot.lanAddressResolved {
+            let lanChanged = (!hasResolvedLANAddress || cachedLANAddress != snapshot.lanAddress)
+            cachedLANAddress = snapshot.lanAddress
+            hasResolvedLANAddress = true
+            if lanChanged && localControlPort != nil {
+                objectWillChange.send()
             }
         }
     }
@@ -411,15 +931,57 @@ public final class LocalInstrumentModel: ObservableObject {
             autoLockOnLeaseExpiry: autoLockOnLeaseExpiry
         )
         lastSyncedPolicyLeaseMinutes = policy.defaultLeaseMinutes
+        fileCache.invalidatePolicy()
         try? policyStore?.save(policy)
         guard let daemonClient else { return }
+        inFlightPolicyMutations += 1
         Task { [weak self] in
             let resp = await Task.detached(priority: .userInitiated) {
                 try? daemonClient.localPolicySet(policy)
             }.value
-            guard let self, let resp, resp.ok else { return }
-            self.isDaemonReachable = true
-            self.localControlPort = resp.localControlPort
+            guard let self else { return }
+            self.inFlightPolicyMutations = max(0, self.inFlightPolicyMutations - 1)
+            guard let resp, resp.ok else { return }
+            if !self.isDaemonReachable { self.isDaemonReachable = true }
+            if self.localControlPort != resp.localControlPort {
+                self.localControlPort = resp.localControlPort
+            }
+        }
+    }
+
+    /// 将本机策略持久化与 daemon 通知全部移出 `@MainActor`（串行防乱序写盘，界面交互零磁盘阻塞）。
+    public func persistLocalPolicyInBackground() {
+        policyMutationGeneration &+= 1
+        let generation = policyMutationGeneration
+        let policy = LocalPolicy(
+            bonjourEnabled: bonjourEnabled,
+            defaultLeaseMinutes: leaseMinutes,
+            autoLockOnLeaseExpiry: autoLockOnLeaseExpiry
+        )
+        lastSyncedPolicyLeaseMinutes = policy.defaultLeaseMinutes
+        fileCache.invalidatePolicy()
+
+        latestPolicySaveGeneration.set(generation)
+
+        let policyStore = self.policyStore
+        let daemonClient = self.daemonClient
+        let fileCache = self.fileCache
+        let generationBox = self.latestPolicySaveGeneration
+
+        Self.policySaveQueue.async { [weak self] in
+            guard generationBox.isCurrent(generation) else { return }
+            try? policyStore?.save(policy)
+            fileCache.invalidatePolicy()
+            guard let daemonClient else { return }
+            let resp = try? daemonClient.localPolicySet(policy)
+            guard let resp, resp.ok else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.isDaemonReachable { self.isDaemonReachable = true }
+                if self.localControlPort != resp.localControlPort {
+                    self.localControlPort = resp.localControlPort
+                }
+            }
         }
     }
 
@@ -446,7 +1008,7 @@ public final class LocalInstrumentModel: ObservableObject {
 
     /// 持久化默认租约并异步驱动 daemon 启动/刷新带到期释放计时器的工作会话。
     public func commitWorkSessionLease() {
-        persistLocalPolicy()
+        persistLocalPolicyInBackground()
         let minutes = leaseMinutes
         let formatted = formattedLeaseDuration
         guard let daemonClient else {
@@ -459,10 +1021,13 @@ public final class LocalInstrumentModel: ObservableObject {
             }.value
             guard let self else { return }
             if let resp, resp.ok {
-                self.isDaemonReachable = true
-                self.activeLeaseRemainingSeconds = max(0, resp.workSessionRemainingSeconds ?? minutes * 60)
-                self.nativePowerAssertionActive = true
-                self.continuousProtection = false
+                if !self.isDaemonReachable { self.isDaemonReachable = true }
+                let nextRemaining = max(0, resp.workSessionRemainingSeconds ?? minutes * 60)
+                if self.activeLeaseRemainingSeconds != nextRemaining {
+                    self.activeLeaseRemainingSeconds = nextRemaining
+                }
+                if !self.nativePowerAssertionActive { self.nativePowerAssertionActive = true }
+                if self.continuousProtection != false { self.continuousProtection = false }
                 if !MacHardwareProfile.current.isDesktop && resp.commandResult?.data?["sleep_hold_state"] == "unavailable" {
                     self.toastMessage = "已定时唤醒，防合盖未生效，请先开启防合盖后台服务"
                 } else {
@@ -505,12 +1070,13 @@ public final class LocalInstrumentModel: ObservableObject {
             return try? daemonClient.pairingChallengeCreate()
         }.value
         guard let response, response.ok, let code = response.pairingCode else {
-            pairingCode = ""
+            if !pairingCode.isEmpty { pairingCode = "" }
             toastMessage = "暂时无法获取配对码，请重试"
             return nil
         }
-        pairingCode = code
-        localControlPort = response.localControlPort ?? localControlPort
+        if pairingCode != code { pairingCode = code }
+        let nextPort = response.localControlPort ?? localControlPort
+        if localControlPort != nextPort { localControlPort = nextPort }
         return response.pairingExpiresAtMs
     }
 
@@ -695,13 +1261,16 @@ public final class LocalInstrumentModel: ObservableObject {
             toastMessage = "未能移除设备，请重试"
             return
         }
+        fileCache.invalidateGrants()
         pairingMutationGeneration &+= 1
+        lastAppliedActiveGrants = nil
         authorizedClients.removeAll { $0.id == id }
         toastMessage = name.map { "已移除 \($0)" } ?? "已移除设备"
     }
 
     /// 添加经过本机确认的远程客户端。
     public func approveClient(_ record: AuthorizedClientRecord) {
+        lastAppliedActiveGrants = nil
         authorizedClients.removeAll { $0.id == record.id }
         authorizedClients.insert(record, at: 0)
         toastMessage = "已连接 \(record.name)"
@@ -711,7 +1280,7 @@ public final class LocalInstrumentModel: ObservableObject {
     public func pairingQRPayload(deviceId: String, relayURL: String) -> String {
         let cleanCode = pairingCode.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "·", with: "")
         let fp = fullPublicKeyFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hostName = cachedHostName
+        let hostName = LocalHostInfo.displayName
         let modelTag = MacHardwareProfile.current.pairingModelTag
 
         var components = URLComponents()
@@ -739,8 +1308,20 @@ public final class LocalInstrumentModel: ObservableObject {
         if !relayConfig.isPlaceholderRelayURL {
             items.append(URLQueryItem(name: "relay", value: trimmedRelay))
         }
-        if let port = localControlPort, port > 0, let lanHost = lanAddressProvider(), !lanHost.isEmpty {
-            items.append(URLQueryItem(name: "lan", value: "http://\(lanHost):\(port)"))
+        if let port = localControlPort, port > 0 {
+            let lanHost: String?
+            if hasResolvedLANAddress {
+                lanHost = cachedLANAddress
+            } else {
+                // 仅在尚未由后台轮询填充时做一次同步兜底，之后直接命中缓存，避免在 SwiftUI `body` 中反复调 `getifaddrs()`。
+                let resolved = lanAddressProvider()
+                cachedLANAddress = resolved
+                hasResolvedLANAddress = true
+                lanHost = resolved
+            }
+            if let lanHost, !lanHost.isEmpty {
+                items.append(URLQueryItem(name: "lan", value: "http://\(lanHost):\(port)"))
+            }
         }
         components.queryItems = items
         return components.string ?? "cicada://pair?device=\(deviceId)&code=\(cleanCode)"
@@ -804,11 +1385,18 @@ public final class LocalInstrumentModel: ObservableObject {
     }
 
     private func applyPolicy(_ policy: LocalPolicy) {
-        bonjourEnabled = policy.bonjourEnabled
-        autoLockOnLeaseExpiry = policy.autoLockOnLeaseExpiry
+        if bonjourEnabled != policy.bonjourEnabled {
+            bonjourEnabled = policy.bonjourEnabled
+        }
+        if autoLockOnLeaseExpiry != policy.autoLockOnLeaseExpiry {
+            autoLockOnLeaseExpiry = policy.autoLockOnLeaseExpiry
+        }
         if lastSyncedPolicyLeaseMinutes != policy.defaultLeaseMinutes {
             lastSyncedPolicyLeaseMinutes = policy.defaultLeaseMinutes
-            leaseFraction = Double(policy.defaultLeaseMinutes - 30) / 210.0
+            let nextFraction = Double(policy.defaultLeaseMinutes - 30) / 210.0
+            if leaseFraction != nextFraction {
+                leaseFraction = nextFraction
+            }
         }
     }
 }

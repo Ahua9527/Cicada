@@ -10,7 +10,7 @@ public final class ConfigModel: ObservableObject {
     /// 防护层编辑态。
     @Published public var sentry: SentryConfiguration {
         didSet {
-            guard !isLoading else { return }
+            guard !isLoading, oldValue != sentry else { return }
             scheduleSentrySave()
         }
     }
@@ -30,6 +30,8 @@ public final class ConfigModel: ObservableObject {
     private let sentryStore: SentryConfigStore // ~/.cicada/sentry-config.json
     private let daemonClient: UdsDaemonControlClient?
     private var isLoading = false
+    private var lastConfigFileSignature: FileStatSignature?
+    private var lastSentryFileSignature: FileStatSignature?
 
     /// 防抖用保存任务：连续 Toggle 时合并为一次落盘。
     private var saveSentryTask: Task<Void, Never>?
@@ -44,27 +46,144 @@ public final class ConfigModel: ObservableObject {
         self.store = store
         self.sentryStore = sentryStore
         self.daemonClient = daemonClient
-        self.draft = (try? store.load()) ?? .defaultConfig()
+
+        if let loadedDraft = try? store.load() {
+            self.draft = loadedDraft
+            self.lastConfigFileSignature = FileStatSignature.read(atPath: store.configPath())
+        } else {
+            self.draft = .defaultConfig()
+            self.lastConfigFileSignature = nil
+        }
+
         self.sentry = sentryStore.load()
+        self.lastSentryFileSignature = FileStatSignature.read(atPath: sentryStore.filePath)
     }
 
-    /// 加载双轨配置（若用户刚修改离席守护开关且防抖写盘尚未完成，保留内存最新状态避免被 2s 轮询覆盖）。
+    /// 配置文件是否已从磁盘加载且当前文件签名未变（供 `AppModel.startPolling()` 跳过刚 `init()` 完的重复加载）。
+    internal var hasLoadedConfigFromDisk: Bool {
+        guard let lastSig = lastConfigFileSignature else { return false }
+        return FileStatSignature.read(atPath: store.configPath()) == lastSig
+    }
+
+    /// 加载双轨配置（按 `stat(2)` 签名跳过未变化文件的磁盘读取，并对 `@Published` 做等值保护，
+    /// 避免重复加载触发冗余 `objectWillChange`；若防抖写盘尚未完成则保留内存最新状态）。
     public func load() {
         isLoading = true
         defer { isLoading = false }
-        do {
-            draft = try store.initializeLocalDefaultIfNeeded()
-        } catch {
-            connectionSaveState = .err("无法读取本机连接配置")
+
+        let configPath = store.configPath()
+        let currentConfigSig = FileStatSignature.read(atPath: configPath)
+        if currentConfigSig == nil || currentConfigSig != lastConfigFileSignature {
+            do {
+                let loadedDraft = try store.initializeLocalDefaultIfNeeded()
+                lastConfigFileSignature = FileStatSignature.read(atPath: configPath)
+                if !Self.areEqual(draft, loadedDraft) {
+                    draft = loadedDraft
+                }
+            } catch {
+                let nextErr: SaveState = .err("无法读取本机连接配置")
+                if connectionSaveState != nextErr {
+                    connectionSaveState = nextErr
+                }
+            }
         }
+
         if saveSentryTask == nil && sentrySaveState != .saving {
-            sentry = sentryStore.load()
+            let sentryPath = sentryStore.filePath
+            let currentSentrySig = FileStatSignature.read(atPath: sentryPath)
+            if currentSentrySig == nil || currentSentrySig != lastSentryFileSignature {
+                let loadedSentry = sentryStore.load()
+                lastSentryFileSignature = FileStatSignature.read(atPath: sentryPath)
+                if sentry != loadedSentry {
+                    sentry = loadedSentry
+                }
+            }
+        }
+    }
+
+    /// 后台按文件 `stat(2)` 签名增量刷新配置（零主线程磁盘 I/O，未变更时零 `@Published` 发射）。
+    internal func loadIfChangedAsync() async {
+        let shouldCheckSentry = (saveSentryTask == nil && sentrySaveState != .saving)
+        let configPath = store.configPath()
+        let sentryPath = sentryStore.filePath
+        let prevConfigSig = lastConfigFileSignature
+        let prevSentrySig = lastSentryFileSignature
+        let storeBox = UncheckedSendableBox(value: store)
+        let sentryStore = self.sentryStore
+
+        struct AsyncLoadResult: @unchecked Sendable {
+            let draftResult: Result<CicadaConfig, Error>?
+            let configSig: FileStatSignature?
+            let sentryValue: SentryConfiguration?
+            let sentrySig: FileStatSignature?
+        }
+
+        let result = await Task.detached(priority: .utility) { () -> AsyncLoadResult in
+            var draftResult: Result<CicadaConfig, Error>?
+            var nextConfigSig = prevConfigSig
+            let currentConfigSig = FileStatSignature.read(atPath: configPath)
+            if currentConfigSig == nil || currentConfigSig != prevConfigSig {
+                do {
+                    let loaded = try storeBox.value.initializeLocalDefaultIfNeeded()
+                    draftResult = .success(loaded)
+                    nextConfigSig = FileStatSignature.read(atPath: configPath)
+                } catch {
+                    draftResult = .failure(error)
+                }
+            }
+
+            var nextSentry: SentryConfiguration?
+            var nextSentrySig = prevSentrySig
+            if shouldCheckSentry {
+                let currentSentrySig = FileStatSignature.read(atPath: sentryPath)
+                if currentSentrySig == nil || currentSentrySig != prevSentrySig {
+                    nextSentry = sentryStore.load()
+                    nextSentrySig = FileStatSignature.read(atPath: sentryPath)
+                }
+            }
+
+            return AsyncLoadResult(
+                draftResult: draftResult,
+                configSig: nextConfigSig,
+                sentryValue: nextSentry,
+                sentrySig: nextSentrySig
+            )
+        }.value
+
+        isLoading = true
+        defer { isLoading = false }
+
+        if let draftResult = result.draftResult {
+            switch draftResult {
+            case let .success(loadedDraft):
+                lastConfigFileSignature = result.configSig
+                if !Self.areEqual(draft, loadedDraft) {
+                    draft = loadedDraft
+                }
+            case .failure:
+                let nextErr: SaveState = .err("无法读取本机连接配置")
+                if connectionSaveState != nextErr {
+                    connectionSaveState = nextErr
+                }
+            }
+        }
+
+        if let loadedSentry = result.sentryValue,
+           saveSentryTask == nil,
+           sentrySaveState != .saving
+        {
+            lastSentryFileSignature = result.sentrySig
+            if sentry != loadedSentry {
+                sentry = loadedSentry
+            }
         }
     }
 
     /// 只更新远程地址与开关，保留后台生成的设备身份。
     public func saveConnection(relayURL: String? = nil) async {
-        connectionSaveState = .saving
+        if connectionSaveState != .saving {
+            connectionSaveState = .saving
+        }
         do {
             var latest = store.exists() ? try store.load() : draft
             let normalizedURL = RelayURLNormalizer.normalize(relayURL ?? draft.relayURL)
@@ -76,7 +195,10 @@ public final class ConfigModel: ObservableObject {
                 latest.autoConnect = !latest.isPlaceholderRelayURL
             }
             try store.save(latest)
-            draft = latest
+            lastConfigFileSignature = FileStatSignature.read(atPath: store.configPath())
+            if !Self.areEqual(draft, latest) {
+                draft = latest
+            }
 
             if let daemonClient {
                 let reloadResult: Result<DaemonControlResponse, Error> = await Task.detached(priority: .userInitiated) {
@@ -120,16 +242,25 @@ public final class ConfigModel: ObservableObject {
 
     /// 实际落盘：把同步 I/O 移到 `Task.detached`，主线程不阻塞。
     private func persistSentry() async {
-        sentrySaveState = .saving
+        if sentrySaveState != .saving {
+            sentrySaveState = .saving
+        }
         let snapshot = sentry
         let store = sentryStore
         do {
-            try await Task.detached(priority: .utility) {
+            let nextSig = try await Task.detached(priority: .utility) { () -> FileStatSignature? in
                 try store.save(snapshot)
+                return FileStatSignature.read(atPath: store.filePath)
             }.value
-            sentrySaveState = .ok
+            lastSentryFileSignature = nextSig
+            if sentrySaveState != .ok {
+                sentrySaveState = .ok
+            }
         } catch {
-            sentrySaveState = .err(error.localizedDescription)
+            let nextErr: SaveState = .err(error.localizedDescription)
+            if sentrySaveState != nextErr {
+                sentrySaveState = nextErr
+            }
         }
     }
 
@@ -146,5 +277,16 @@ public final class ConfigModel: ObservableObject {
         saveSentryTask?.cancel()
         saveSentryTask = nil
         try? sentryStore.save(sentry)
+        lastSentryFileSignature = FileStatSignature.read(atPath: sentryStore.filePath)
+    }
+
+    private static func areEqual(_ lhs: CicadaConfig, _ rhs: CicadaConfig) -> Bool {
+        lhs.relayURL == rhs.relayURL
+            && lhs.deviceId == rhs.deviceId
+            && lhs.autoConnect == rhs.autoConnect
+            && lhs.enableAutoReconnect == rhs.enableAutoReconnect
+            && lhs.reconnectInterval == rhs.reconnectInterval
+            && lhs.heartbeatInterval == rhs.heartbeatInterval
+            && lhs.connectionTimeout == rhs.connectionTimeout
     }
 }

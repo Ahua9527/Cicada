@@ -2,9 +2,24 @@
  * 安全中间件
  */
 
-import type { Middleware, MiddlewareResult } from './types';
-import { extractResponse, isControlResult, isWebSocketUpgradeResponse } from './types';
-import { sanitizeRequestUrl } from '../../presentation/request-url-sanitizer';
+import type { Middleware, PendingResponseHeader } from './types';
+import {
+  applyPendingHeadersToResponse,
+  extractResponse,
+  isWebSocketUpgradeResponse,
+  replaceMiddlewareResponse,
+} from './types';
+import { sanitizePathname } from '../../presentation/request-url-sanitizer';
+
+const EMPTY_BODY_BYTES = new Uint8Array(0);
+
+const SECURITY_HEADERS: readonly PendingResponseHeader[] = [
+  { name: 'X-Content-Type-Options', value: 'nosniff', ifAbsent: true },
+  { name: 'X-Frame-Options', value: 'DENY', ifAbsent: true },
+  { name: 'X-XSS-Protection', value: '1; mode=block', ifAbsent: true },
+  { name: 'Referrer-Policy', value: 'strict-origin-when-cross-origin', ifAbsent: true },
+  { name: 'Content-Security-Policy', value: "default-src 'self'", ifAbsent: true },
+];
 
 /**
  * 安全头中间件
@@ -23,15 +38,15 @@ export function securityHeadersMiddleware(): Middleware {
       return result;
     }
 
-    const securityHeaders: Record<string, string> = {
-      'X-Content-Type-Options': 'nosniff',
-      'X-Frame-Options': 'DENY',
-      'X-XSS-Protection': '1; mode=block',
-      'Referrer-Policy': 'strict-origin-when-cross-origin',
-      'Content-Security-Policy': "default-src 'self'",
-    };
+    if (context.pendingResponseHeaders) {
+      for (let i = 0; i < SECURITY_HEADERS.length; i++) {
+        context.pendingResponseHeaders.push(SECURITY_HEADERS[i]);
+      }
+      return result;
+    }
 
-    return addSecurityHeaders(result, response, securityHeaders);
+    const decorated = applyPendingHeadersToResponse(response, SECURITY_HEADERS);
+    return decorated === response ? result : replaceMiddlewareResponse(result, decorated);
   };
 }
 
@@ -40,8 +55,8 @@ export function securityHeadersMiddleware(): Middleware {
  *
  * M11: 不再仅依赖 content-length 头（可被绕过）。合法且超限的 content-length
  * 早退 413；其余所有请求体（含 content-length 缺失/畸形/少报）一律流式
- * 累计实际字节数，超限即中断并返回 413；未超限则用缓冲重建 request 供下游
- * 消费。
+ * 累计实际字节数，超限即中断并返回 413；未超限则将单次读取的 Uint8Array
+ * 缓存在 context.rawBodyBytes 供下游直接消费，避免 Blob + new Request 二次缓冲。
  */
 export function requestSizeLimitMiddleware(options: { maxSize?: number } = {}): Middleware {
   const maxSize = options.maxSize ?? 10 * 1024; // 默认 10KB
@@ -54,14 +69,13 @@ export function requestSizeLimitMiddleware(options: { maxSize?: number } = {}): 
       if (contentLength !== null) {
         const size = parseInt(contentLength, 10);
         if (Number.isFinite(size) && size > maxSize) {
-          const sanitizedUrl = new URL(sanitizeRequestUrl(context.url));
           context.logger.warn('Request body too large', {
             requestId: context.requestId,
             context: {
               size,
               maxSize,
               method: context.method,
-              path: sanitizedUrl.pathname,
+              path: sanitizePathname(context.url.pathname),
             },
             tags: ['security', 'request-size'],
           });
@@ -87,7 +101,8 @@ export function requestSizeLimitMiddleware(options: { maxSize?: number } = {}): 
       // 其余所有请求体（content-length 缺失/畸形/少报）：流式累计实际字节，超限中断
       if (context.request.body) {
         const reader = context.request.body.getReader();
-        const chunks: BlobPart[] = [];
+        let firstChunk: Uint8Array | undefined;
+        let extraChunks: Uint8Array[] | undefined;
         let total = 0;
         try {
           for (;;) {
@@ -95,18 +110,17 @@ export function requestSizeLimitMiddleware(options: { maxSize?: number } = {}): 
             if (done) {
               break;
             }
-            if (value) {
+            if (value && value.byteLength > 0) {
               total += value.byteLength;
               if (total > maxSize) {
                 await reader.cancel();
-                const sanitizedUrl = new URL(sanitizeRequestUrl(context.url));
                 context.logger.warn('Request body exceeded limit (streamed)', {
                   requestId: context.requestId,
                   context: {
                     size: total,
                     maxSize,
                     method: context.method,
-                    path: sanitizedUrl.pathname,
+                    path: sanitizePathname(context.url.pathname),
                   },
                   tags: ['security', 'request-size'],
                 });
@@ -126,50 +140,35 @@ export function requestSizeLimitMiddleware(options: { maxSize?: number } = {}): 
                   ),
                 };
               }
-              chunks.push(value as unknown as BlobPart);
+              if (firstChunk === undefined) {
+                firstChunk = value;
+              } else if (extraChunks === undefined) {
+                extraChunks = [firstChunk, value];
+              } else {
+                extraChunks.push(value);
+              }
             }
           }
         } finally {
           reader.releaseLock();
         }
 
-        // 用缓冲重建 request，下游可再次读取 body；去掉原始 content-length
-        // （可能少报/畸形），让新 Request 按实际 body 长度重算。
-        const rebuiltHeaders = new Headers(context.request.headers);
-        rebuiltHeaders.delete('content-length');
-        const rebuiltBody = new Blob(chunks);
-        context.request = new Request(context.request.url, {
-          method: context.request.method,
-          headers: rebuiltHeaders,
-          body: rebuiltBody,
-        });
+        if (extraChunks !== undefined) {
+          const combined = new Uint8Array(total);
+          let offset = 0;
+          for (let i = 0; i < extraChunks.length; i++) {
+            const chunk = extraChunks[i];
+            combined.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          context.rawBodyBytes = combined;
+        } else {
+          context.rawBodyBytes = firstChunk ?? EMPTY_BODY_BYTES;
+        }
+        context.rawBodyText = undefined;
       }
     }
 
     return next();
   };
-}
-
-/**
- * 添加安全头到响应。路由返回的是 { continue: false, response } 包装，
- * 不是裸 Response，两种形式都要加头并保持原来的形式返回。
- */
-function addSecurityHeaders(
-  result: MiddlewareResult,
-  response: Response,
-  headers: Record<string, string>
-): MiddlewareResult {
-  const newHeaders = new Headers(response.headers);
-  Object.entries(headers).forEach(([key, value]) => {
-    if (!newHeaders.has(key)) {
-      newHeaders.set(key, value);
-    }
-  });
-
-  const decorated = new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: newHeaders,
-  });
-  return isControlResult(result) ? { ...result, response: decorated } : decorated;
 }

@@ -1,7 +1,23 @@
 {
   "name": "@cicada/shared",
   "version": "1.0.0",
-  "description": "Cicada 共享类型和工具",
+  "description": "Authoritative TypeScript protocol contracts, command validators, and wire fixtures for Cicada Relay, MCP Gateway, and native clients.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ahua9527/Cicada.git",
+    "directory": "packages/shared"
+  },
+  "bugs": {
+    "url": "https://github.com/Ahua9527/Cicada/issues"
+  },
+  "homepage": "https://github.com/Ahua9527/Cicada/tree/main/packages/shared#readme",
+  "keywords": [
+    "cicada",
+    "protocol",
+    "mcp",
+    "remote-control"
+  ],
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

@@ -190,31 +190,78 @@ public final class DeviceDirectory: @unchecked Sendable {
         let records: [MacDeviceRecord]
     }
 
+    public struct BatchContext {
+        fileprivate var records: [String: MacDeviceRecord]
+        fileprivate var didChange = false
+
+        public mutating func update(deviceId: String, _ mutate: (inout MacDeviceRecord) -> Void) {
+            guard var current = records[deviceId] else { return }
+            let previous = current
+            mutate(&current)
+            if current != previous {
+                records[deviceId] = current
+                didChange = true
+            }
+        }
+    }
+
     private let lock = NSLock()
     private let ioLock = NSLock()
+    private let ioQueue = DispatchQueue(label: "com.cicada.ios.device-directory.io", qos: .utility)
     private let storageURL: URL?
+    private let flushDebounceInterval: TimeInterval
+    private let encoder: JSONEncoder
+    private var directoryEnsured = false
     private var records: [String: MacDeviceRecord] = [:]
     private var orderedIds: [String] = []
     private var selectedDeviceId: String?
+    private var stateVersion: UInt64 = 0
+    private var persistedVersion: UInt64 = 0
+    private var pendingFlushWorkItem: DispatchWorkItem?
+    private var pendingFlushToken: UInt64 = 0
+    private var nextFlushToken: UInt64 = 0
 
-    public init(initialDevices: [MacDeviceRecord] = [], storageURL: URL? = nil) {
+    public init(
+        initialDevices: [MacDeviceRecord] = [],
+        storageURL: URL? = nil,
+        flushDebounceInterval: TimeInterval = 0.25
+    ) {
         self.storageURL = storageURL
+        self.flushDebounceInterval = max(0, flushDebounceInterval)
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        self.encoder = enc
+
         if let storageURL, let loaded = Self.loadState(from: storageURL) {
+            records.reserveCapacity(loaded.records.count)
             for device in loaded.records {
                 records[device.deviceId] = device
             }
-            orderedIds = loaded.orderedIds.filter { records[$0] != nil }
-            for device in loaded.records where !orderedIds.contains(device.deviceId) {
+            var seen = Set<String>(minimumCapacity: loaded.records.count)
+            orderedIds.reserveCapacity(loaded.records.count)
+            for id in loaded.orderedIds where records[id] != nil && seen.insert(id).inserted {
+                orderedIds.append(id)
+            }
+            for device in loaded.records where seen.insert(device.deviceId).inserted {
                 orderedIds.append(device.deviceId)
             }
             selectedDeviceId = loaded.selectedDeviceId.flatMap { records[$0] != nil ? $0 : nil } ?? orderedIds.first
         } else {
+            records.reserveCapacity(initialDevices.count)
+            orderedIds.reserveCapacity(initialDevices.count)
+            var seen = Set<String>(minimumCapacity: initialDevices.count)
             for device in initialDevices {
                 records[device.deviceId] = device
-                orderedIds.append(device.deviceId)
+                if seen.insert(device.deviceId).inserted {
+                    orderedIds.append(device.deviceId)
+                }
             }
-            selectedDeviceId = initialDevices.first?.deviceId
+            selectedDeviceId = orderedIds.first
         }
+    }
+
+    deinit {
+        flush()
     }
 
     public static func defaultStorageURL() -> URL {
@@ -249,64 +296,159 @@ public final class DeviceDirectory: @unchecked Sendable {
     }
 
     public func upsert(_ device: MacDeviceRecord) {
-        ioLock.lock()
-        defer { ioLock.unlock() }
-        lock.lock()
-        if records[device.deviceId] == nil {
-            orderedIds.append(device.deviceId)
+        let changed: Bool = lock.withLock {
+            let previous = records[device.deviceId]
+            let previousSelected = selectedDeviceId
+            if previous == nil {
+                orderedIds.append(device.deviceId)
+            }
+            records[device.deviceId] = device
+            if selectedDeviceId == nil {
+                selectedDeviceId = device.deviceId
+            }
+            let didChange = (previous != device) || (previousSelected != selectedDeviceId)
+            if didChange {
+                stateVersion &+= 1
+            }
+            return didChange
         }
-        records[device.deviceId] = device
-        if selectedDeviceId == nil {
+        if changed, storageURL != nil {
+            flushSync()
+        }
+    }
+
+    /// 单次加锁与单次落盘完成设备写入并设为当前活跃设备（配对完成路径免双次写盘）。
+    public func upsertAndSelect(_ device: MacDeviceRecord) {
+        let changed: Bool = lock.withLock {
+            let previous = records[device.deviceId]
+            let previousSelected = selectedDeviceId
+            if previous == nil {
+                orderedIds.append(device.deviceId)
+            }
+            records[device.deviceId] = device
             selectedDeviceId = device.deviceId
+            let didChange = (previous != device) || (previousSelected != selectedDeviceId)
+            if didChange {
+                stateVersion &+= 1
+            }
+            return didChange
         }
-        let snapshot = makePersistedStateLocked()
-        lock.unlock()
-        saveStateIfConfigured(snapshot)
+        if changed, storageURL != nil {
+            flushSync()
+        }
     }
 
     public func remove(deviceId: String) {
-        ioLock.lock()
-        defer { ioLock.unlock() }
-        lock.lock()
-        records.removeValue(forKey: deviceId)
-        orderedIds.removeAll { $0 == deviceId }
-        if selectedDeviceId == deviceId {
-            selectedDeviceId = orderedIds.first
+        let changed: Bool = lock.withLock {
+            guard records.removeValue(forKey: deviceId) != nil else {
+                return false
+            }
+            orderedIds.removeAll { $0 == deviceId }
+            if selectedDeviceId == deviceId {
+                selectedDeviceId = orderedIds.first
+            }
+            stateVersion &+= 1
+            return true
         }
-        let snapshot = makePersistedStateLocked()
-        lock.unlock()
-        saveStateIfConfigured(snapshot)
+        if changed, storageURL != nil {
+            flushSync()
+        }
     }
 
     @discardableResult
     public func select(deviceId: String) -> Bool {
-        ioLock.lock()
-        defer { ioLock.unlock() }
-        lock.lock()
-        guard records[deviceId] != nil else {
-            lock.unlock()
-            return false
+        let (exists, changed): (Bool, Bool) = lock.withLock {
+            guard records[deviceId] != nil else {
+                return (false, false)
+            }
+            if selectedDeviceId == deviceId {
+                return (true, false)
+            }
+            selectedDeviceId = deviceId
+            stateVersion &+= 1
+            return (true, true)
         }
-        selectedDeviceId = deviceId
-        let snapshot = makePersistedStateLocked()
-        lock.unlock()
-        saveStateIfConfigured(snapshot)
-        return true
+        if changed, storageURL != nil {
+            flushSync()
+        }
+        return exists
     }
 
     public func update(deviceId: String, _ mutate: (inout MacDeviceRecord) -> Void) {
-        ioLock.lock()
-        defer { ioLock.unlock() }
+        var shouldFlushNow = false
         lock.lock()
         guard var current = records[deviceId] else {
             lock.unlock()
             return
         }
+        let previous = current
         mutate(&current)
+        if current == previous {
+            lock.unlock()
+            return
+        }
         records[deviceId] = current
-        let snapshot = makePersistedStateLocked()
+        stateVersion &+= 1
+        if storageURL != nil {
+            if flushDebounceInterval <= 0 {
+                shouldFlushNow = true
+            } else {
+                scheduleDebouncedFlushLocked()
+            }
+        }
         lock.unlock()
-        saveStateIfConfigured(snapshot)
+
+        if shouldFlushNow {
+            flushSync()
+        }
+    }
+
+    /// 批量更新多台设备状态，仅加锁一次且合并为单次防抖异步落盘。
+    public func batchUpdate(_ body: (inout BatchContext) -> Void) {
+        var shouldFlushNow = false
+        lock.lock()
+        var context = BatchContext(records: records)
+        body(&context)
+        if context.didChange {
+            records = context.records
+            stateVersion &+= 1
+            if storageURL != nil {
+                if flushDebounceInterval <= 0 {
+                    shouldFlushNow = true
+                } else {
+                    scheduleDebouncedFlushLocked()
+                }
+            }
+        }
+        lock.unlock()
+
+        if shouldFlushNow {
+            flushSync()
+        }
+    }
+
+    /// 立即同步落盘所有尚未写入磁盘的更新。
+    public func flush() {
+        flushSync()
+    }
+
+    private func scheduleDebouncedFlushLocked() {
+        guard storageURL != nil, pendingFlushWorkItem == nil else { return }
+        nextFlushToken &+= 1
+        let token = nextFlushToken
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.withLock {
+                if self.pendingFlushToken == token {
+                    self.pendingFlushWorkItem = nil
+                    self.pendingFlushToken = 0
+                }
+            }
+            self.flushSync()
+        }
+        pendingFlushWorkItem = workItem
+        pendingFlushToken = token
+        ioQueue.asyncAfter(deadline: .now() + flushDebounceInterval, execute: workItem)
     }
 
     private func makePersistedStateLocked() -> PersistedState {
@@ -317,21 +459,56 @@ public final class DeviceDirectory: @unchecked Sendable {
         )
     }
 
-    private func saveStateIfConfigured(_ state: PersistedState) {
+    private func flushSync() {
         guard let storageURL else { return }
+        ioLock.lock()
+        defer { ioLock.unlock() }
+
+        let (version, snapshot): (UInt64, PersistedState?) = lock.withLock {
+            pendingFlushWorkItem?.cancel()
+            pendingFlushWorkItem = nil
+            pendingFlushToken = 0
+            guard stateVersion != persistedVersion else {
+                return (stateVersion, nil)
+            }
+            return (stateVersion, makePersistedStateLocked())
+        }
+        guard let snapshot else { return }
+        if writeStateLocked(snapshot, to: storageURL) {
+            lock.withLock {
+                if version > persistedVersion {
+                    persistedVersion = version
+                }
+            }
+        }
+    }
+
+    private func writeStateLocked(_ state: PersistedState, to storageURL: URL) -> Bool {
         do {
-            let dir = storageURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
+            if !directoryEnsured {
+                let dir = storageURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                directoryEnsured = true
+            }
             let data = try encoder.encode(state)
             #if os(iOS)
-            try data.write(to: storageURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
             #else
-            try data.write(to: storageURL, options: [.atomic])
+            let options: Data.WritingOptions = [.atomic]
             #endif
+            do {
+                try data.write(to: storageURL, options: options)
+            } catch {
+                // 若外部清理了父目录，重建一次后重试落盘。
+                let dir = storageURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                directoryEnsured = true
+                try data.write(to: storageURL, options: options)
+            }
+            return true
         } catch {
             // 持久化失败不崩溃，保持内存目录可用。
+            return false
         }
     }
 

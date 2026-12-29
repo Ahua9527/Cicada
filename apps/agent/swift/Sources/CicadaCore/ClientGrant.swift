@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
@@ -85,10 +86,33 @@ public final class ClientGrantStore {
     public static let tokenPrefix = "cicada_tk_"
     public static let defaultTtlMs: Int64 = 30 * 24 * 60 * 60 * 1000
     public static let maxTtlMs: Int64 = 180 * 24 * 60 * 60 * 1000
+    public static let retentionWindowMs: Int64 = 30 * 24 * 60 * 60 * 1000
+
+    private static let lanHMACSalt = Data("cicada-lan-v1".utf8)
+    private static let lanHMACInfo = Data("cicada-lan-hmac-v1".utf8)
+    private static let validCommandSet = Set(RemoteCommand.allCases.map(\.rawValue))
+    private static let nonHighRiskCommands = RemoteCommand.allCases
+        .filter { !$0.isHighRisk }
+        .map(\.rawValue)
+
+    private struct GrantSnapshot {
+        let statKey: FileStatKey?
+        let grants: [ClientGrant]
+        let byGrantId: [String: ClientGrant]
+        let byTokenHash: [String: [ClientGrant]]
+    }
 
     private let lock = NSLock()
     private let path: String
     private let fm: FileManager
+    private let decoder = JSONDecoder()
+    private let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return encoder
+    }()
+    private var snapshot: GrantSnapshot?
+    private var lanHMACKeyByTokenHash: [String: SymmetricKey] = [:]
 
     public init(path: String = RuntimePaths.clientGrantPath, fileManager: FileManager = .default) {
         self.path = path
@@ -134,7 +158,7 @@ public final class ClientGrantStore {
             updatedAt: nowMs
         )
         return try lock.withLock {
-            var grants = try listUnlocked()
+            var grants = try loadSnapshotUnlocked().grants
             var supersededGrants: [ClientGrant] = []
             if replaceExistingMatchingClient {
                 for idx in grants.indices {
@@ -157,23 +181,90 @@ public final class ClientGrantStore {
                 }
             }
             grants.append(grant)
-            try save(grants)
+            grants = Self.pruneExpiredAndRevoked(grants, nowMs: nowMs)
+            try saveUnlocked(grants)
             return ClientGrantCreateResult(grant: grant, token: token, supersededGrants: supersededGrants)
         }
     }
 
     public func list() throws -> [ClientGrant] {
         try lock.withLock {
-            try listUnlocked()
+            try loadSnapshotUnlocked().grants
         }
     }
 
-    private func listUnlocked() throws -> [ClientGrant] {
-        guard fm.fileExists(atPath: path) else {
-            return []
+    private func loadSnapshot() throws -> GrantSnapshot {
+        try lock.withLock {
+            try loadSnapshotUnlocked()
         }
-        let data = try Data(contentsOf: URL(fileURLWithPath: path))
-        return try JSONDecoder().decode([ClientGrant].self, from: data)
+    }
+
+    private func loadSnapshotUnlocked() throws -> GrantSnapshot {
+        switch FileStatKey.probe(path: path) {
+        case .missing:
+            if let cached = snapshot, cached.statKey == nil {
+                return cached
+            }
+            let empty = GrantSnapshot(statKey: nil, grants: [], byGrantId: [:], byTokenHash: [:])
+            snapshot = empty
+            lanHMACKeyByTokenHash.removeAll(keepingCapacity: false)
+            return empty
+
+        case let .present(statKey):
+            if let cached = snapshot, cached.statKey == statKey {
+                return cached
+            }
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            let grants = try decoder.decode([ClientGrant].self, from: data)
+            let rebuilt = buildSnapshot(grants: grants, statKey: statKey)
+            snapshot = rebuilt
+            pruneHMACKeyCache(retaining: rebuilt.byTokenHash)
+            return rebuilt
+
+        case .error:
+            // 回退到 Foundation 读取，保留原始文件系统错误详情。
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            let grants = try decoder.decode([ClientGrant].self, from: data)
+            return buildSnapshot(grants: grants, statKey: nil)
+        }
+    }
+
+    private func buildSnapshot(grants: [ClientGrant], statKey: FileStatKey?) -> GrantSnapshot {
+        var byGrantId: [String: ClientGrant] = [:]
+        byGrantId.reserveCapacity(grants.count)
+        var byTokenHash: [String: [ClientGrant]] = [:]
+        byTokenHash.reserveCapacity(grants.count)
+
+        for grant in grants {
+            if byGrantId[grant.grantId] == nil {
+                byGrantId[grant.grantId] = grant
+            }
+            byTokenHash[grant.tokenHash, default: []].append(grant)
+        }
+        return GrantSnapshot(
+            statKey: statKey,
+            grants: grants,
+            byGrantId: byGrantId,
+            byTokenHash: byTokenHash
+        )
+    }
+
+    private func pruneHMACKeyCache(retaining byTokenHash: [String: [ClientGrant]]) {
+        guard !lanHMACKeyByTokenHash.isEmpty else { return }
+        lanHMACKeyByTokenHash = lanHMACKeyByTokenHash.filter { byTokenHash[$0.key] != nil }
+    }
+
+    private static func pruneExpiredAndRevoked(_ grants: [ClientGrant], nowMs: Int64) -> [ClientGrant] {
+        let cutoff = nowMs - retentionWindowMs
+        return grants.filter { grant in
+            if let revokedAt = grant.revokedAt {
+                return revokedAt >= cutoff
+            }
+            if grant.expiresAt <= nowMs {
+                return grant.expiresAt >= cutoff
+            }
+            return true
+        }
     }
 
     public func activeGrants(now: Date = Date()) throws -> [ClientGrant] {
@@ -184,13 +275,14 @@ public final class ClientGrantStore {
     public func revoke(grantId: String, now: Date = Date()) throws -> ClientGrant {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         return try lock.withLock {
-            var grants = try listUnlocked()
+            var grants = try loadSnapshotUnlocked().grants
             guard let index = grants.firstIndex(where: { $0.grantId == grantId }) else {
                 throw ClientGrantStoreError.notFound
             }
             let revoked = grants[index].revoked(now: nowMs)
             grants[index] = revoked
-            try save(grants)
+            grants = Self.pruneExpiredAndRevoked(grants, nowMs: nowMs)
+            try saveUnlocked(grants)
             return revoked
         }
     }
@@ -201,8 +293,8 @@ public final class ClientGrantStore {
         command: String,
         now: Date = Date()
     ) -> ClientGrantAuthorization {
-        guard let grants = try? list(),
-              let grant = grants.first(where: { $0.grantId == grantId }) else {
+        guard let snapshot = try? loadSnapshot(),
+              let grant = snapshot.byGrantId[grantId] else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Client grant is unknown.")
         }
         if let deviceId, grant.deviceId != deviceId {
@@ -233,11 +325,14 @@ public final class ClientGrantStore {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Capability token is missing or malformed.")
         }
         let targetHash = Self.hashToken(trimmed)
-        guard let grants = try? list() else {
+        guard let snapshot = try? loadSnapshot() else {
+            return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Capability token is unknown.")
+        }
+        guard let candidates = snapshot.byTokenHash[targetHash], !candidates.isEmpty else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Capability token is unknown.")
         }
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-        let matchingGrants = grants.filter { Self.constantTimeEqual($0.tokenHash, targetHash) }
+        let matchingGrants = candidates.filter { Self.constantTimeEqual($0.tokenHash, targetHash) }
         guard !matchingGrants.isEmpty else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Capability token is unknown.")
         }
@@ -270,11 +365,17 @@ public final class ClientGrantStore {
         signatureBase64: String,
         now: Date = Date()
     ) -> ClientGrantAuthorization {
-        guard let grants = try? list(),
-              let grant = grants.first(where: { $0.grantId == grantId })
-        else {
+        let lookup: (grant: ClientGrant, hmacKey: SymmetricKey?)? = lock.withLock {
+            guard let snapshot = try? loadSnapshotUnlocked(),
+                  let grant = snapshot.byGrantId[grantId] else {
+                return nil
+            }
+            return (grant, lanHMACKeyByTokenHash[grant.tokenHash])
+        }
+        guard let lookup else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_token", error: "Capability grant is unknown.")
         }
+        let grant = lookup.grant
         guard grant.deviceId == deviceId else {
             return ClientGrantAuthorization(allowed: false, code: "device_mismatch", error: "Capability grant is not authorized for this device.")
         }
@@ -288,8 +389,24 @@ public final class ClientGrantStore {
         guard let providedSig = Data(base64Encoded: signatureBase64) else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_signature", error: "Malformed LAN HMAC signature.")
         }
-        let expectedSig = Self.lanHMACSignature(tokenHash: grant.tokenHash, message: signingMessage)
-        guard Self.constantTimeEqualData(expectedSig, providedSig) else {
+        let derivedKey: SymmetricKey
+        if let cachedKey = lookup.hmacKey {
+            derivedKey = cachedKey
+        } else {
+            let computed = Self.deriveLanHMACKey(tokenHash: grant.tokenHash)
+            lock.withLock {
+                if snapshot?.byTokenHash[grant.tokenHash] != nil {
+                    lanHMACKeyByTokenHash[grant.tokenHash] = computed
+                }
+            }
+            derivedKey = computed
+        }
+        var messageCopy = signingMessage
+        let verified = messageCopy.withUTF8 { msgBuf in
+            let mac = HMAC<SHA256>.authenticationCode(for: UnsafeRawBufferPointer(msgBuf), using: derivedKey)
+            return Self.constantTimeEqualBytes(mac, providedSig)
+        }
+        guard verified else {
             return ClientGrantAuthorization(allowed: false, code: "invalid_signature", error: "LAN HMAC signature verification failed.")
         }
         if !grant.allowedCommands.contains(command) {
@@ -299,61 +416,127 @@ public final class ClientGrantStore {
     }
 
     public static func lanHMACSignature(tokenHash: String, message: String) -> Data {
-        let ikm = SymmetricKey(data: Data(tokenHash.utf8))
-        let derived = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: ikm,
-            salt: Data("cicada-lan-v1".utf8),
-            info: Data("cicada-lan-hmac-v1".utf8),
-            outputByteCount: 32
-        )
-        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: derived)
-        return Data(mac)
+        let derived = deriveLanHMACKey(tokenHash: tokenHash)
+        var messageCopy = message
+        return messageCopy.withUTF8 { msgBuf in
+            let mac = HMAC<SHA256>.authenticationCode(for: UnsafeRawBufferPointer(msgBuf), using: derived)
+            return Data(mac)
+        }
     }
 
-    private static func constantTimeEqualData(_ lhs: Data, _ rhs: Data) -> Bool {
-        guard lhs.count == rhs.count else { return false }
-        var diff: UInt8 = 0
-        for i in 0 ..< lhs.count {
-            diff |= lhs[i] ^ rhs[i]
+    private static func deriveLanHMACKey(tokenHash: String) -> SymmetricKey {
+        var copy = tokenHash
+        let ikm = copy.withUTF8 { buf in
+            SymmetricKey(data: UnsafeRawBufferPointer(buf))
         }
-        return diff == 0
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: ikm,
+            salt: lanHMACSalt,
+            info: lanHMACInfo,
+            outputByteCount: 32
+        )
+    }
+
+    private static func constantTimeEqualBytes<L: ContiguousBytes, R: ContiguousBytes>(_ lhs: L, _ rhs: R) -> Bool {
+        lhs.withUnsafeBytes { lhsRaw in
+            rhs.withUnsafeBytes { rhsRaw in
+                guard lhsRaw.count == rhsRaw.count else { return false }
+                let a = lhsRaw.bindMemory(to: UInt8.self)
+                let b = rhsRaw.bindMemory(to: UInt8.self)
+                var diff: UInt8 = 0
+                for i in 0 ..< a.count {
+                    diff |= a[i] ^ b[i]
+                }
+                return diff == 0
+            }
+        }
     }
 
     private static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
-        let a = Array(lhs.utf8)
-        let b = Array(rhs.utf8)
-        guard a.count == b.count else { return false }
+        if let result: Bool = lhs.utf8.withContiguousStorageIfAvailable({ lhsBuf in
+            rhs.utf8.withContiguousStorageIfAvailable { rhsBuf in
+                guard lhsBuf.count == rhsBuf.count else { return false }
+                var diff: UInt8 = 0
+                for i in 0 ..< lhsBuf.count {
+                    diff |= lhsBuf[i] ^ rhsBuf[i]
+                }
+                return diff == 0
+            }
+        }) ?? nil {
+            return result
+        }
+        let lhsUTF8 = lhs.utf8
+        let rhsUTF8 = rhs.utf8
+        guard lhsUTF8.count == rhsUTF8.count else { return false }
         var diff: UInt8 = 0
-        for i in 0 ..< a.count {
-            diff |= a[i] ^ b[i]
+        var i = lhsUTF8.startIndex
+        var j = rhsUTF8.startIndex
+        while i < lhsUTF8.endIndex {
+            diff |= lhsUTF8[i] ^ rhsUTF8[j]
+            lhsUTF8.formIndex(after: &i)
+            rhsUTF8.formIndex(after: &j)
         }
         return diff == 0
     }
 
-    private func save(_ grants: [ClientGrant]) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    private func saveUnlocked(_ grants: [ClientGrant]) throws {
         let data = try encoder.encode(grants)
-        try AtomicFileWriter.writePrivate(data, to: path, fileManager: fm)
+        do {
+            try AtomicFileWriter.writePrivate(data, to: path, fileManager: fm)
+        } catch {
+            snapshot = nil
+            lanHMACKeyByTokenHash.removeAll(keepingCapacity: false)
+            throw error
+        }
+        if case let .present(statKey) = FileStatKey.probe(path: path) {
+            let rebuilt = buildSnapshot(grants: grants, statKey: statKey)
+            snapshot = rebuilt
+            pruneHMACKeyCache(retaining: rebuilt.byTokenHash)
+        } else {
+            snapshot = nil
+            lanHMACKeyByTokenHash.removeAll(keepingCapacity: false)
+        }
     }
 
     public static func normalizeCommands(_ commands: [String]) -> [String] {
-        let trimmed = commands.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        if trimmed.contains("all") {
+        var trimmed: [String] = []
+        trimmed.reserveCapacity(commands.count)
+        var hasAll = false
+        for raw in commands {
+            let item = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !item.isEmpty else { continue }
+            if item == "all" {
+                hasAll = true
+            }
+            trimmed.append(item)
+        }
+        if hasAll {
+            if trimmed.count == 1 {
+                return nonHighRiskCommands
+            }
             let named = Set(trimmed)
             return RemoteCommand.allCases
                 .filter { !$0.isHighRisk || named.contains($0.rawValue) }
                 .map(\.rawValue)
         }
-        let valid = Set(RemoteCommand.allCases.map(\.rawValue))
-        let normalized = trimmed.filter { valid.contains($0) }
-        let unique = Array(NSOrderedSet(array: normalized)) as? [String] ?? []
+        var seen: Set<String> = []
+        seen.reserveCapacity(trimmed.count)
+        var unique: [String] = []
+        unique.reserveCapacity(trimmed.count)
+        for item in trimmed where validCommandSet.contains(item) {
+            if seen.insert(item).inserted {
+                unique.append(item)
+            }
+        }
         return unique.isEmpty ? ["ping", "status"] : unique
     }
 
     public static func hashToken(_ token: String) -> String {
-        let digest = SHA256.hash(data: Data(token.utf8))
-        return base64URL(Data(digest))
+        var copy = token
+        let digest = copy.withUTF8 { buf in
+            SHA256.hash(data: UnsafeRawBufferPointer(buf))
+        }
+        return base64URL(digest)
     }
 
     public static func previewToken(_ token: String) -> String {
@@ -370,11 +553,45 @@ public final class ClientGrantStore {
         return base64URL(bytes)
     }
 
-    private static func base64URL(_ data: Data) -> String {
-        data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
+    private static let base64URLTable: [UInt8] = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
+
+    private static func base64URL<C: ContiguousBytes>(_ bytes: C) -> String {
+        bytes.withUnsafeBytes { raw in
+            let src = raw.bindMemory(to: UInt8.self)
+            let n = src.count
+            guard n > 0 else { return "" }
+            let fullGroups = n / 3
+            let rem = n % 3
+            let outLen = fullGroups * 4 + (rem == 0 ? 0 : rem + 1)
+            return String(unsafeUninitializedCapacity: outLen) { out in
+                var inIdx = 0
+                var outIdx = 0
+                let limit = fullGroups * 3
+                while inIdx < limit {
+                    let b0 = Int(src[inIdx])
+                    let b1 = Int(src[inIdx + 1])
+                    let b2 = Int(src[inIdx + 2])
+                    out[outIdx] = base64URLTable[b0 >> 2]
+                    out[outIdx + 1] = base64URLTable[((b0 & 0x03) << 4) | (b1 >> 4)]
+                    out[outIdx + 2] = base64URLTable[((b1 & 0x0F) << 2) | (b2 >> 6)]
+                    out[outIdx + 3] = base64URLTable[b2 & 0x3F]
+                    inIdx += 3
+                    outIdx += 4
+                }
+                if rem == 1 {
+                    let b0 = Int(src[inIdx])
+                    out[outIdx] = base64URLTable[b0 >> 2]
+                    out[outIdx + 1] = base64URLTable[(b0 & 0x03) << 4]
+                } else if rem == 2 {
+                    let b0 = Int(src[inIdx])
+                    let b1 = Int(src[inIdx + 1])
+                    out[outIdx] = base64URLTable[b0 >> 2]
+                    out[outIdx + 1] = base64URLTable[((b0 & 0x03) << 4) | (b1 >> 4)]
+                    out[outIdx + 2] = base64URLTable[(b1 & 0x0F) << 2]
+                }
+                return outLen
+            }
+        }
     }
 }
 

@@ -85,6 +85,17 @@ final class SentryConfigurationManager: ObservableObject {
         startSleepHoldExtend(at: currentDate)
     }
 
+    /// 执行一次防休眠心跳检查并返回距离下一次可能需要的最小间隔（秒），
+    /// 供 `SentryMonitorRuntime` 在后台直接节流，避免每秒空切 `@MainActor` 检查 10s 时间戳。
+    func communicateWithSleepHoldServiceAndReturnNextDelay() -> TimeInterval {
+        communicateWithSleepHoldServiceIfNeeded()
+        let currentDate = now()
+        if sleepHoldServiceIdentifier.isEmpty {
+            return max(0.5, nextConnectAttemptAt.timeIntervalSince(currentDate))
+        }
+        return max(0.5, nextExtendAt.timeIntervalSince(currentDate))
+    }
+
     private func shouldConnectSleepHold(at date: Date) -> Bool {
         sleepHoldServiceIdentifier.isEmpty
             && !isConnectInFlight

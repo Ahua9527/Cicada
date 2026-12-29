@@ -1,4 +1,5 @@
 import AppKit
+import CicadaIPC
 import CicadaUI
 import Foundation
 
@@ -85,9 +86,6 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
     }
 
     func handleTimerTick() {
-        print("[*] interface timer tik: \(viewModel.status)")
-        defer { print("[*] interface timer tik out: \(viewModel.status)") }
-
         switch viewModel.status {
         case .welcome:
             startFromWelcomeIfLocked()
@@ -217,6 +215,7 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
         sentry?.stop()
         sentry = nil
         activityHint = ""
+        sawLockedDuringSession = false
         AppModel.shared.alarm.reset()
         AppModel.shared.alarm.delegate = nil
         viewModel.status = .welcome
@@ -278,6 +277,20 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
             sleepHoldSessionId: sleepHoldId,
             privacyShieldActive: shield.isEngaged,
             privacyShieldTheme: shield.activeTheme.rawValue
+        )
+    }
+
+    /// 供同进程 `SentinelsModel` 直接在 `@MainActor` 读取实时状态（零 `sentinel.sock` UDS / 零 JSON 编解码）。
+    func currentStatusPayload() -> CicadaIPC.SentinelStatusSnapshot {
+        let snap = statusSnapshot()
+        return CicadaIPC.SentinelStatusSnapshot(
+            state: snap.state,
+            activityHint: snap.activityHint,
+            recordingEnabled: snap.recordingEnabled,
+            sleepHoldActive: snap.sleepHoldActive,
+            sleepHoldSessionId: snap.sleepHoldSessionId,
+            privacyShieldActive: snap.privacyShieldActive,
+            privacyShieldTheme: snap.privacyShieldTheme
         )
     }
 

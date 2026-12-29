@@ -157,7 +157,83 @@ private func restartApplication() {
     NSApp.terminate(nil)
 }
 
-private extension Bundle {
+/// 线程安全地缓存当前语言对应的 `.lproj` Bundle，仅在 `setAppLanguage` 切换语言时失效，
+/// 避免每次 `NSLocalizedString` / `String(localized:)` 重复读取 UserDefaults 并做磁盘 path + Bundle(path:) 查找。
+final class LanguageBundleResolver: @unchecked Sendable {
+    static let shared = LanguageBundleResolver()
+
+    private let lock = NSLock()
+    private var isResolved = false
+    private var cachedBundle: Bundle?
+    private var generation: UInt64 = 0
+    private var resolveCount = 0
+
+    var resolveCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return resolveCount
+    }
+
+    func resolvedBundle(
+        for hostBundle: Bundle = .main,
+        defaults: UserDefaults = .standard
+    ) -> Bundle? {
+        lock.lock()
+        if isResolved {
+            let bundle = cachedBundle
+            lock.unlock()
+            return bundle
+        }
+        let startGeneration = generation
+        lock.unlock()
+
+        let resolved = Self.resolveUncached(in: hostBundle, defaults: defaults)
+
+        lock.lock()
+        resolveCount += 1
+        if generation == startGeneration {
+            cachedBundle = resolved
+            isResolved = true
+        }
+        let result = isResolved ? cachedBundle : resolved
+        lock.unlock()
+        return result
+    }
+
+    func setLanguage(_ language: String?, defaults: UserDefaults = .standard) {
+        lock.lock()
+        if let language {
+            defaults.set([language], forKey: "AppleLanguages")
+        } else {
+            defaults.removeObject(forKey: "AppleLanguages")
+        }
+        cachedBundle = nil
+        isResolved = false
+        generation &+= 1
+        lock.unlock()
+    }
+
+    func invalidate() {
+        lock.lock()
+        cachedBundle = nil
+        isResolved = false
+        generation &+= 1
+        lock.unlock()
+    }
+
+    private static func resolveUncached(in hostBundle: Bundle, defaults: UserDefaults) -> Bundle? {
+        guard let languages = defaults.array(forKey: "AppleLanguages") as? [String],
+              let languageCode = languages.first,
+              let bundlePath = hostBundle.path(forResource: languageCode, ofType: "lproj"),
+              let bundle = Bundle(path: bundlePath)
+        else {
+            return nil
+        }
+        return bundle
+    }
+}
+
+extension Bundle {
     private static var onLanguageDispatchOnce: () -> Void = {
         object_setClass(Bundle.main, PrivateBundle.self)
     }
@@ -167,22 +243,14 @@ private extension Bundle {
             onLanguageDispatchOnce()
         }
 
-        if let language {
-            UserDefaults.standard.set([language], forKey: "AppleLanguages")
-        } else {
-            UserDefaults.standard.removeObject(forKey: "AppleLanguages")
-        }
+        LanguageBundleResolver.shared.setLanguage(language, defaults: .standard)
         UserDefaults.standard.synchronize()
     }
 }
 
-private final class PrivateBundle: Bundle, @unchecked Sendable {
+final class PrivateBundle: Bundle, @unchecked Sendable {
     override func localizedString(forKey key: String, value: String?, table tableName: String?) -> String {
-        guard let languages = UserDefaults.standard.array(forKey: "AppleLanguages") as? [String],
-              let languageCode = languages.first,
-              let bundlePath = Bundle.main.path(forResource: languageCode, ofType: "lproj"),
-              let bundle = Bundle(path: bundlePath)
-        else {
+        guard let bundle = LanguageBundleResolver.shared.resolvedBundle(for: self) else {
             return super.localizedString(forKey: key, value: value, table: tableName)
         }
         return bundle.localizedString(forKey: key, value: value, table: tableName)

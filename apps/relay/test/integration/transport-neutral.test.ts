@@ -22,12 +22,29 @@ describe('Controls-only relay transport', () => {
       },
       storage: {
         get: jest.fn((key: string) => Promise.resolve(storedValues[key] ?? null)),
-        put: jest.fn((key: string, value: unknown) => {
-          storedValues[key] = value;
+        put: jest.fn((key: string | Record<string, unknown>, value?: unknown) => {
+          if (typeof key === 'string') {
+            storedValues[key] = value;
+          } else {
+            Object.assign(storedValues, key);
+          }
           return Promise.resolve();
         }),
-        delete: jest.fn().mockResolvedValue(undefined),
-        list: jest.fn().mockResolvedValue(new Map()),
+        delete: jest.fn((key: string) => {
+          const existed = Object.prototype.hasOwnProperty.call(storedValues, key);
+          delete storedValues[key];
+          return Promise.resolve(existed);
+        }),
+        list: jest.fn((options?: { prefix?: string }) => {
+          const prefix = options?.prefix ?? '';
+          const entries = new Map<string, unknown>();
+          for (const [k, v] of Object.entries(storedValues)) {
+            if (!prefix || k.startsWith(prefix)) {
+              entries.set(k, v);
+            }
+          }
+          return Promise.resolve(entries);
+        }),
         transaction: jest.fn(),
         getAlarm: jest.fn(),
         setAlarm: jest.fn(),
@@ -253,10 +270,10 @@ describe('Controls-only relay transport', () => {
       .find((message) => message.type === 'grant_update_ack');
     expect(ack.sent_at).toEqual(expect.any(Number));
     expect({ ...ack, sent_at: 1704067200000 }).toEqual(ackFixture);
-    const records = storedValues[SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY];
-    expect(records.find((record: any) => record.deviceId === deviceId).clientGrants).toEqual([
-      fixture.data.grant,
-    ]);
+    const record =
+      storedValues[`${SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY_PREFIX}${deviceId}`];
+    expect(record.clientGrants).toEqual([fixture.data.grant]);
+    expect(storedValues[SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY]).toBeUndefined();
   });
 
   it('does not register removed legacy public routes', async () => {

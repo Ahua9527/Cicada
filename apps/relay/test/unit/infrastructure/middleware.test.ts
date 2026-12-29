@@ -9,13 +9,16 @@ import {
   corsMiddleware,
   rateLimitMiddleware,
   securityHeadersMiddleware,
+  requestSizeLimitMiddleware,
   createDefaultPipeline,
+  parseContextJsonBody,
 } from '../../../src/infrastructure/middleware';
 import type {
   MiddlewareContext,
   MiddlewareResult,
 } from '../../../src/infrastructure/middleware/types';
 import { Logger } from '../../../src/infrastructure/logger';
+import { Router } from '../../../src/presentation/router';
 
 function createContext(overrides: Partial<MiddlewareContext> = {}): MiddlewareContext {
   const request = overrides.request ?? new Request('http://localhost/test');
@@ -624,6 +627,225 @@ describe('Middleware', () => {
       const scannedAfterCleanup = scanned;
       await middleware(createContext({ headers: { 'x-device-id': 'post-cleanup' } }), async () => new Response('ok'));
       expect(scanned).toBe(scannedAfterCleanup);
+    });
+
+    it('enforces maxEntries cap with FIFO eviction so spoofed IP floods cannot grow unbounded', async () => {
+      jest.spyOn(Date, 'now').mockReturnValue(10_000);
+      const middleware = rateLimitMiddleware({
+        windowMs: 60_000,
+        maxRequests: 1,
+        maxEntries: 5,
+      });
+
+      for (let i = 0; i < 20; i++) {
+        const res = await middleware(
+          createContext({ headers: { 'x-forwarded-for': `203.0.113.${i}` } }),
+          async () => new Response('ok')
+        );
+        expect(res).toBeInstanceOf(Response);
+        expect((res as Response).status).toBe(200);
+      }
+
+      // Most recent 5 IPs (15..19) are still tracked and must be rate-limited on their 2nd request.
+      for (let i = 15; i < 20; i++) {
+        const limited = (await middleware(
+          createContext({ headers: { 'x-forwarded-for': `203.0.113.${i}` } }),
+          async () => new Response('unexpected')
+        )) as { continue: false; response: Response };
+        expect(limited.continue).toBe(false);
+        expect(limited.response.status).toBe(429);
+      }
+
+      // Oldest IP (0) was evicted to respect maxEntries=5, so it receives a fresh bucket.
+      const evictedFresh = await middleware(
+        createContext({ headers: { 'x-forwarded-for': '203.0.113.0' } }),
+        async () => new Response('ok')
+      );
+      expect(evictedFresh).toBeInstanceOf(Response);
+      expect((evictedFresh as Response).status).toBe(200);
+    });
+
+    it('throttles repeated high-cardinality sweeps after completing a full pass', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+      const middleware = rateLimitMiddleware({
+        windowMs: 60_000,
+        maxRequests: 10,
+        keyGenerator: context => context.headers['x-device-id'] ?? 'unknown',
+      });
+
+      for (let index = 0; index <= 1_000; index++) {
+        await middleware(createContext({ headers: { 'x-device-id': `active-${index}` } }), async () =>
+          new Response('ok')
+        );
+      }
+
+      // Complete one full high-cardinality sweep pass (11 batches of 100 for 1,001 entries).
+      for (let index = 0; index < 12; index++) {
+        await middleware(createContext({ headers: { 'x-device-id': 'active-0' } }), async () =>
+          new Response('ok')
+        );
+      }
+
+      const entriesSpy = jest.spyOn(Map.prototype, 'entries');
+      // Requests within the cooldown window must NOT trigger another fruitless full-table scan.
+      now.mockReturnValue(2_000);
+      for (let index = 0; index < 5; index++) {
+        await middleware(createContext({ headers: { 'x-device-id': 'active-1' } }), async () =>
+          new Response('ok')
+        );
+      }
+      expect(entriesSpy).not.toHaveBeenCalled();
+
+      // After the cooldown elapses (5s), sweeping resumes.
+      now.mockReturnValue(6_001);
+      await middleware(createContext({ headers: { 'x-device-id': 'active-1' } }), async () =>
+        new Response('ok')
+      );
+      expect(entriesSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('requestSizeLimitMiddleware & cached body passthrough', () => {
+    it('caches body bytes once without rebuilding Request and decodes split multi-byte UTF-8 chunks', async () => {
+      const payload = JSON.stringify({ message: '你好世界-Cicada', count: 42 });
+      const encoded = new TextEncoder().encode(payload);
+      // Split right inside the first 3-byte UTF-8 Chinese character to verify cross-chunk decoding.
+      const chunk1 = encoded.slice(0, 14);
+      const chunk2 = encoded.slice(14);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(chunk1);
+          controller.enqueue(chunk2);
+          controller.close();
+        },
+      });
+      const init = {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: stream,
+        duplex: 'half' as const,
+      };
+      const originalRequest = new Request('http://localhost/v1/control/command', init as RequestInit);
+      const context = createContext({
+        request: originalRequest,
+        method: 'POST',
+        url: new URL(originalRequest.url),
+      });
+
+      const middleware = requestSizeLimitMiddleware({ maxSize: 1024 });
+      let parsedBody: unknown;
+      const result = await middleware(context, async () => {
+        // Request object must remain untouched (no Blob + new Request clone).
+        expect(context.request).toBe(originalRequest);
+        expect(context.rawBodyBytes).toBeInstanceOf(Uint8Array);
+        expect(context.rawBodyBytes?.byteLength).toBe(encoded.byteLength);
+        parsedBody = await parseContextJsonBody(context);
+        return Response.json({ ok: true });
+      });
+
+      expect((result as Response).status).toBe(200);
+      expect(parsedBody).toEqual({ message: '你好世界-Cicada', count: 42 });
+    });
+
+    it('falls back to request.json() when parseContextJsonBody is called without size-limit middleware', async () => {
+      const request = new Request('http://localhost/v1/control/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ direct: true }),
+      });
+      const context = createContext({ request, method: 'POST', url: new URL(request.url) });
+
+      await expect(parseContextJsonBody(context)).resolves.toEqual({ direct: true });
+    });
+  });
+
+  describe('single-wrap MiddlewarePipeline header consolidation', () => {
+    it('applies RateLimit, CORS, Security, and Request-ID headers in a single response wrap while preserving existing headers', async () => {
+      const pipeline = createDefaultPipeline({
+        enableCORS: true,
+        corsOptions: { allowedOrigins: ['https://app.cicada.dev'] },
+        enableRateLimit: true,
+        rateLimitOptions: { windowMs: 60_000, maxRequests: 10 },
+      });
+      pipeline.use(async () => ({
+        continue: false,
+        response: Response.json(
+          { ok: true },
+          { headers: { 'X-Frame-Options': 'SAMEORIGIN', 'X-Custom': 'kept' } }
+        ),
+      }));
+
+      const request = new Request('http://localhost/test', {
+        method: 'GET',
+        headers: {
+          Origin: 'https://app.cicada.dev',
+          'CF-Connecting-IP': '198.51.100.77',
+          'X-Request-ID': 'req-single-wrap',
+        },
+      });
+      const context = createContext({
+        request,
+        headers: {},
+        url: new URL(request.url),
+      });
+
+      const response = await pipeline.execute(context);
+
+      expect(response.status).toBe(200);
+      expect(context.pendingResponseHeaders).toBeUndefined();
+      expect(response.headers.get('X-Request-ID')).toBe('req-single-wrap');
+      expect(response.headers.get('X-Frame-Options')).toBe('SAMEORIGIN');
+      expect(response.headers.get('X-Custom')).toBe('kept');
+      expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+      expect(response.headers.get('Access-Control-Allow-Origin')).toBe('https://app.cicada.dev');
+      expect(response.headers.get('Vary')).toBe('Origin');
+      expect(response.headers.get('X-RateLimit-Limit')).toBe('10');
+      expect(response.headers.get('X-RateLimit-Remaining')).toBe('9');
+      await expect(response.json()).resolves.toEqual({ ok: true });
+    });
+
+    it('passes WebSocket upgrades through the full pipeline without cloning', async () => {
+      for (const upgrade of [createUpgradeResponse(), createSocketAttachedResponse()]) {
+        const pipeline = createDefaultPipeline({
+          enableCORS: true,
+          corsOptions: { allowedOrigins: ['*'] },
+          enableRateLimit: true,
+        });
+        pipeline.use(async () => ({ continue: false, response: upgrade }));
+
+        const response = await pipeline.execute(createContext());
+        expect(response).toBe(upgrade);
+      }
+    });
+
+    it('returns the original Response reference when no middleware mutates headers', async () => {
+      const original = new Response('unchanged');
+      const pipeline = new MiddlewarePipeline().use(async () => original);
+
+      const response = await pipeline.execute(createContext());
+      expect(response).toBe(original);
+    });
+  });
+
+  describe('Router O(1) lookup parity', () => {
+    it('matches static routes and single-segment /relay/:liveSession while rejecting invalid relay paths', () => {
+      const router = new Router();
+      router.registerRoutes({
+        handleRoot: async () => new Response('root'),
+        handleFavicon: async () => new Response(null, { status: 204 }),
+      });
+
+      expect(router.findRoute('/', 'GET')).toBeDefined();
+      expect(router.findRoute('/health', 'GET')).toBeDefined();
+      expect(router.findRoute('/v1/control/command', 'POST')).toBeDefined();
+      expect(router.findRoute('/v1/control/command', 'GET')).toBeUndefined();
+      expect(router.findRoute('/mcp', 'POST')).toBeDefined();
+      expect(router.findRoute('/mcp', 'OPTIONS')).toBeDefined();
+      expect(router.findRoute('/mcp', 'GET')).toBeDefined();
+      expect(router.findRoute('/relay/live-abc', 'GET')).toBeDefined();
+      expect(router.findRoute('/relay/', 'GET')).toBeUndefined();
+      expect(router.findRoute('/relay/live-abc/extra', 'GET')).toBeUndefined();
+      expect(router.findRoute('/relay/live-abc', 'POST')).toBeUndefined();
     });
   });
 

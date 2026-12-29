@@ -3,11 +3,19 @@
  */
 
 import type { Middleware, MiddlewareContext } from './types';
-import { extractResponse, isControlResult, isWebSocketUpgradeResponse } from './types';
+import {
+  applyPendingHeadersToResponse,
+  extractResponse,
+  isControlResult,
+  isWebSocketUpgradeResponse,
+  readContextHeader,
+  replaceMiddlewareResponse,
+} from './types';
 
 export interface RateLimitOptions {
   windowMs: number;
   maxRequests: number;
+  maxEntries?: number;
   keyGenerator?: (context: MiddlewareContext) => string;
 }
 
@@ -17,17 +25,39 @@ interface RateLimitEntry {
 }
 
 const CLEANUP_INTERVAL_MS = 60_000;
+const HIGH_CARDINALITY_CLEANUP_INTERVAL_MS = 5_000;
 const CLEANUP_SIZE_THRESHOLD = 1_000;
 const CLEANUP_BATCH_SIZE = 100;
+const DEFAULT_MAX_ENTRIES = 10_000;
 
 /**
  * 限流中间件
  */
 export function rateLimitMiddleware(options: RateLimitOptions): Middleware {
   const { windowMs, maxRequests, keyGenerator } = options;
+  const maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_MAX_ENTRIES);
+  const maxRequestsStr = maxRequests.toString();
+  const highCardinalityCooldownMs = Math.max(
+    1,
+    Math.min(windowMs, HIGH_CARDINALITY_CLEANUP_INTERVAL_MS)
+  );
   const requests = new Map<string, RateLimitEntry>();
   let lastCleanupAt = Date.now();
+  let lastHighCardinalitySweepAt = Number.NEGATIVE_INFINITY;
   let cleanupCursor: IterableIterator<[string, RateLimitEntry]> | undefined;
+  let evictionCursor: IterableIterator<string> | undefined;
+
+  const evictOldestEntry = (): void => {
+    evictionCursor ??= requests.keys();
+    let nextKey = evictionCursor.next();
+    if (nextKey.done) {
+      evictionCursor = requests.keys();
+      nextKey = evictionCursor.next();
+    }
+    if (!nextKey.done) {
+      requests.delete(nextKey.value);
+    }
+  };
 
   const cleanupExpiredEntries = (now: number): void => {
     cleanupCursor ??= requests.entries();
@@ -37,6 +67,11 @@ export function rateLimitMiddleware(options: RateLimitOptions): Middleware {
       if (nextEntry.done) {
         cleanupCursor = undefined;
         lastCleanupAt = now;
+        lastHighCardinalitySweepAt =
+          requests.size > CLEANUP_SIZE_THRESHOLD ? now : Number.NEGATIVE_INFINITY;
+        if (requests.size === 0) {
+          evictionCursor = undefined;
+        }
         return;
       }
 
@@ -51,26 +86,27 @@ export function rateLimitMiddleware(options: RateLimitOptions): Middleware {
     const key = keyGenerator ? keyGenerator(context) : getClientIdentifier(context);
     const now = Date.now();
 
-    // 当前 key 始终惰性过期，避免旧窗口错误限流（now === resetTime 时视为已过期，防止 Retry-After: 0）。
-    const existing = requests.get(key);
-    if (existing && now >= existing.resetTime) {
+    // 单次 lookup：当前 key 惰性过期，避免旧窗口错误限流（now === resetTime 时视为已过期，防止 Retry-After: 0）。
+    let entry = requests.get(key);
+    if (entry && now >= entry.resetTime) {
       requests.delete(key);
+      entry = undefined;
     }
 
-    // 全局清理按批次推进，单个请求最多扫描固定数量的记录。
+    // 全局清理按批次推进，且高基数表在完成一轮扫描后按时间间隔节流，避免每请求无效遍历 100 条活跃记录。
     if (
       cleanupCursor !== undefined ||
       now - lastCleanupAt >= CLEANUP_INTERVAL_MS ||
-      requests.size > CLEANUP_SIZE_THRESHOLD
+      (requests.size > CLEANUP_SIZE_THRESHOLD &&
+        now - lastHighCardinalitySweepAt >= highCardinalityCooldownMs)
     ) {
       cleanupExpiredEntries(now);
     }
 
-    // 检查当前请求
-    const current = requests.get(key);
-    if (current) {
-      if (current.count >= maxRequests) {
-        const resetIn = Math.max(1, Math.ceil((current.resetTime - now) / 1000));
+    // 检查或更新当前请求计数
+    if (entry) {
+      if (entry.count >= maxRequests) {
+        const resetIn = Math.max(1, Math.ceil((entry.resetTime - now) / 1000));
         return {
           continue: false,
           response: Response.json(
@@ -87,21 +123,27 @@ export function rateLimitMiddleware(options: RateLimitOptions): Middleware {
             {
               status: 429,
               headers: {
-                'X-RateLimit-Limit': maxRequests.toString(),
+                'X-RateLimit-Limit': maxRequestsStr,
                 'X-RateLimit-Remaining': '0',
-                'X-RateLimit-Reset': current.resetTime.toString(),
+                'X-RateLimit-Reset': entry.resetTime.toString(),
                 'Retry-After': resetIn.toString(),
               },
             }
           ),
         };
       }
-      current.count++;
+      entry.count++;
     } else {
-      requests.set(key, {
+      // 有界容量保护：防止伪造 x-forwarded-for 泛洪打爆 128 MB Cloudflare Worker 隔离区内存。
+      // 固定 windowMs 下 Map 插入顺序即最早 resetTime 顺序，复用持久化游标 O(1) 淘汰队首（避免 JSC 每次 keys().next() 扫描墓碑）。
+      if (requests.size >= maxEntries) {
+        evictOldestEntry();
+      }
+      entry = {
         count: 1,
         resetTime: now + windowMs,
-      });
+      };
+      requests.set(key, entry);
     }
 
     // 添加限流信息到响应头
@@ -116,32 +158,31 @@ export function rateLimitMiddleware(options: RateLimitOptions): Middleware {
       return result;
     }
 
-    const after = requests.get(key);
-    if (!after) {
+    const remainingStr = Math.max(0, maxRequests - entry.count).toString();
+    const resetStr = entry.resetTime.toString();
+
+    if (context.pendingResponseHeaders) {
+      context.pendingResponseHeaders.push(
+        { name: 'X-RateLimit-Limit', value: maxRequestsStr },
+        { name: 'X-RateLimit-Remaining', value: remainingStr },
+        { name: 'X-RateLimit-Reset', value: resetStr }
+      );
       return result;
     }
 
-    // 头部可能不可变（DO/fetch 返回的响应、Response.json 工厂产物——原地
-    // headers.set 会抛 "Can't modify immutable headers"，真机复现 DO 429 被
-    // 掩盖成 500），读取拷贝后重建响应。
-    const headers = new Headers(response.headers);
-    headers.set('X-RateLimit-Limit', maxRequests.toString());
-    headers.set(
-      'X-RateLimit-Remaining',
-      Math.max(0, maxRequests - after.count).toString()
-    );
-    headers.set('X-RateLimit-Reset', after.resetTime.toString());
-    const decorated = new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers,
-    });
+    // 独立调用时：头部可能不可变（DO/fetch 返回的响应、Response.json 工厂产物——原地
+    // headers.set 会抛 "Can't modify immutable headers"），拷贝后重建响应。
+    const decorated = applyPendingHeadersToResponse(response, [
+      { name: 'X-RateLimit-Limit', value: maxRequestsStr },
+      { name: 'X-RateLimit-Remaining', value: remainingStr },
+      { name: 'X-RateLimit-Reset', value: resetStr },
+    ]);
 
     if (result instanceof Response) {
       return decorated;
     }
     if (isControlResult(result)) {
-      return { ...result, response: decorated };
+      return replaceMiddlewareResponse(result, decorated);
     }
     return result;
   };
@@ -159,14 +200,14 @@ export function rateLimitMiddleware(options: RateLimitOptions): Middleware {
 function getClientIdentifier(context: MiddlewareContext): string {
   // 优先使用 Cloudflare 边缘注入的 cf-connecting-ip
   const cfIp =
-    context.headers['cf-connecting-ip'] ??
+    readContextHeader(context, 'cf-connecting-ip') ??
     (context.request.cf as { clientIp?: string } | undefined)?.clientIp;
   if (cfIp) {
     return `ip:${cfIp}`;
   }
 
   // 兜底：x-forwarded-for（不可信，但优于 unknown）
-  const forwarded = context.headers['x-forwarded-for'];
+  const forwarded = readContextHeader(context, 'x-forwarded-for');
   if (forwarded) {
     return `ip:${forwarded}`;
   }

@@ -196,9 +196,57 @@ final class PrivacyShieldTests: XCTestCase {
         model.appendWipePoint(normalizedX: 0.60, normalizedY: 0.65)
         model.appendWipePoint(normalizedX: 0.72, normalizedY: 0.64)
         XCTAssertEqual(model.wipePoints.count, 2)
+        XCTAssertTrue(model.hasActiveWipes)
 
         try await Task.sleep(nanoseconds: 180_000_000)
         XCTAssertTrue(model.wipePoints.isEmpty, "wipe points should auto-recondense")
+        XCTAssertFalse(model.hasActiveWipes, "hasActiveWipes should reset after auto-recondense")
+    }
+
+    func testRainFogWipePublishesOnlyEmptyTransitionsAndPreservesWipePoints() async throws {
+        let model = PrivacyShieldModel(autoHealNanoseconds: 90_000_000)
+        model.engage(theme: .rainFog)
+
+        var publishCount = 0
+        let cancellable = model.objectWillChange.sink { _ in
+            publishCount += 1
+        }
+        defer { withExtendedLifetime(cancellable) {} }
+
+        XCTAssertFalse(model.hasActiveWipes)
+        XCTAssertTrue(model.wipePoints.isEmpty)
+
+        // 连续 60 次跨屏擦拭：仅在 empty -> non-empty 触发 1 次发布，且仍保留最多 28 个兼容记录点。
+        for i in 0 ..< 60 {
+            let x = 0.05 + Double(i) * 0.015
+            let y = 0.5 + sin(Double(i) * 0.3) * 0.2
+            model.appendWipePoint(normalizedX: x, normalizedY: y)
+        }
+        XCTAssertTrue(model.hasActiveWipes)
+        XCTAssertEqual(model.wipePoints.count, 28)
+        XCTAssertEqual(publishCount, 1, "appendWipePoint must publish only on empty -> non-empty transition")
+
+        // 手动清除只在 non-empty -> empty 触发 1 次发布，重复清除不再发布。
+        model.clearWipes()
+        XCTAssertFalse(model.hasActiveWipes)
+        XCTAssertTrue(model.wipePoints.isEmpty)
+        XCTAssertEqual(publishCount, 2)
+
+        model.clearWipes()
+        XCTAssertEqual(publishCount, 2)
+
+        // 合并复雾计时器：中途追加擦点会延后截止时间，不提前清空。
+        model.appendWipePoint(normalizedX: 0.2, normalizedY: 0.3)
+        XCTAssertEqual(publishCount, 3)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        model.appendWipePoint(normalizedX: 0.5, normalizedY: 0.5)
+        XCTAssertEqual(publishCount, 3)
+        try await Task.sleep(nanoseconds: 55_000_000)
+        XCTAssertTrue(model.hasActiveWipes, "extended deadline should still keep wipes active")
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertFalse(model.hasActiveWipes)
+        XCTAssertTrue(model.wipePoints.isEmpty)
+        XCTAssertEqual(publishCount, 4)
     }
 
     func testAlarmOverlayContentAndMonitoringOverlayContentConstructCleanly() {
