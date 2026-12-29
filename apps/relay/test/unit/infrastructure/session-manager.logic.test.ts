@@ -1,9 +1,16 @@
 import {
+  authorizeControlGrant,
+  clientGrantListsEqual,
+  clientGrantsEqual,
+  CLIENT_GRANT_RETENTION_MS,
   extractCapabilityToken,
+  extractControlBearerToken,
+  extractControlBearerTokenFromHeader,
   methodNotAllowed,
   normalizeClientGrant,
   normalizeGrantCommands,
   parseControlCommandPayload,
+  pruneRetainedClientGrants,
   readJsonObject,
   controlErrorResponse,
   controlFailureStatus,
@@ -167,6 +174,86 @@ describe('SessionManager pure logic', () => {
       code: 'grant_revoked',
       error: 'Client grant has been revoked.',
       timestamp: 1_234,
+    });
+  });
+
+  it('extracts control bearer tokens from raw header strings and request aliases', () => {
+    expect(extractControlBearerTokenFromHeader('Bearer cicada_tk_abc_123')).toBe('cicada_tk_abc_123');
+    expect(extractControlBearerTokenFromHeader('bearer   cicada_tk_XYZ-9')).toBe('cicada_tk_XYZ-9');
+    expect(extractControlBearerTokenFromHeader('Basic secret')).toBeUndefined();
+    expect(extractControlBearerTokenFromHeader('')).toBeUndefined();
+    expect(extractControlBearerTokenFromHeader(null)).toBeUndefined();
+    expect(
+      extractControlBearerToken(
+        new Request('http://session', { headers: { authorization: 'Bearer cicada_tk_ok' } })
+      )
+    ).toBe('cicada_tk_ok');
+  });
+
+  it('compares grants and grant lists and prunes past 7-day retention window', () => {
+    const now = 100 * 86400_000;
+    const base = {
+      grantId: 'g-1',
+      deviceId: 'MAC_0123456789ABCDEF0123456789ABCDEF',
+      name: 'iPhone',
+      tokenHash: 'hash-1',
+      tokenPreview: 'cicada_tk_1...a',
+      allowedCommands: ['ping', 'status'],
+      expiresAt: now + 60_000,
+      createdAt: now - 1000,
+      updatedAt: now - 1000,
+    };
+    const other = { ...base, grantId: 'g-2', tokenHash: 'hash-2' };
+    const oldRevoked = {
+      ...base,
+      grantId: 'g-old',
+      revokedAt: now - CLIENT_GRANT_RETENTION_MS - 1,
+    };
+
+    expect(clientGrantsEqual(base, { ...base })).toBe(true);
+    expect(clientGrantsEqual(base, { ...base, allowedCommands: ['ping'] })).toBe(false);
+    expect(clientGrantsEqual(base, { ...base, revokedAt: now })).toBe(false);
+    expect(clientGrantListsEqual([base, other], [other, { ...base }])).toBe(true);
+    expect(clientGrantListsEqual([base], [base, other])).toBe(false);
+    expect(pruneRetainedClientGrants([base, oldRevoked], now)).toEqual([base]);
+  });
+
+  it('authorizes control grants with identical precedence to Registry DO', () => {
+    const now = 10_000;
+    const base = {
+      grantId: 'g-active',
+      deviceId: 'MAC_0123456789ABCDEF0123456789ABCDEF',
+      name: 'iPhone',
+      tokenHash: 'hash-1',
+      tokenPreview: 'preview',
+      allowedCommands: ['ping'],
+      expiresAt: now + 60_000,
+      createdAt: now - 1000,
+      updatedAt: now,
+    };
+
+    expect(authorizeControlGrant([], 'hash-1', 'ping', now)).toMatchObject({
+      ok: false,
+      status: 401,
+      code: 'invalid_token',
+    });
+    expect(
+      authorizeControlGrant([{ ...base, revokedAt: now - 1 }], 'hash-1', 'ping', now)
+    ).toMatchObject({ ok: false, status: 403, code: 'grant_revoked' });
+    expect(
+      authorizeControlGrant([{ ...base, expiresAt: now }], 'hash-1', 'ping', now)
+    ).toMatchObject({ ok: false, status: 403, code: 'grant_expired' });
+    expect(authorizeControlGrant([base], 'hash-1', 'lock', now)).toMatchObject({
+      ok: false,
+      status: 403,
+      code: 'command_not_allowed',
+    });
+    // Active grant with required command wins over older revoked grant with same tokenHash
+    const upgraded = { ...base, grantId: 'g-upgraded', allowedCommands: ['ping', 'status'] };
+    const revokedOld = { ...base, grantId: 'g-old', revokedAt: now - 100, updatedAt: now - 100 };
+    expect(authorizeControlGrant([revokedOld, upgraded], 'hash-1', 'status', now)).toEqual({
+      ok: true,
+      grant: upgraded,
     });
   });
 });

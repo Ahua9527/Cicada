@@ -32,7 +32,21 @@ import {
   readJsonObject,
   controlErrorResponse,
   controlFailureStatus,
+  authorizeControlGrant,
+  clientGrantsEqual,
+  clientGrantListsEqual,
+  pruneRetainedClientGrants,
+  REGISTRY_FALLBACK_HEADER,
+  ROOM_DIRECT_HEADER,
 } from './session-manager.logic';
+
+const ROOM_GRANTS_STORAGE_KEY = 'room_grants';
+
+type RoomGrantsSnapshot = {
+  deviceId?: string;
+  sessionId?: string;
+  grants: ClientGrantRecord[];
+};
 
 type DeviceRegistryRecord = {
   deviceId: string;
@@ -109,6 +123,17 @@ export class SessionManagerDO {
   private registryLoadPromise: Promise<void> | null = null;
   private pendingAbsencePersisted = false;
   private suppressedCloseSockets = new WeakSet<WebSocket>();
+  private roomClientGrants: ClientGrantRecord[] | null = null;
+  private roomGrantById: Map<string, ClientGrantRecord> | null = null;
+  private roomGrantIndex: Map<string, ClientGrantRecord[]> | null = null;
+  private roomGrantsSynced = false;
+  private roomGrantsChecked = false;
+  private roomGrantsPersisted = false;
+  private roomDeviceId: string | undefined;
+  private lastSyncedSessionId: string | undefined;
+  private offlineNotifiedForSessionId: string | null = null;
+  private inFlightActiveGrantIds: Set<string> = new Set();
+  private revokedWhileInFlightGrantIds: Set<string> = new Set();
 
   constructor(
     private state: DurableObjectState,
@@ -136,9 +161,9 @@ export class SessionManagerDO {
       );
     }
 
-    // 设备专属 Room DO（id.name 为 MAC_<32 hex>）只负责 WebSocket 房间与命令转发，
+    // 设备专属 Room DO（id.name 为 MAC_<32 hex> 或存在休眠中的 agent WebSocket）只负责房间与命令转发，
     // 不保存全局注册表或历史会话，唤醒时跳过 SQLite 读取以降低延迟与计费开销。
-    if (!this.isDeviceRoomInstance()) {
+    if (!this.isDeviceRoomInstance() && !this.hasHibernatedAgentSockets()) {
       this.state.blockConcurrencyWhile(async () => {
         await this.loadSessions();
         if (this.sessionInfo.size > 0) {
@@ -150,6 +175,105 @@ export class SessionManagerDO {
 
   private isDeviceRoomInstance(): boolean {
     return typeof this.state.id.name === 'string' && isValidDeviceId(this.state.id.name);
+  }
+
+  private supportsWebSocketHibernation(): boolean {
+    return (
+      typeof (this.state as DurableObjectState & { acceptWebSocket?: unknown })
+        .acceptWebSocket === 'function'
+    );
+  }
+
+  private hasHibernatedAgentSockets(): boolean {
+    const hibernated = (
+      this.state as DurableObjectState & { getWebSockets?: (tag?: string) => WebSocket[] }
+    ).getWebSockets?.('agent');
+    return Array.isArray(hibernated) && hibernated.length > 0;
+  }
+
+  private setRoomClientGrants(grants: ClientGrantRecord[]): void {
+    const nextGrants = grants.slice();
+    const byId = new Map<string, ClientGrantRecord>();
+    const index = new Map<string, ClientGrantRecord[]>();
+    for (const grant of nextGrants) {
+      byId.set(grant.grantId, grant);
+      let bucket = index.get(grant.tokenHash);
+      if (!bucket) {
+        bucket = [];
+        index.set(grant.tokenHash, bucket);
+      }
+      bucket.push(grant);
+    }
+    this.roomClientGrants = nextGrants;
+    this.roomGrantById = byId;
+    this.roomGrantIndex = index;
+    this.roomGrantsSynced = true;
+    this.roomGrantsChecked = true;
+  }
+
+  private clearRoomClientGrants(): void {
+    this.roomClientGrants = null;
+    this.roomGrantById = null;
+    this.roomGrantIndex = null;
+    this.roomGrantsSynced = false;
+    this.roomGrantsChecked = true;
+    this.roomGrantsPersisted = false;
+    this.roomDeviceId = undefined;
+    this.lastSyncedSessionId = undefined;
+    this.inFlightActiveGrantIds.clear();
+    this.revokedWhileInFlightGrantIds.clear();
+  }
+
+  private async persistRoomGrantsSnapshot(): Promise<void> {
+    if (!this.roomGrantsSynced || !this.roomClientGrants) {
+      return;
+    }
+    const snapshot: RoomGrantsSnapshot = {
+      ...(this.roomDeviceId ?? this.relayRoomInfo?.deviceId
+        ? { deviceId: this.roomDeviceId ?? this.relayRoomInfo?.deviceId }
+        : {}),
+      ...(this.relayRoomInfo?.sessionId ?? this.lastSyncedSessionId
+        ? { sessionId: this.relayRoomInfo?.sessionId ?? this.lastSyncedSessionId }
+        : {}),
+      grants: this.roomClientGrants,
+    };
+    await this.state.storage.put(ROOM_GRANTS_STORAGE_KEY, snapshot);
+    this.roomGrantsPersisted = true;
+  }
+
+  private async ensureRoomGrantsLoaded(): Promise<boolean> {
+    if (this.roomGrantsSynced) {
+      return true;
+    }
+    if (this.roomGrantsChecked) {
+      return false;
+    }
+    this.roomGrantsChecked = true;
+    try {
+      const saved = await this.state.storage.get<RoomGrantsSnapshot | ClientGrantRecord[]>(
+        ROOM_GRANTS_STORAGE_KEY
+      );
+      if (Array.isArray(saved)) {
+        this.roomGrantsPersisted = true;
+        this.setRoomClientGrants(saved);
+        return true;
+      }
+      if (saved && typeof saved === 'object' && Array.isArray(saved.grants)) {
+        if (typeof saved.deviceId === 'string' && saved.deviceId) {
+          this.roomDeviceId = normalizeDeviceId(saved.deviceId);
+        }
+        if (typeof saved.sessionId === 'string' && saved.sessionId) {
+          this.lastSyncedSessionId = saved.sessionId;
+        }
+        this.roomGrantsPersisted = true;
+        this.setRoomClientGrants(saved.grants);
+        return true;
+      }
+    } catch (error) {
+      this.roomGrantsChecked = false;
+      this.logStructured('warn', 'Failed to load room grants snapshot', { error });
+    }
+    return false;
   }
 
   private async ensureRegistryLoaded(): Promise<void> {
@@ -267,9 +391,14 @@ export class SessionManagerDO {
   }
 
   /**
-   * Start cleanup timer
+   * Start cleanup timer (never starts when no legacy sessions exist, allowing DO hibernation)
    */
   private startCleanupTimer(): void {
+    if (this.sessionInfo.size === 0) {
+      this.stopCleanupTimer();
+      return;
+    }
+
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
     }
@@ -309,47 +438,72 @@ export class SessionManagerDO {
   }
 
   private scheduleAgentAbsenceTimeout(deviceId: string, sessionId: string): void {
-    this.clearAgentAbsenceTimer();
+    if (this.agentAbsenceTimer) {
+      clearTimeout(this.agentAbsenceTimer);
+      this.agentAbsenceTimer = null;
+    }
     const now = Date.now();
     this.agentAbsentSince = now;
     this.pendingAbsencePersisted = true;
-    // 同时持久化离线待办并注册 DO Alarm，防止 Cloudflare 回收空闲 DO 或重新部署后永久残留「幽灵在线」状态。
+    const hasAlarm = typeof this.state.storage.setAlarm === 'function';
+    // 在真实 Cloudflare Hibernation 运行时仅使用 DO Alarm，避免 45s setTimeout 阻断休眠（9,000x 计费泄漏）与双唤醒。
+    const useAlarmOnly = this.supportsWebSocketHibernation() && hasAlarm;
     const persistAlarm = async () => {
-      await this.state.storage.put('pending_agent_offline', {
-        deviceId,
-        sessionId,
-        absentAt: now,
-      });
-      if (typeof this.state.storage.setAlarm === 'function') {
-        await this.state.storage.setAlarm(now + this.options.agentAbsenceGraceMs);
+      try {
+        await this.state.storage.put('pending_agent_offline', {
+          deviceId,
+          sessionId,
+          absentAt: now,
+        });
+        if (hasAlarm) {
+          await this.state.storage.setAlarm(now + this.options.agentAbsenceGraceMs);
+        }
+      } catch (error) {
+        this.logStructured('warn', 'Failed to schedule agent absence alarm', { error });
       }
     };
     this.state.waitUntil(persistAlarm());
 
-    this.agentAbsenceTimer = setTimeout(() => {
-      if (this.resolveActiveAgentSocket()) {
-        this.clearAgentAbsenceTimer();
-        return;
-      }
+    if (!useAlarmOnly) {
+      this.agentAbsenceTimer = setTimeout(() => {
+        if (this.resolveActiveAgentSocket()) {
+          this.clearAgentAbsenceTimer();
+          return;
+        }
 
-      this.agentAbsenceTimer = null;
-      this.agentAbsentSince = null;
-      this.state.waitUntil(this.flushPendingOffline(deviceId, sessionId));
-    }, this.options.agentAbsenceGraceMs);
-    // 同上：可选调用 unref，避免 Node 测试进程被挂起。
-    (this.agentAbsenceTimer as { unref?: () => void }).unref?.();
+        this.agentAbsenceTimer = null;
+        this.agentAbsentSince = null;
+        this.state.waitUntil(this.flushPendingOffline(deviceId, sessionId, false));
+      }, this.options.agentAbsenceGraceMs);
+      // 同上：可选调用 unref，避免 Node 测试进程被挂起。
+      (this.agentAbsenceTimer as { unref?: () => void }).unref?.();
+    }
   }
 
-  private async flushPendingOffline(deviceId: string, sessionId: string): Promise<void> {
+  private async flushPendingOffline(
+    deviceId: string,
+    sessionId: string,
+    fromAlarm = false
+  ): Promise<void> {
     if (this.resolveActiveAgentSocket()) {
       return;
     }
+    this.pendingAbsencePersisted = false;
+    this.agentAbsentSince = null;
     await this.state.storage.delete('pending_agent_offline');
-    await this.syncRelayRegistryAgentOffline(deviceId, sessionId);
+    if (!fromAlarm && typeof this.state.storage.deleteAlarm === 'function') {
+      await this.state.storage.deleteAlarm();
+    }
+    if (this.offlineNotifiedForSessionId !== sessionId) {
+      this.offlineNotifiedForSessionId = sessionId;
+      await this.syncRelayRegistryAgentOffline(deviceId, sessionId);
+    }
   }
 
   async alarm(): Promise<void> {
     if (this.resolveActiveAgentSocket()) {
+      this.pendingAbsencePersisted = false;
+      this.agentAbsentSince = null;
       await this.state.storage.delete('pending_agent_offline');
       return;
     }
@@ -358,7 +512,7 @@ export class SessionManagerDO {
       sessionId?: string;
     }>('pending_agent_offline');
     if (pending?.deviceId && pending.sessionId) {
-      await this.flushPendingOffline(pending.deviceId, pending.sessionId);
+      await this.flushPendingOffline(pending.deviceId, pending.sessionId, true);
     }
   }
 
@@ -469,6 +623,7 @@ export class SessionManagerDO {
   ): Promise<{ success: boolean; error?: string; code?: string; status?: number }> {
     const now = Date.now();
     const normalizedDeviceId = metadata.deviceId ? normalizeDeviceId(metadata.deviceId) : undefined;
+    let hydratedGrants: ClientGrantRecord[] | undefined;
     if (normalizedDeviceId && metadata.agentIdentityPublicKey) {
       const registration = await this.syncRelayRegistryAgentOnline({
         deviceId: normalizedDeviceId,
@@ -491,6 +646,9 @@ export class SessionManagerDO {
           status: registration.status ?? 403,
         };
       }
+      if (registration.grantsSynced) {
+        hydratedGrants = registration.clientGrants ?? [];
+      }
     }
 
     const existing = this.resolveActiveAgentSocket();
@@ -508,6 +666,7 @@ export class SessionManagerDO {
     }
 
     this.clearAgentAbsenceTimer();
+    this.offlineNotifiedForSessionId = null;
 
     this.relaySockets.set('agent', ws);
     this.relayRoomInfo = {
@@ -518,6 +677,36 @@ export class SessionManagerDO {
         ? { agentIdentityPublicKey: metadata.agentIdentityPublicKey }
         : {}),
     };
+    if (normalizedDeviceId) {
+      this.roomDeviceId = normalizedDeviceId;
+    }
+
+    if (hydratedGrants !== undefined) {
+      const unchanged =
+        this.roomGrantsSynced &&
+        this.roomGrantsPersisted &&
+        clientGrantListsEqual(this.roomClientGrants, hydratedGrants);
+      this.lastSyncedSessionId = sessionId;
+      this.setRoomClientGrants(hydratedGrants);
+      if (!unchanged) {
+        try {
+          await this.persistRoomGrantsSnapshot();
+        } catch (error) {
+          this.logStructured('warn', 'Failed to persist room grants snapshot', { error });
+        }
+      }
+    }
+
+    // Per Cloudflare WebSocket Hibernation API contract, acceptWebSocket MUST run BEFORE serializeAttachment.
+    if (metadata.hibernated) {
+      const hibernatableState = this.state as DurableObjectState & {
+        acceptWebSocket?: (socket: WebSocket, tags?: string[]) => void;
+      };
+      if (typeof hibernatableState.acceptWebSocket === 'function') {
+        hibernatableState.acceptWebSocket(ws, ['agent']);
+      }
+    }
+
     const serializableWs = ws as WebSocket & { serializeAttachment?: (value: unknown) => void };
     if (typeof serializableWs.serializeAttachment === 'function') {
       serializableWs.serializeAttachment(this.relayRoomInfo);
@@ -673,12 +862,116 @@ export class SessionManagerDO {
       return;
     }
 
+    const deviceId = this.relayRoomInfo.deviceId;
+    const sessionId = this.relayRoomInfo.sessionId;
+    const now = Date.now();
+    const hasLocalGrants = await this.ensureRoomGrantsLoaded();
+
+    if (hasLocalGrants && this.roomClientGrants) {
+      const existing = this.roomGrantById?.get(grant.grantId);
+
+      if (state === 'revoked') {
+        // 1) 本地已处于 revoked 状态；或
+        // 2) 本地已同步快照中不存在该授权（已被 Registry 7 天保留策略清理，或从未同步到 Registry，Mac 端保留 30 天会重复重放）。
+        // 两种情况下 Registry DO 均为无副作用空操作，直接本地回 ACK，消除重连 grant_update 风暴（0 Registry RPC / 0 SQLite 写）。
+        if ((!existing && !this.inFlightActiveGrantIds.has(grant.grantId)) || existing?.revokedAt !== undefined) {
+          this.sendClientGrantUpdateAck(ws, {
+            ok: true,
+            grantId: grant.grantId,
+            state: 'revoked',
+          });
+          return;
+        }
+
+        if (this.inFlightActiveGrantIds.has(grant.grantId)) {
+          this.revokedWhileInFlightGrantIds.add(grant.grantId);
+        }
+
+        // 活跃授权被即时吊销：在等待 Registry RPC 前先同步更新 Room DO 本地快照并落盘（fail-closed，零吊销延迟）。
+        if (existing && existing.revokedAt === undefined) {
+          const revokedAt = typeof grant.revokedAt === 'number' ? grant.revokedAt : now;
+          const nextGrants = pruneRetainedClientGrants(
+            this.roomClientGrants.map(candidate =>
+              candidate.grantId === grant.grantId
+                ? { ...candidate, revokedAt, updatedAt: now }
+                : candidate
+            ),
+            now
+          );
+          this.setRoomClientGrants(nextGrants);
+          try {
+            await this.persistRoomGrantsSnapshot();
+          } catch (error) {
+            this.logStructured('warn', 'Failed to persist revoked room grant', { error });
+          }
+        }
+
+        const result = await this.syncRelayRegistryClientGrantUpdate({
+          deviceId,
+          sessionId,
+          state,
+          grant,
+          lastSeen: now,
+        });
+        this.sendClientGrantUpdateAck(ws, result);
+        return;
+      }
+
+      // state === 'active'
+      const normalized = normalizeClientGrant(deviceId, grant, now);
+      if (normalized && existing && clientGrantsEqual(existing, normalized)) {
+        // 与本地已同步快照逐字段一致：跳过 Registry RPC 与 SQLite 写入，直接回 ACK。
+        this.sendClientGrantUpdateAck(ws, {
+          ok: true,
+          grantId: normalized.grantId,
+          state: 'active',
+        });
+        return;
+      }
+
+      this.inFlightActiveGrantIds.add(grant.grantId);
+      let result: Awaited<ReturnType<SessionManagerDO['syncRelayRegistryClientGrantUpdate']>>;
+      try {
+        result = await this.syncRelayRegistryClientGrantUpdate({
+          deviceId,
+          sessionId,
+          state,
+          grant,
+          lastSeen: now,
+        });
+      } finally {
+        this.inFlightActiveGrantIds.delete(grant.grantId);
+      }
+
+      const wasRevokedInFlight = this.revokedWhileInFlightGrantIds.delete(grant.grantId);
+      if (
+        result.ok &&
+        normalized &&
+        !wasRevokedInFlight &&
+        this.relayRoomInfo?.sessionId === sessionId &&
+        this.roomGrantsSynced
+      ) {
+        const baseGrants = pruneRetainedClientGrants(this.roomClientGrants ?? [], now);
+        const nextGrants = baseGrants
+          .filter(candidate => candidate.grantId !== normalized.grantId)
+          .concat(normalized);
+        this.setRoomClientGrants(nextGrants);
+        try {
+          await this.persistRoomGrantsSnapshot();
+        } catch (error) {
+          this.logStructured('warn', 'Failed to persist active room grant', { error });
+        }
+      }
+      this.sendClientGrantUpdateAck(ws, result);
+      return;
+    }
+
     const result = await this.syncRelayRegistryClientGrantUpdate({
-      deviceId: this.relayRoomInfo.deviceId,
-      sessionId: this.relayRoomInfo.sessionId,
+      deviceId,
+      sessionId,
       state,
       grant,
-      lastSeen: Date.now(),
+      lastSeen: now,
     });
 
     this.sendClientGrantUpdateAck(ws, result);
@@ -785,7 +1078,14 @@ export class SessionManagerDO {
     registrationSignature?: string;
     lastSeen: number;
     requestId?: string;
-  }): Promise<{ ok: boolean; error?: string; code?: string; status?: number }> {
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    code?: string;
+    status?: number;
+    grantsSynced?: boolean;
+    clientGrants?: ClientGrantRecord[];
+  }> {
     if (this.getDeviceId() === SESSION_CONSTANTS.REGISTRY_DO_NAME) {
       return { ok: true };
     }
@@ -812,7 +1112,12 @@ export class SessionManagerDO {
           body: JSON.stringify(bodyPayload),
         }))
       );
-      const body = (await response.json()) as { ok?: boolean; error?: string; code?: string };
+      const body = (await response.json()) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+        device?: DeviceRegistryRecord;
+      };
       if (!response.ok || body.ok === false) {
         return {
           ok: false,
@@ -821,7 +1126,18 @@ export class SessionManagerDO {
           status: response.status,
         };
       }
-      return { ok: true };
+      const hasDevicePayload = Boolean(body.device && typeof body.device === 'object');
+      return {
+        ok: true,
+        ...(hasDevicePayload
+          ? {
+              grantsSynced: true,
+              clientGrants: Array.isArray(body.device?.clientGrants)
+                ? body.device.clientGrants
+                : [],
+            }
+          : {}),
+      };
     } catch (error) {
       this.logStructured('error', 'Failed to sync agent registry', { error });
       return {
@@ -891,7 +1207,10 @@ export class SessionManagerDO {
     }
   }
 
-  private async syncRelayRegistryAgentOffline(deviceId: string, sessionId: string): Promise<void> {
+  private async syncRelayRegistryAgentOffline(
+    deviceId: string,
+    sessionId?: string
+  ): Promise<void> {
     if (this.getDeviceId() === SESSION_CONSTANTS.REGISTRY_DO_NAME) {
       return;
     }
@@ -908,7 +1227,10 @@ export class SessionManagerDO {
       toDurableObjectRequest(new Request('http://registry/registry/agent-offline', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId, sessionId }),
+        body: JSON.stringify({
+          deviceId,
+          ...(sessionId ? { sessionId } : {}),
+        }),
       }))
     );
   }
@@ -1001,6 +1323,139 @@ export class SessionManagerDO {
       );
     }
 
+    const response = await this.dispatchControlCommandToAgent(
+      agent,
+      clientRequestId,
+      command,
+      grantId,
+      deadline,
+      params
+    );
+    if (response.status !== 503 && (await this.ensureRoomGrantsLoaded())) {
+      const headers = new Headers(response.headers);
+      headers.set(ROOM_DIRECT_HEADER, '1');
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+    return response;
+  }
+
+  private async handleRoomDirectControlCommand(request: Request): Promise<Response> {
+    if (request.method !== 'POST') {
+      return methodNotAllowed(['POST']);
+    }
+
+    const token = extractCapabilityToken(request);
+    if (!token) {
+      return this.controlError(
+        ErrorCode.INVALID_TOKEN,
+        'Capability token is missing or malformed.',
+        401
+      );
+    }
+
+    const payload = await readJsonObject(request);
+    if (!payload) {
+      return this.controlError(
+        ErrorCode.INVALID_CONTROL_COMMAND,
+        'Control command body must be a valid JSON object.',
+        400
+      );
+    }
+    const {
+      deviceId: rawDeviceId,
+      command,
+      requestId,
+      deadline,
+      params,
+    } = parseControlCommandPayload(payload, `ctrl-${this.createRandomToken(12)}`);
+    const deviceId = normalizeDeviceId(rawDeviceId);
+
+    if (!deviceId || !command) {
+      return this.controlError(
+        ErrorCode.INVALID_CONTROL_COMMAND,
+        'Control command requires device_id and command.',
+        400,
+        requestId,
+        command
+      );
+    }
+
+    const hasLocalGrants = await this.ensureRoomGrantsLoaded();
+    const knownRoomDeviceId = this.relayRoomInfo?.deviceId ?? this.roomDeviceId;
+    if (!hasLocalGrants || !this.roomGrantIndex || (knownRoomDeviceId && deviceId !== knownRoomDeviceId)) {
+      return new Response(null, {
+        status: 204,
+        headers: { [REGISTRY_FALLBACK_HEADER]: '1' },
+      });
+    }
+
+    const now = Date.now();
+    const tokenHash = await this.sha256Base64Url(token);
+    // 严格保持 401/403 鉴权优先级高于 503 agent_unavailable，与 Registry DO 语义完全一致。
+    const auth = authorizeControlGrant(
+      this.roomGrantIndex.get(tokenHash),
+      tokenHash,
+      command,
+      now
+    );
+    if (!auth.ok) {
+      return this.controlError(auth.code, auth.error, auth.status, requestId, command);
+    }
+
+    if (deadline !== undefined && deadline <= Date.now()) {
+      return this.controlError(
+        'request_deadline_exceeded',
+        'Control request deadline has already expired.',
+        408,
+        requestId,
+        command
+      );
+    }
+
+    const agent = this.resolveActiveAgentSocket();
+    if (!agent) {
+      // 房间内已无存活 WebSocket：异步自愈 Registry 离线状态（不阻塞 503 返回，且按 session 去重）。
+      const offlineSessionId = this.relayRoomInfo?.sessionId ?? this.lastSyncedSessionId;
+      const dedupeKey = offlineSessionId ?? '__offline__';
+      if (this.offlineNotifiedForSessionId !== dedupeKey) {
+        this.offlineNotifiedForSessionId = dedupeKey;
+        this.state.waitUntil(
+          this.syncRelayRegistryAgentOffline(deviceId, offlineSessionId).catch(error => {
+            this.logStructured('warn', 'Failed to self-heal registry offline state', { error });
+          })
+        );
+      }
+      return this.controlError(
+        ErrorCode.AGENT_UNAVAILABLE,
+        'Agent is not online.',
+        503,
+        requestId,
+        command
+      );
+    }
+
+    return await this.dispatchControlCommandToAgent(
+      agent,
+      requestId,
+      command,
+      auth.grant.grantId,
+      deadline,
+      params
+    );
+  }
+
+  private async dispatchControlCommandToAgent(
+    agent: WebSocket,
+    clientRequestId: string,
+    command: string,
+    grantId: string,
+    deadline?: number,
+    params?: Record<string, unknown>
+  ): Promise<Response> {
     const timeoutMs =
       deadline !== undefined
         ? Math.min(this.options.controlCommandTimeoutMs, Math.max(100, deadline - Date.now()))
@@ -1332,7 +1787,7 @@ export class SessionManagerDO {
     }
 
     const record = this.registryDevices.get(normalizedOfflineId);
-    if (record && (!payload.sessionId || record.liveSessionId === payload.sessionId)) {
+    if (record && record.connected && (!payload.sessionId || record.liveSessionId === payload.sessionId)) {
       this.registryDevices.set(normalizedOfflineId, {
         ...record,
         connected: false,
@@ -1386,15 +1841,31 @@ export class SessionManagerDO {
       );
     }
 
-    const retentionCutoff = now - 7 * 24 * 60 * 60 * 1000;
-    const grants = (record.clientGrants ?? []).filter(
-      existing =>
-        (existing.revokedAt === undefined || existing.revokedAt >= retentionCutoff) &&
-        existing.expiresAt >= retentionCutoff
-    );
+    const rawGrants = record.clientGrants ?? [];
+    const grants = pruneRetainedClientGrants(rawGrants, now);
+    const pruned = grants.length !== rawGrants.length;
+
     if (payload.state === 'revoked') {
-      const revokedId = payload.grant?.grantId;
-      const revokedAt = payload.grant?.revokedAt ?? now;
+      const revokedId = payload.grant.grantId;
+      const existing = grants.find(grant => grant.grantId === revokedId);
+      if (!existing || existing.revokedAt !== undefined) {
+        if (pruned) {
+          this.registryDevices.set(normalizedGrantDeviceId, {
+            ...record,
+            clientGrants: grants,
+            lastPing: now,
+            lastSeen: payload.lastSeen ?? now,
+          });
+          await this.saveRegistryDevices();
+        }
+        return this.jsonResponse({
+          ok: true,
+          success: true,
+          grantId: revokedId,
+          state: 'revoked',
+        });
+      }
+      const revokedAt = payload.grant.revokedAt ?? now;
       const updated = grants.map(grant =>
         grant.grantId === revokedId
           ? { ...grant, revokedAt, updatedAt: now }
@@ -1410,7 +1881,7 @@ export class SessionManagerDO {
       return this.jsonResponse({
         ok: true,
         success: true,
-        grantId: payload.grant.grantId,
+        grantId: revokedId,
         state: 'revoked',
       });
     }
@@ -1427,8 +1898,18 @@ export class SessionManagerDO {
       );
     }
 
+    const existing = grants.find(candidate => candidate.grantId === grant.grantId);
+    if (existing && clientGrantsEqual(existing, grant) && !pruned) {
+      return this.jsonResponse({
+        ok: true,
+        success: true,
+        grantId: grant.grantId,
+        state: 'active',
+      });
+    }
+
     const nextGrants = grants
-      .filter(existing => existing.grantId !== grant.grantId)
+      .filter(candidate => candidate.grantId !== grant.grantId)
       .concat(grant);
     this.registryDevices.set(normalizedGrantDeviceId, {
       ...record,
@@ -1490,21 +1971,7 @@ export class SessionManagerDO {
     const now = Date.now();
     const tokenHash = await this.sha256Base64Url(token);
     const record = this.registryDevices.get(deviceId);
-    const matchingGrants = (record?.clientGrants ?? []).filter(
-      candidate =>
-        candidate.tokenHash.length === tokenHash.length &&
-        constantTimeStringEqual(candidate.tokenHash, tokenHash)
-    );
-    // 同一个共享 token 续期或扩容权限时，7 天保留期内可能同时存在旧记录与新记录：
-    // 优先匹配「有效且允许本次命令」的授权，其次匹配「仍有效」的授权，最后才回退到最新一条已吊销/过期记录。
-    const activeMatchingGrants = matchingGrants.filter(
-      candidate => !candidate.revokedAt && now < candidate.expiresAt
-    );
-    const grant =
-      activeMatchingGrants.find(candidate => candidate.allowedCommands.includes(command)) ??
-      activeMatchingGrants[activeMatchingGrants.length - 1] ??
-      matchingGrants.slice().sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
-    if (!record || !grant) {
+    if (!record) {
       return this.controlError(
         ErrorCode.INVALID_TOKEN,
         'Capability token is invalid.',
@@ -1513,33 +1980,17 @@ export class SessionManagerDO {
         command
       );
     }
-    if (grant.revokedAt) {
+    const auth = authorizeControlGrant(record.clientGrants, tokenHash, command, now);
+    if (!auth.ok) {
       return this.controlError(
-        ErrorCode.GRANT_REVOKED,
-        'Client grant has been revoked.',
-        403,
+        auth.code,
+        auth.error,
+        auth.status,
         requestId,
         command
       );
     }
-    if (now >= grant.expiresAt) {
-      return this.controlError(
-        ErrorCode.GRANT_EXPIRED,
-        'Client grant has expired.',
-        403,
-        requestId,
-        command
-      );
-    }
-    if (!grant.allowedCommands.includes(command)) {
-      return this.controlError(
-        ErrorCode.COMMAND_NOT_ALLOWED,
-        'Client grant does not allow this command.',
-        403,
-        requestId,
-        command
-      );
-    }
+    const grant = auth.grant;
     if (!record.connected || !record.liveSessionId) {
       return this.controlError(
         ErrorCode.AGENT_UNAVAILABLE,
@@ -1798,6 +2249,7 @@ export class SessionManagerDO {
               body: JSON.stringify({
                 deviceId: normalizedId,
                 reason: 'Device reset by administrator',
+                clearGrants: true,
               }),
             })
           )
@@ -1829,6 +2281,10 @@ export class SessionManagerDO {
     this.rejectPendingControlCommands(ErrorCode.AGENT_UNAVAILABLE, reason);
     this.relaySockets.delete('agent');
     this.relayRoomInfo = null;
+    if (payload.clearGrants === true) {
+      this.clearRoomClientGrants();
+      await this.state.storage.delete(ROOM_GRANTS_STORAGE_KEY);
+    }
 
     let disconnected = false;
     if (active) {
@@ -2019,10 +2475,7 @@ export class SessionManagerDO {
       const pair = new WebSocketPair();
       const [client, server] = [pair[0], pair[1]];
 
-      const hibernatableState = this.state as DurableObjectState & {
-        acceptWebSocket?: (ws: WebSocket, tags?: string[]) => void;
-      };
-      const supportsHibernation = typeof hibernatableState.acceptWebSocket === 'function';
+      const supportsHibernation = this.supportsWebSocketHibernation();
 
       const sessionId = request.headers.get('X-Session-ID') ?? this.getDeviceId();
       const rawDisplayName = request.headers.get('X-Device-Name');
@@ -2079,10 +2532,9 @@ export class SessionManagerDO {
         );
       }
 
-      // 优先使用 Cloudflare DO Hibernation API，空闲长连接自动休眠以节省 >99% 免费额度。
-      if (supportsHibernation) {
-        hibernatableState.acceptWebSocket!(server, ['agent']);
-      } else {
+      // 仅在非 Hibernation 运行时（如单测 mock）调用 server.accept()；
+      // Hibernation 模式下已在 addRelaySocket 内先调用 acceptWebSocket 再调用 serializeAttachment，满足 Cloudflare 契约。
+      if (!supportsHibernation) {
         server.accept();
       }
 
@@ -2126,6 +2578,9 @@ export class SessionManagerDO {
       switch (url.pathname) {
         case '/control/command':
           response = await this.handleRoomControlCommand(request);
+          break;
+        case '/control/direct':
+          response = await this.handleRoomDirectControlCommand(request);
           break;
         case '/room/disconnect':
           response = await this.handleRoomDisconnect(request);
