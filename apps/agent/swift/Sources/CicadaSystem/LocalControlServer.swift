@@ -44,16 +44,40 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
         }
     }
 
+    private struct PairingWaiter {
+        let id: UUID
+        let normalizedCode: String
+        let timeoutItem: DispatchWorkItem
+        let completion: @Sendable (PairingRequestDecision) -> Void
+    }
+
     private static let maxFailedAttemptsPerChallenge = 5
     private static let maxPendingRequests = 5
+    public static let maxConcurrentLongPollWaiters = 16
+    public static let maxLongPollWaitMs = 20_000
 
     private let lock = NSLock()
+    private let waiterQueue = DispatchQueue(label: "com.cicada.local.pairing.waiters", qos: .userInitiated)
     private var challenge: ActiveChallenge?
     private var requests: [String: RequestRecord] = [:]
+    private var waiters: [String: [PairingWaiter]] = [:]
+    private var totalWaiterCount = 0
     private let onPendingRequest: (@Sendable (PendingPairingRequest) -> Void)?
 
     public init(onPendingRequest: (@Sendable (PendingPairingRequest) -> Void)? = nil) {
         self.onPendingRequest = onPendingRequest
+    }
+
+    deinit {
+        let pendingTimeoutItems: [DispatchWorkItem] = lock.withLock {
+            let items = waiters.values.flatMap { $0.map(\.timeoutItem) }
+            waiters.removeAll()
+            totalWaiterCount = 0
+            return items
+        }
+        for item in pendingTimeoutItems {
+            item.cancel()
+        }
     }
 
     /// 生成一个新的 6 位一次性配对短码（默认 3 分钟有效）。
@@ -93,19 +117,29 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             return .failure(.message("配对码格式无效"))
         }
 
+        var displacedNotifications: [(PairingRequestDecision, @Sendable (PairingRequestDecision) -> Void)] = []
         let outcome: Result<(request: PendingPairingRequest, isNew: Bool), LocalPairingError> = lock.withLock {
             // 清理过期请求，防止内存无界增长（绝不驱逐正在审批中的 .approving 请求）。
-            requests = requests.filter { _, record in
+            var evictedRequestIds: [String] = []
+            requests = requests.filter { requestId, record in
+                let keep: Bool
                 switch record.state {
                 case .pending:
-                    return record.request.expiresAtMs > nowMs
+                    keep = record.request.expiresAtMs > nowMs
                 case .approving:
-                    return true
+                    keep = true
                 case .approved(_, let token, _):
-                    return token != nil && record.request.expiresAtMs + 60_000 > nowMs
+                    keep = token != nil && record.request.expiresAtMs + 60_000 > nowMs
                 case .rejected:
-                    return record.request.expiresAtMs > nowMs
+                    keep = record.request.expiresAtMs > nowMs
                 }
+                if !keep {
+                    evictedRequestIds.append(requestId)
+                }
+                return keep
+            }
+            for evictedId in evictedRequestIds {
+                displacedNotifications.append(contentsOf: detachWaitersLocked(for: evictedId, nowMs: nowMs))
             }
 
             guard var active = challenge, active.expiresAtMs > nowMs else {
@@ -143,6 +177,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                     return .success((existing, false))
                 }
                 requests.removeValue(forKey: existingEntry.key)
+                displacedNotifications.append(contentsOf: detachWaitersLocked(for: existingEntry.key, nowMs: nowMs))
             }
 
             let pendingCount = requests.values.filter { record in
@@ -165,6 +200,8 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             requests[req.requestId] = RequestRecord(request: req, normalizedCode: normalizedInput, state: .pending)
             return .success((req, true))
         }
+
+        notifyDetachedWaiters(displacedNotifications)
 
         switch outcome {
         case let .success(entry):
@@ -195,6 +232,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
         issueGrant: (PendingPairingRequest) throws -> ClientGrantCreateResult
     ) -> Result<ClientGrant, LocalPairingError> {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        var expiredNotifications: [(PairingRequestDecision, @Sendable (PairingRequestDecision) -> Void)] = []
         let target: Result<PendingPairingRequest, LocalPairingError> = lock.withLock {
             guard var record = requests[requestId], case .pending = record.state else {
                 return .failure(.message("未找到待确认的配对请求"))
@@ -202,6 +240,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             guard record.request.expiresAtMs > nowMs else {
                 record.state = .rejected
                 requests[requestId] = record
+                expiredNotifications = detachWaitersLocked(for: requestId, nowMs: nowMs)
                 return .failure(.message("配对请求已过期，请在手机端重新发起连接"))
             }
             // 原子切换为 .approving，防止双击或并发 UDS 请求重复签发并吊销已有有效授权。
@@ -209,6 +248,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             requests[requestId] = record
             return .success(record.request)
         }
+        notifyDetachedWaiters(expiredNotifications)
         guard case let .success(pending) = target else {
             if case let .failure(err) = target { return .failure(err) }
             return .failure(.message("未找到待确认的配对请求"))
@@ -227,7 +267,7 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
             return .failure(.message("签发配对授权失败: \(error.localizedDescription)"))
         }
 
-        lock.withLock {
+        let approvedNotifications: [(PairingRequestDecision, @Sendable (PairingRequestDecision) -> Void)] = lock.withLock {
             if var record = requests[requestId] {
                 record.state = .approved(
                     grantId: created.grant.grantId,
@@ -237,17 +277,22 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
                 requests[requestId] = record
             }
             challenge = nil
+            return detachWaitersLocked(for: requestId, nowMs: nowMs)
         }
+        notifyDetachedWaiters(approvedNotifications)
         return .success(created.grant)
     }
 
     public func reject(requestId: String) -> Bool {
-        lock.withLock {
-            guard var record = requests[requestId], case .pending = record.state else { return false }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let (rejected, notifications): (Bool, [(PairingRequestDecision, @Sendable (PairingRequestDecision) -> Void)]) = lock.withLock {
+            guard var record = requests[requestId], case .pending = record.state else { return (false, []) }
             record.state = .rejected
             requests[requestId] = record
-            return true
+            return (true, detachWaitersLocked(for: requestId, nowMs: nowMs))
         }
+        notifyDetachedWaiters(notifications)
+        return rejected
     }
 
     /// 客户端凭原始配对码轮询确认结果；已批准的令牌仅允许一次性取走。
@@ -255,26 +300,175 @@ public final class LocalPairingCoordinator: @unchecked Sendable {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         let normalizedInput = Self.normalizeCode(pairingCode)
         return lock.withLock {
-            guard var record = requests[requestId],
-                  Self.constantTimeEqual(record.normalizedCode, normalizedInput)
+            pollStatusLocked(requestId: requestId, normalizedInput: normalizedInput, nowMs: nowMs)
+        }
+    }
+
+    /// 非阻塞长轮询：若当前处于 `.pending` 且 `waitMs > 0`，注册事件等待器在审批/拒绝/过期/超时时立刻唤醒。
+    /// 返回取消闭包，供底层连接断开时立即注销等待器释放名额。
+    @discardableResult
+    public func pollOrWait(
+        requestId: String,
+        pairingCode: String,
+        waitMs: Int,
+        now: @escaping @Sendable () -> Date = { Date() },
+        completion: @escaping @Sendable (PairingRequestDecision) -> Void
+    ) -> (@Sendable () -> Void) {
+        let clampedWaitMs = min(max(0, waitMs), Self.maxLongPollWaitMs)
+        let nowMs = Int64(now().timeIntervalSince1970 * 1000)
+        let normalizedInput = Self.normalizeCode(pairingCode)
+
+        enum RegistrationResult {
+            case immediate(PairingRequestDecision)
+            case registered(waiterId: UUID, effectiveWaitMs: Int, timeoutItem: DispatchWorkItem)
+        }
+
+        let reg: RegistrationResult = lock.withLock {
+            let decision = pollStatusLocked(requestId: requestId, normalizedInput: normalizedInput, nowMs: nowMs)
+            guard case .pending = decision,
+                  clampedWaitMs > 0,
+                  totalWaiterCount < Self.maxConcurrentLongPollWaiters,
+                  let record = requests[requestId]
             else {
-                return .notFound
+                return .immediate(decision)
             }
-            switch record.state {
-            case .pending, .approving:
-                return record.request.expiresAtMs > nowMs ? .pending : .rejected
-            case .rejected:
-                return .rejected
-            case let .approved(grantId, token, expiresAtMs):
-                guard let token else {
-                    return .notFound
-                }
-                let eph = record.request.clientEphemeralPublicKey
-                record.state = .approved(grantId: grantId, oneTimeToken: nil, expiresAtMs: expiresAtMs)
-                requests[requestId] = record
-                return .approved(grantId: grantId, token: token, expiresAtMs: expiresAtMs, clientEphemeralPublicKey: eph)
+
+            let remainingMs = max(1, record.request.expiresAtMs - nowMs)
+            let effectiveWaitMs = Int(min(Int64(clampedWaitMs), remainingMs))
+            let waiterId = UUID()
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                self?.fireWaiterTimeout(requestId: requestId, waiterId: waiterId, now: now)
+            }
+            let waiter = PairingWaiter(
+                id: waiterId,
+                normalizedCode: normalizedInput,
+                timeoutItem: timeoutItem,
+                completion: completion
+            )
+            waiters[requestId, default: []].append(waiter)
+            totalWaiterCount += 1
+            return .registered(waiterId: waiterId, effectiveWaitMs: effectiveWaitMs, timeoutItem: timeoutItem)
+        }
+
+        switch reg {
+        case let .immediate(decision):
+            completion(decision)
+            return {}
+        case let .registered(waiterId, effectiveWaitMs, timeoutItem):
+            waiterQueue.asyncAfter(deadline: .now() + .milliseconds(effectiveWaitMs), execute: timeoutItem)
+            return { [weak self] in
+                self?.cancelWaiter(requestId: requestId, waiterId: waiterId)
             }
         }
+    }
+
+    public var activeLongPollWaiterCount: Int {
+        lock.withLock { totalWaiterCount }
+    }
+
+    private func pollStatusLocked(
+        requestId: String,
+        normalizedInput: String,
+        nowMs: Int64
+    ) -> PairingRequestDecision {
+        guard var record = requests[requestId],
+              Self.constantTimeEqual(record.normalizedCode, normalizedInput)
+        else {
+            return .notFound
+        }
+        switch record.state {
+        case .pending, .approving:
+            return record.request.expiresAtMs > nowMs ? .pending : .rejected
+        case .rejected:
+            return .rejected
+        case let .approved(grantId, token, expiresAtMs):
+            guard let token else {
+                return .notFound
+            }
+            let eph = record.request.clientEphemeralPublicKey
+            record.state = .approved(grantId: grantId, oneTimeToken: nil, expiresAtMs: expiresAtMs)
+            requests[requestId] = record
+            return .approved(grantId: grantId, token: token, expiresAtMs: expiresAtMs, clientEphemeralPublicKey: eph)
+        }
+    }
+
+    private func detachWaitersLocked(
+        for requestId: String,
+        nowMs: Int64
+    ) -> [(PairingRequestDecision, @Sendable (PairingRequestDecision) -> Void)] {
+        guard let list = waiters.removeValue(forKey: requestId), !list.isEmpty else {
+            return []
+        }
+        totalWaiterCount -= list.count
+        var deliveries: [(PairingRequestDecision, @Sendable (PairingRequestDecision) -> Void)] = []
+        deliveries.reserveCapacity(list.count)
+        for waiter in list {
+            waiter.timeoutItem.cancel()
+            let decision = pollStatusLocked(
+                requestId: requestId,
+                normalizedInput: waiter.normalizedCode,
+                nowMs: nowMs
+            )
+            deliveries.append((decision, waiter.completion))
+        }
+        return deliveries
+    }
+
+    private func notifyDetachedWaiters(
+        _ deliveries: [(PairingRequestDecision, @Sendable (PairingRequestDecision) -> Void)]
+    ) {
+        guard !deliveries.isEmpty else { return }
+        waiterQueue.async {
+            for (decision, completion) in deliveries {
+                completion(decision)
+            }
+        }
+    }
+
+    private func fireWaiterTimeout(requestId: String, waiterId: UUID, now: @Sendable () -> Date) {
+        let nowMs = Int64(now().timeIntervalSince1970 * 1000)
+        let delivery: (PairingRequestDecision, @Sendable (PairingRequestDecision) -> Void)? = lock.withLock {
+            guard var list = waiters[requestId],
+                  let idx = list.firstIndex(where: { $0.id == waiterId })
+            else {
+                return nil
+            }
+            let waiter = list.remove(at: idx)
+            if list.isEmpty {
+                waiters.removeValue(forKey: requestId)
+            } else {
+                waiters[requestId] = list
+            }
+            totalWaiterCount -= 1
+            let decision = pollStatusLocked(
+                requestId: requestId,
+                normalizedInput: waiter.normalizedCode,
+                nowMs: nowMs
+            )
+            return (decision, waiter.completion)
+        }
+        if let (decision, completion) = delivery {
+            completion(decision)
+        }
+    }
+
+    private func cancelWaiter(requestId: String, waiterId: UUID) {
+        let timeoutItem: DispatchWorkItem? = lock.withLock {
+            guard var list = waiters[requestId],
+                  let idx = list.firstIndex(where: { $0.id == waiterId })
+            else {
+                return nil
+            }
+            let waiter = list.remove(at: idx)
+            if list.isEmpty {
+                waiters.removeValue(forKey: requestId)
+            } else {
+                waiters[requestId] = list
+            }
+            totalWaiterCount -= 1
+            return waiter.timeoutItem
+        }
+        timeoutItem?.cancel()
     }
 
     private static func normalizeCode(_ raw: String) -> String {
@@ -313,6 +507,20 @@ public struct LocalControlHTTPRequest: Equatable, Sendable {
         self.headers = Dictionary(uniqueKeysWithValues: headers.map { ($0.key.lowercased(), $0.value) })
         self.body = body
     }
+
+    init(
+        method: String,
+        path: String,
+        query: [String: String],
+        lowercasedHeaders: [String: String],
+        body: Data
+    ) {
+        self.method = method
+        self.path = path
+        self.query = query
+        self.headers = lowercasedHeaders
+        self.body = body
+    }
 }
 
 public struct LocalControlHTTPResponse: Equatable, Sendable {
@@ -343,14 +551,21 @@ public final class LocalControlServer: @unchecked Sendable {
     private let modelTag: String?
     private let commandExecutor: @Sendable (_ command: String, _ params: [String: String]) -> CommandExecutionResult
 
+    private struct ActiveConnectionEntry {
+        let connection: NWConnection
+        let peerKey: String
+    }
+
     private var listener: NWListener?
     private var activePort: UInt16?
     private var pathMonitor: NWPathMonitor?
     private var lastAdvertisedHost: String?
     private var failureRetryCount = 0
     private var advertiseBonjourEnabled = true
-    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var activeConnections: [ObjectIdentifier: ActiveConnectionEntry] = [:]
+    private var activeConnectionsByPeer: [String: Int] = [:]
     private var seenNonces: [String: Int64] = [:]
+    private var lastNoncePruneMs: Int64 = 0
 
     public init(
         metadata: BonjourAdvertisementMetadata,
@@ -519,12 +734,13 @@ public final class LocalControlServer: @unchecked Sendable {
         let (active, monitor, connections): (NWListener?, NWPathMonitor?, [NWConnection]) = lock.withLock {
             let current = listener
             let currentMonitor = pathMonitor
-            let conns = Array(activeConnections.values)
+            let conns = activeConnections.values.map(\.connection)
             listener = nil
             pathMonitor = nil
             activePort = nil
             lastAdvertisedHost = nil
             activeConnections.removeAll()
+            activeConnectionsByPeer.removeAll()
             return (current, currentMonitor, conns)
         }
         monitor?.cancel()
@@ -639,7 +855,16 @@ public final class LocalControlServer: @unchecked Sendable {
             ])
         }
 
-        switch pairingCoordinator.pollStatus(requestId: requestId, pairingCode: pairingCode) {
+        let decision = pairingCoordinator.pollStatus(requestId: requestId, pairingCode: pairingCode)
+        return formatPairStatusResponse(decision: decision, requestId: requestId, pairingCode: pairingCode)
+    }
+
+    private func formatPairStatusResponse(
+        decision: PairingRequestDecision,
+        requestId: String,
+        pairingCode: String
+    ) -> LocalControlHTTPResponse {
+        switch decision {
         case .pending:
             return LocalControlHTTPResponse.json(202, object: [
                 "ok": true,
@@ -752,7 +977,7 @@ public final class LocalControlServer: @unchecked Sendable {
                     "error": "LAN request timestamp is outside the ±60s window.",
                 ])
             }
-            let bodyHashHex = SHA256.hash(data: request.body).map { String(format: "%02x", $0) }.joined()
+            let bodyHashHex = Self.sha256Hex(request.body)
             let signingMessage = "POST\n\(request.path)\n\(tsMs)\n\(nonce)\n\(bodyHashHex)"
             auth = grantStore.authorizeHMAC(
                 grantId: grantId,
@@ -830,18 +1055,38 @@ public final class LocalControlServer: @unchecked Sendable {
         return LocalControlHTTPResponse.json(result.success ? 200 : 400, object: payload)
     }
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    private static let nonceTTLMs: Int64 = 120_000
+    private static let noncePruneIntervalMs: Int64 = 30_000
+    private static let maxSeenNonces = 4096
+
+    static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return String(unsafeUninitializedCapacity: 64) { buffer in
+            var idx = 0
+            for byte in digest {
+                buffer[idx] = hexDigits[Int(byte >> 4)]
+                buffer[idx + 1] = hexDigits[Int(byte & 0x0F)]
+                idx += 2
+            }
+            return 64
+        }
+    }
+
     private func recordUniqueNonce(_ nonce: String, nowMs: Int64) -> Bool {
         lock.withLock {
-            let cutoff = nowMs - 120_000
-            if seenNonces.count > 256 {
-                seenNonces = seenNonces.filter { $0.value >= cutoff }
-            }
+            let cutoff = nowMs - Self.nonceTTLMs
             if let existing = seenNonces[nonce], existing >= cutoff {
                 return false
             }
-            if seenNonces.count >= 4096 {
+            let shouldSweep = seenNonces.count >= Self.maxSeenNonces
+                || (seenNonces.count > 256 && nowMs - lastNoncePruneMs >= Self.noncePruneIntervalMs)
+            if shouldSweep {
                 seenNonces = seenNonces.filter { $0.value >= cutoff }
-                if seenNonces.count >= 4096, let oldestKey = seenNonces.min(by: { $0.value < $1.value })?.key {
+                lastNoncePruneMs = nowMs
+                if seenNonces.count >= Self.maxSeenNonces,
+                   let oldestKey = seenNonces.min(by: { $0.value < $1.value })?.key
+                {
                     seenNonces.removeValue(forKey: oldestKey)
                 }
             }
@@ -878,17 +1123,271 @@ public final class LocalControlServer: @unchecked Sendable {
         )
     }
 
-    // MARK: - Minimal Bounded HTTP/1.1 Transport over NWConnection
+    // MARK: - Bounded Incremental HTTP/1.1 Transport over NWConnection
 
-    private static let maxHTTPRequestBytes = 65_536
-    private static let maxConcurrentConnections = 32
-    private static let connectionIdleTimeoutSeconds: TimeInterval = 8.0
+    static let maxHTTPRequestBytes = 65_536
+    static let maxHTTPHeaderBytes = 16_384
+    static let maxConcurrentConnections = 128
+    static let maxConnectionsPerNonLoopbackIP = 24
+    static let maxConnectionsPerLoopbackIP = 96
+    static let maxRequestsPerKeepAliveConnection = 100
+    static let headerReadTimeoutSeconds: TimeInterval = 2.0
+    static let bodyReadTimeoutSeconds: TimeInterval = 5.0
+    static let keepAliveIdleTimeoutSeconds: TimeInterval = 12.0
+    static let writeTimeoutSeconds: TimeInterval = 3.0
+
+    var headerReadTimeout: TimeInterval = LocalControlServer.headerReadTimeoutSeconds
+    var bodyReadTimeout: TimeInterval = LocalControlServer.bodyReadTimeoutSeconds
+    var keepAliveIdleTimeout: TimeInterval = LocalControlServer.keepAliveIdleTimeoutSeconds
+    var writeTimeout: TimeInterval = LocalControlServer.writeTimeoutSeconds
+
+    var activeConnectionCount: Int {
+        lock.withLock { activeConnections.count }
+    }
+
+    struct ParsedHTTPHead {
+        let method: String
+        let path: String
+        let query: [String: String]
+        let headers: [String: String]
+        let contentLength: Int
+        let bodyStartOffset: Int
+        let keepAlive: Bool
+    }
+
+    enum HTTPFrameStatus {
+        case needMoreData
+        case complete(request: LocalControlHTTPRequest, keepAlive: Bool)
+        case payloadTooLarge
+        case malformed
+    }
+
+    /// Per-connection incremental mutable framing buffer.
+    /// Accessed exclusively on `LocalControlServer.queue` so `storage` mutates in-place without CoW copies,
+    /// scans only newly appended bytes for `\r\n\r\n`, and parses headers exactly once per request.
+    final class HTTPConnectionBuffer {
+        private var storage = Data()
+        private var headerScanOffset = 0
+        private var parsedHead: ParsedHTTPHead?
+        private let maxRequestBytes: Int
+        private let maxHeaderBytes: Int
+
+        init(
+            maxRequestBytes: Int = LocalControlServer.maxHTTPRequestBytes,
+            maxHeaderBytes: Int = LocalControlServer.maxHTTPHeaderBytes
+        ) {
+            self.maxRequestBytes = maxRequestBytes
+            self.maxHeaderBytes = maxHeaderBytes
+            self.storage.reserveCapacity(4096)
+        }
+
+        var isEmpty: Bool {
+            storage.isEmpty && parsedHead == nil
+        }
+
+        var hasParsedHead: Bool {
+            parsedHead != nil
+        }
+
+        var hasBufferedBytes: Bool {
+            !storage.isEmpty
+        }
+
+        func append(_ chunk: Data) -> HTTPFrameStatus {
+            if !chunk.isEmpty {
+                if parsedHead == nil && storage.count + chunk.count > maxRequestBytes {
+                    return .payloadTooLarge
+                }
+                if let head = parsedHead {
+                    let expectedTotal = head.bodyStartOffset + head.contentLength
+                    if expectedTotal > maxRequestBytes {
+                        return .payloadTooLarge
+                    }
+                    if storage.count + chunk.count > maxRequestBytes && storage.count < expectedTotal {
+                        // Allow pipelined bytes only within a single bounded buffer budget.
+                        let needed = expectedTotal - storage.count
+                        if chunk.count > needed && storage.count + chunk.count > maxRequestBytes * 2 {
+                            return .payloadTooLarge
+                        }
+                    }
+                }
+                storage.append(chunk)
+            }
+            return tryExtractRequest()
+        }
+
+        func tryExtractRequest() -> HTTPFrameStatus {
+            if parsedHead == nil {
+                let searchStart = max(0, headerScanOffset - 3)
+                guard let sepOffset = Self.findHeaderTerminator(in: storage, startingAt: searchStart) else {
+                    headerScanOffset = storage.count
+                    if storage.count > maxHeaderBytes || storage.count > maxRequestBytes {
+                        return .payloadTooLarge
+                    }
+                    return .needMoreData
+                }
+                if sepOffset > maxHeaderBytes {
+                    return .payloadTooLarge
+                }
+                let headStart = storage.startIndex
+                let headEnd = storage.index(headStart, offsetBy: sepOffset)
+                guard let head = LocalControlServer.parseHTTPHead(storage[headStart ..< headEnd], bodyStartOffset: sepOffset + 4) else {
+                    return .malformed
+                }
+                if head.bodyStartOffset + head.contentLength > maxRequestBytes {
+                    return .payloadTooLarge
+                }
+                let expectedTotal = head.bodyStartOffset + head.contentLength
+                if expectedTotal > storage.count {
+                    storage.reserveCapacity(expectedTotal)
+                }
+                parsedHead = head
+            }
+
+            guard let head = parsedHead else {
+                return .needMoreData
+            }
+            let totalNeeded = head.bodyStartOffset + head.contentLength
+            guard storage.count >= totalNeeded else {
+                return .needMoreData
+            }
+
+            let base = storage.startIndex
+            let body: Data
+            if head.contentLength > 0 {
+                let bodyStart = storage.index(base, offsetBy: head.bodyStartOffset)
+                let bodyEnd = storage.index(base, offsetBy: totalNeeded)
+                body = Data(storage[bodyStart ..< bodyEnd])
+            } else {
+                body = Data()
+            }
+
+            if totalNeeded == storage.count {
+                storage.removeAll(keepingCapacity: true)
+            } else {
+                let remainderStart = storage.index(base, offsetBy: totalNeeded)
+                storage = Data(storage[remainderStart...])
+            }
+            headerScanOffset = 0
+            parsedHead = nil
+
+            let request = LocalControlHTTPRequest(
+                method: head.method,
+                path: head.path,
+                query: head.query,
+                lowercasedHeaders: head.headers,
+                body: body
+            )
+            return .complete(request: request, keepAlive: head.keepAlive)
+        }
+
+        static func findHeaderTerminator(in data: Data, startingAt start: Int) -> Int? {
+            let count = data.count
+            guard count >= 4, start <= count - 4 else { return nil }
+            return data.withUnsafeBytes { raw -> Int? in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                var i = start
+                let limit = count - 3
+                while i < limit {
+                    if base[i] == 0x0D, base[i + 1] == 0x0A, base[i + 2] == 0x0D, base[i + 3] == 0x0A {
+                        return i
+                    }
+                    i += 1
+                }
+                return nil
+            }
+        }
+    }
+
+    private final class ConnectionState: @unchecked Sendable {
+        let buffer = HTTPConnectionBuffer()
+        var requestsHandled = 0
+        var activeTimer: DispatchWorkItem?
+        var activeTimerKind: TimerKind = .none
+        var cancelLongPoll: (@Sendable () -> Void)?
+        var closed = false
+
+        enum TimerKind {
+            case none
+            case keepAliveIdle
+            case headerRead
+            case bodyRead
+            case write
+        }
+
+        func cancelTimer() {
+            activeTimer?.cancel()
+            activeTimer = nil
+            activeTimerKind = .none
+        }
+
+        func cancelPendingWaiter() {
+            let cancel = cancelLongPoll
+            cancelLongPoll = nil
+            cancel?()
+        }
+    }
+
+    static func classifyPeer(endpoint: NWEndpoint) -> (peerKey: String, isLoopback: Bool) {
+        guard case let .hostPort(host, _) = endpoint else {
+            return ("unknown", false)
+        }
+        switch host {
+        case let .ipv4(addr):
+            let bytes = addr.rawValue
+            let isLoopback = bytes.count == 4 && bytes[bytes.startIndex] == 127
+            let ip = bytes.map(String.init).joined(separator: ".")
+            return ("v4:\(ip)", isLoopback)
+        case let .ipv6(addr):
+            let bytes = addr.rawValue
+            var isLoopback = false
+            if bytes.count == 16 {
+                let b = Array(bytes)
+                let isV6Loopback = b[0 ..< 15].allSatisfy { $0 == 0 } && b[15] == 1
+                let isV4MappedLoopback = b[0 ..< 10].allSatisfy { $0 == 0 }
+                    && b[10] == 0xFF && b[11] == 0xFF
+                    && b[12] == 127
+                isLoopback = isV6Loopback || isV4MappedLoopback
+            }
+            let rawText = String(describing: addr)
+            let stripped = rawText.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawText
+            return ("v6:\(stripped)", isLoopback)
+        case let .name(name, _):
+            let lower = name.lowercased()
+            let isLoopback = lower == "localhost" || lower == "127.0.0.1" || lower == "::1"
+            return ("host:\(lower)", isLoopback)
+        @unknown default:
+            return ("unknown", false)
+        }
+    }
+
+    static func shouldAdmitConnection(
+        totalActive: Int,
+        peerActive: Int,
+        isLoopback: Bool,
+        maxTotal: Int = maxConcurrentConnections,
+        maxPerNonLoopbackIP: Int = maxConnectionsPerNonLoopbackIP,
+        maxPerLoopbackIP: Int = maxConnectionsPerLoopbackIP
+    ) -> Bool {
+        guard totalActive < maxTotal else { return false }
+        let peerLimit = isLoopback ? maxPerLoopbackIP : maxPerNonLoopbackIP
+        return peerActive < peerLimit
+    }
 
     private func handleConnection(_ connection: NWConnection) {
         let key = ObjectIdentifier(connection)
+        let peer = Self.classifyPeer(endpoint: connection.endpoint)
         let accepted: Bool = lock.withLock {
-            guard activeConnections.count < Self.maxConcurrentConnections else { return false }
-            activeConnections[key] = connection
+            let currentPeerCount = activeConnectionsByPeer[peer.peerKey, default: 0]
+            guard Self.shouldAdmitConnection(
+                totalActive: activeConnections.count,
+                peerActive: currentPeerCount,
+                isLoopback: peer.isLoopback
+            ) else {
+                return false
+            }
+            activeConnections[key] = ActiveConnectionEntry(connection: connection, peerKey: peer.peerKey)
+            activeConnectionsByPeer[peer.peerKey] = currentPeerCount + 1
             return true
         }
         guard accepted else {
@@ -896,17 +1395,13 @@ public final class LocalControlServer: @unchecked Sendable {
             return
         }
 
-        let idleTimeout = DispatchWorkItem { [weak self, weak connection] in
-            guard let connection else { return }
-            self?.releaseConnection(connection)
-            connection.cancel()
-        }
-        queue.asyncAfter(deadline: .now() + Self.connectionIdleTimeoutSeconds, execute: idleTimeout)
-
+        let connState = ConnectionState()
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             switch state {
             case .cancelled, .failed:
-                idleTimeout.cancel()
+                connState.closed = true
+                connState.cancelTimer()
+                connState.cancelPendingWaiter()
                 if let connection {
                     self?.releaseConnection(connection)
                 }
@@ -916,80 +1411,220 @@ public final class LocalControlServer: @unchecked Sendable {
         }
 
         connection.start(queue: queue)
-        receiveHTTPFrames(on: connection, accumulated: Data(), idleTimeout: idleTimeout)
+        armConnectionTimer(on: connection, state: connState, kind: .headerRead, timeout: headerReadTimeout)
+        receiveHTTPFrames(on: connection, state: connState)
     }
 
     private func releaseConnection(_ connection: NWConnection) {
         let key = ObjectIdentifier(connection)
-        _ = lock.withLock {
-            activeConnections.removeValue(forKey: key)
+        lock.withLock {
+            guard let removed = activeConnections.removeValue(forKey: key) else { return }
+            let remaining = (activeConnectionsByPeer[removed.peerKey] ?? 1) - 1
+            if remaining <= 0 {
+                activeConnectionsByPeer.removeValue(forKey: removed.peerKey)
+            } else {
+                activeConnectionsByPeer[removed.peerKey] = remaining
+            }
         }
     }
 
-    private func receiveHTTPFrames(on connection: NWConnection, accumulated: Data, idleTimeout: DispatchWorkItem) {
+    private func closeConnection(_ connection: NWConnection, state: ConnectionState) {
+        guard !state.closed else { return }
+        state.closed = true
+        state.cancelTimer()
+        state.cancelPendingWaiter()
+        releaseConnection(connection)
+        connection.cancel()
+    }
+
+    private func armConnectionTimer(
+        on connection: NWConnection,
+        state: ConnectionState,
+        kind: ConnectionState.TimerKind,
+        timeout: TimeInterval
+    ) {
+        state.cancelTimer()
+        guard !state.closed else { return }
+        let workItem = DispatchWorkItem { [weak self, weak connection] in
+            guard let self, let connection else { return }
+            self.closeConnection(connection, state: state)
+        }
+        state.activeTimer = workItem
+        state.activeTimerKind = kind
+        queue.asyncAfter(deadline: .now() + timeout, execute: workItem)
+    }
+
+    private func receiveHTTPFrames(on connection: NWConnection, state: ConnectionState) {
+        guard !state.closed else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
             guard let self else {
-                idleTimeout.cancel()
+                state.cancelTimer()
+                state.cancelPendingWaiter()
                 connection.cancel()
                 return
             }
+            guard !state.closed else { return }
             if error != nil {
-                idleTimeout.cancel()
-                self.releaseConnection(connection)
-                connection.cancel()
+                self.closeConnection(connection, state: state)
                 return
             }
 
-            var buffer = accumulated
-            if let data, !data.isEmpty {
-                buffer.append(data)
-            }
-
-            if buffer.count > Self.maxHTTPRequestBytes {
-                idleTimeout.cancel()
-                let tooLarge = LocalControlHTTPResponse.json(400, object: [
-                    "ok": false,
-                    "code": "payload_too_large",
-                    "error": "HTTP request exceeds 64 KiB limit.",
-                ])
-                self.sendResponse(tooLarge, on: connection)
-                return
-            }
-
-            if Self.isCompleteHTTPRequest(buffer) || isComplete {
-                idleTimeout.cancel()
-                guard let parsed = Self.parseHTTPRequest(buffer) else {
-                    let bad = LocalControlHTTPResponse.json(400, object: [
-                        "ok": false,
-                        "code": "bad_request",
-                        "error": "Malformed HTTP request.",
-                    ])
-                    self.sendResponse(bad, on: connection)
+            let chunk = data ?? Data()
+            if chunk.isEmpty && isComplete {
+                if state.buffer.isEmpty {
+                    // Clean EOF on idle keep-alive or empty connection.
+                    self.closeConnection(connection, state: state)
                     return
                 }
-                self.requestQueue.async { [weak self] in
-                    guard let self else {
-                        connection.cancel()
-                        return
-                    }
-                    let response = self.handleHTTPRequest(parsed)
-                    self.sendResponse(response, on: connection)
-                }
+                let bad = LocalControlHTTPResponse.json(400, object: [
+                    "ok": false,
+                    "code": "bad_request",
+                    "error": "Malformed HTTP request.",
+                ])
+                self.sendResponse(bad, keepAlive: false, on: connection, state: state)
                 return
             }
 
-            self.receiveHTTPFrames(on: connection, accumulated: buffer, idleTimeout: idleTimeout)
+            let hadHeadBefore = state.buffer.hasParsedHead
+            let status = state.buffer.append(chunk)
+            self.handleFrameStatus(
+                status,
+                hadHeadBefore: hadHeadBefore,
+                isEOF: isComplete,
+                on: connection,
+                state: state
+            )
+        }
+    }
+
+    private func handleFrameStatus(
+        _ status: HTTPFrameStatus,
+        hadHeadBefore: Bool,
+        isEOF: Bool,
+        on connection: NWConnection,
+        state: ConnectionState
+    ) {
+        switch status {
+        case .payloadTooLarge:
+            let tooLarge = LocalControlHTTPResponse.json(400, object: [
+                "ok": false,
+                "code": "payload_too_large",
+                "error": "HTTP request exceeds 64 KiB limit.",
+            ])
+            sendResponse(tooLarge, keepAlive: false, on: connection, state: state)
+
+        case .malformed:
+            let bad = LocalControlHTTPResponse.json(400, object: [
+                "ok": false,
+                "code": "bad_request",
+                "error": "Malformed HTTP request.",
+            ])
+            sendResponse(bad, keepAlive: false, on: connection, state: state)
+
+        case .needMoreData:
+            if isEOF {
+                let bad = LocalControlHTTPResponse.json(400, object: [
+                    "ok": false,
+                    "code": "bad_request",
+                    "error": "Malformed HTTP request.",
+                ])
+                sendResponse(bad, keepAlive: false, on: connection, state: state)
+                return
+            }
+            if state.buffer.hasParsedHead {
+                if !hadHeadBefore || state.activeTimerKind != .bodyRead {
+                    armConnectionTimer(on: connection, state: state, kind: .bodyRead, timeout: bodyReadTimeout)
+                }
+            } else if state.activeTimerKind == .keepAliveIdle || state.activeTimerKind == .none {
+                // First byte of a new request arrived on an idle keep-alive socket: tighten to header timeout.
+                armConnectionTimer(on: connection, state: state, kind: .headerRead, timeout: headerReadTimeout)
+            }
+            receiveHTTPFrames(on: connection, state: state)
+
+        case let .complete(parsed, requestedKeepAlive):
+            state.cancelTimer()
+            state.requestsHandled += 1
+            let shouldKeepAlive = requestedKeepAlive
+                && !isEOF
+                && state.requestsHandled < Self.maxRequestsPerKeepAliveConnection
+            dispatchParsedRequest(parsed, keepAlive: shouldKeepAlive, on: connection, state: state)
+        }
+    }
+
+    private func dispatchParsedRequest(
+        _ request: LocalControlHTTPRequest,
+        keepAlive: Bool,
+        on connection: NWConnection,
+        state: ConnectionState
+    ) {
+        // Optional non-blocking long-poll on GET /v1/local/pair/status?request_id=...&wait_ms=...
+        if request.method.uppercased() == "GET",
+           request.path == "/v1/local/pair/status",
+           let rawWait = request.query["wait_ms"],
+           let parsedWaitMs = Int(rawWait),
+           parsedWaitMs > 0
+        {
+            guard let requestId = request.query["request_id"], !requestId.isEmpty,
+                  let pairingCode = request.headers["x-pairing-code"], !pairingCode.isEmpty
+            else {
+                let bad = LocalControlHTTPResponse.json(400, object: [
+                    "ok": false,
+                    "code": "missing_pairing_proof",
+                    "error": "request_id and X-Pairing-Code are required.",
+                ])
+                sendResponse(bad, keepAlive: keepAlive, on: connection, state: state)
+                return
+            }
+
+            let cancel = pairingCoordinator.pollOrWait(
+                requestId: requestId,
+                pairingCode: pairingCode,
+                waitMs: parsedWaitMs
+            ) { [weak self, weak connection] decision in
+                guard let self, let connection else { return }
+                let response = self.formatPairStatusResponse(
+                    decision: decision,
+                    requestId: requestId,
+                    pairingCode: pairingCode
+                )
+                self.queue.async { [weak self, weak connection] in
+                    guard let self, let connection, !state.closed else { return }
+                    state.cancelLongPoll = nil
+                    self.sendResponse(response, keepAlive: keepAlive, on: connection, state: state)
+                }
+            }
+            // If pollOrWait completed synchronously and closed/replied already, cancel is a no-op;
+            // otherwise store cancel so connection drop frees the waiter slot immediately.
+            if !state.closed {
+                state.cancelLongPoll = cancel
+            } else {
+                cancel()
+            }
+            return
+        }
+
+        requestQueue.async { [weak self, weak connection] in
+            guard let self, let connection else { return }
+            let response = self.handleHTTPRequest(request)
+            self.queue.async { [weak self, weak connection] in
+                guard let self, let connection, !state.closed else { return }
+                self.sendResponse(response, keepAlive: keepAlive, on: connection, state: state)
+            }
         }
     }
 
     static func isCompleteHTTPRequest(_ raw: Data) -> Bool {
-        guard let separator = raw.range(of: Data("\r\n\r\n".utf8)) else { return false }
-        let headData = raw[..<separator.lowerBound]
-        guard let headText = String(data: headData, encoding: .utf8) ?? String(data: headData, encoding: .isoLatin1) else {
+        guard let sepOffset = HTTPConnectionBuffer.findHeaderTerminator(in: raw, startingAt: 0) else {
             return false
         }
-        let bodyCount = raw.count - separator.upperBound
-        for line in headText.components(separatedBy: "\r\n").dropFirst() {
+        let bodyCount = raw.count - (sepOffset + 4)
+        let headEnd = raw.index(raw.startIndex, offsetBy: sepOffset)
+        guard let headText = String(data: raw[..<headEnd], encoding: .utf8)
+            ?? String(data: raw[..<headEnd], encoding: .isoLatin1)
+        else {
+            return false
+        }
+        for line in headText.split(separator: "\r\n").dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 if key == "content-length" {
@@ -1003,7 +1638,13 @@ public final class LocalControlServer: @unchecked Sendable {
         return true
     }
 
-    private func sendResponse(_ response: LocalControlHTTPResponse, on connection: NWConnection) {
+    private func sendResponse(
+        _ response: LocalControlHTTPResponse,
+        keepAlive: Bool,
+        on connection: NWConnection,
+        state: ConnectionState
+    ) {
+        guard !state.closed else { return }
         let reason: String
         switch response.status {
         case 200: reason = "OK"
@@ -1012,20 +1653,39 @@ public final class LocalControlServer: @unchecked Sendable {
         case 401: reason = "Unauthorized"
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
+        case 429: reason = "Too Many Requests"
         default: reason = "Error"
         }
-        let header = "HTTP/1.1 \(response.status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(response.body.count)\r\nConnection: close\r\n\r\n"
-        var wire = Data(header.utf8)
+        let connectionHeader = keepAlive
+            ? "Connection: keep-alive\r\nKeep-Alive: timeout=\(Int(keepAliveIdleTimeout)), max=\(Self.maxRequestsPerKeepAliveConnection)"
+            : "Connection: close"
+        let header = "HTTP/1.1 \(response.status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(response.body.count)\r\n\(connectionHeader)\r\n\r\n"
+        var wire = Data()
+        wire.reserveCapacity(header.utf8.count + response.body.count)
+        wire.append(contentsOf: header.utf8)
         wire.append(response.body)
-        connection.send(content: wire, completion: .contentProcessed { _ in
-            connection.cancel()
+
+        armConnectionTimer(on: connection, state: state, kind: .write, timeout: writeTimeout)
+        connection.send(content: wire, completion: .contentProcessed { [weak self, weak connection] sendError in
+            guard let self, let connection else { return }
+            guard !state.closed else { return }
+            state.cancelTimer()
+            if sendError != nil || !keepAlive {
+                self.closeConnection(connection, state: state)
+                return
+            }
+            if state.buffer.hasBufferedBytes {
+                self.armConnectionTimer(on: connection, state: state, kind: .headerRead, timeout: self.headerReadTimeout)
+                let nextStatus = state.buffer.tryExtractRequest()
+                self.handleFrameStatus(nextStatus, hadHeadBefore: false, isEOF: false, on: connection, state: state)
+            } else {
+                self.armConnectionTimer(on: connection, state: state, kind: .keepAliveIdle, timeout: self.keepAliveIdleTimeout)
+                self.receiveHTTPFrames(on: connection, state: state)
+            }
         })
     }
 
-    static func parseHTTPRequest(_ raw: Data) -> LocalControlHTTPRequest? {
-        guard let separator = raw.range(of: Data("\r\n\r\n".utf8)) else { return nil }
-        let headData = raw[..<separator.lowerBound]
-        let bodyData = raw[separator.upperBound...]
+    static func parseHTTPHead(_ headData: Data, bodyStartOffset: Int) -> ParsedHTTPHead? {
         guard let headText = String(data: headData, encoding: .utf8) ?? String(data: headData, encoding: .isoLatin1) else {
             return nil
         }
@@ -1035,33 +1695,84 @@ public final class LocalControlServer: @unchecked Sendable {
         guard parts.count >= 2 else { return nil }
         let method = String(parts[0])
         let target = String(parts[1])
+        let version = parts.count >= 3 ? String(parts[2]).uppercased() : "HTTP/1.1"
 
-        let components = URLComponents(string: "http://localhost" + target)
-        let path = components?.path ?? target
+        let path: String
         var query: [String: String] = [:]
-        for item in components?.queryItems ?? [] {
-            if let value = item.value {
-                query[item.name] = value
+        if !target.contains("?") && !target.contains("%") {
+            path = target
+        } else {
+            let components = URLComponents(string: "http://localhost" + target)
+            path = components?.path ?? target
+            for item in components?.queryItems ?? [] {
+                if let value = item.value {
+                    query[item.name] = value
+                }
             }
         }
 
         var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
+        headers.reserveCapacity(max(4, lines.count - 1))
+        for line in lines.dropFirst() where !line.isEmpty {
             if let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 headers[key] = value
             }
         }
-        var trimmedBody = Data(bodyData)
-        if let contentLengthRaw = headers["content-length"],
-           let expectedLength = Int(contentLengthRaw),
-           expectedLength >= 0,
-           trimmedBody.count > expectedLength
-        {
-            trimmedBody = trimmedBody.prefix(expectedLength)
+
+        let contentLength: Int
+        if let contentLengthRaw = headers["content-length"] {
+            guard let parsed = Int(contentLengthRaw), parsed >= 0 else {
+                return nil
+            }
+            contentLength = parsed
+        } else {
+            contentLength = 0
         }
-        return LocalControlHTTPRequest(method: method, path: path, query: query, headers: headers, body: trimmedBody)
+
+        let connectionTokens = (headers["connection"] ?? "")
+            .lowercased()
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        let keepAlive: Bool
+        if version == "HTTP/1.0" {
+            keepAlive = connectionTokens.contains("keep-alive") && !connectionTokens.contains("close")
+        } else {
+            keepAlive = !connectionTokens.contains("close")
+        }
+
+        return ParsedHTTPHead(
+            method: method,
+            path: path,
+            query: query,
+            headers: headers,
+            contentLength: contentLength,
+            bodyStartOffset: bodyStartOffset,
+            keepAlive: keepAlive
+        )
+    }
+
+    static func parseHTTPRequest(_ raw: Data) -> LocalControlHTTPRequest? {
+        guard let sepOffset = HTTPConnectionBuffer.findHeaderTerminator(in: raw, startingAt: 0) else {
+            return nil
+        }
+        let headEnd = raw.index(raw.startIndex, offsetBy: sepOffset)
+        guard let head = parseHTTPHead(raw[..<headEnd], bodyStartOffset: sepOffset + 4) else {
+            return nil
+        }
+        let bodyStart = raw.index(raw.startIndex, offsetBy: head.bodyStartOffset)
+        var trimmedBody = Data(raw[bodyStart...])
+        if head.headers["content-length"] != nil, trimmedBody.count > head.contentLength {
+            trimmedBody = trimmedBody.prefix(head.contentLength)
+        }
+        return LocalControlHTTPRequest(
+            method: head.method,
+            path: head.path,
+            query: head.query,
+            lowercasedHeaders: head.headers,
+            body: trimmedBody
+        )
     }
 
     static func resolveLocalLANHost() -> String? {

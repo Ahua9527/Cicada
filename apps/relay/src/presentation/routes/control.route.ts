@@ -16,16 +16,134 @@ import {
   normalizeDeviceId,
   type ControlScope,
 } from '@cicada/shared';
-import type { MiddlewareContext } from '../../types';
+import type { Env, MiddlewareContext } from '../../types';
 import { SESSION_CONSTANTS } from '../../config/constants';
 import {
   copyDurableObjectResponse,
   toDurableObjectRequest,
 } from '../../infrastructure/cloudflare/worker-fetch-adapter';
+import { parseContextJsonBody } from '../../infrastructure/middleware/types';
+import {
+  controlErrorResponse,
+  extractControlBearerToken,
+  REGISTRY_FALLBACK_HEADER,
+  ROOM_DIRECT_HEADER,
+} from '../../infrastructure/persistence/durable-objects/session-manager.logic';
 import {
   createPublicServerErrorResponse,
   PUBLIC_CONTROL_ERROR_HEADER,
 } from '../public-error-response';
+
+const MAX_KNOWN_DIRECT_DEVICES = 5000;
+const knownDirectDevicesByNamespace = new WeakMap<object, Set<string>>();
+
+function getKnownDirectDevices(namespace: unknown): Set<string> | undefined {
+  if (!namespace || (typeof namespace !== 'object' && typeof namespace !== 'function')) {
+    return undefined;
+  }
+  let known = knownDirectDevicesByNamespace.get(namespace);
+  if (!known) {
+    known = new Set<string>();
+    knownDirectDevicesByNamespace.set(namespace, known);
+  }
+  return known;
+}
+
+/**
+ * Record a verified device ID as eligible for 1-hop direct Room DO routing.
+ * Bounded LRU per CICADA_SESSIONS namespace prevents empty-DO creation DoS and keeps tests isolated.
+ */
+export function rememberDirectDevice(namespace: unknown, deviceId: string): void {
+  const known = getKnownDirectDevices(namespace);
+  if (!known) {
+    return;
+  }
+  if (known.has(deviceId)) {
+    known.delete(deviceId);
+  } else if (known.size >= MAX_KNOWN_DIRECT_DEVICES) {
+    const oldest = known.values().next().value;
+    if (oldest !== undefined) {
+      known.delete(oldest);
+    }
+  }
+  known.add(deviceId);
+}
+
+export function isKnownDirectDevice(namespace: unknown, deviceId: string): boolean {
+  const known = getKnownDirectDevices(namespace);
+  if (!known || !known.has(deviceId)) {
+    return false;
+  }
+  // Refresh LRU recency on hit
+  known.delete(deviceId);
+  known.add(deviceId);
+  return true;
+}
+
+export function forgetDirectDevice(namespace: unknown, deviceId: string): void {
+  const known = getKnownDirectDevices(namespace);
+  known?.delete(deviceId);
+}
+
+function stripInternalControlHeaders(response: Response): Response {
+  response.headers.delete(ROOM_DIRECT_HEADER);
+  response.headers.delete(REGISTRY_FALLBACK_HEADER);
+  return response;
+}
+
+export async function dispatchControlCommand(params: {
+  namespace: Env['CICADA_SESSIONS'];
+  authorization: string;
+  requestId: string;
+  deviceId: string;
+  bodyText: string;
+}): Promise<Response> {
+  const { namespace, authorization, requestId, deviceId, bodyText } = params;
+
+  const createHeaders = (): Headers => {
+    const headers = new Headers();
+    headers.set('Authorization', authorization);
+    headers.set('Content-Type', 'application/json');
+    headers.set('X-Request-ID', requestId);
+    return headers;
+  };
+
+  let didFallbackFromRoom = false;
+  if (isKnownDirectDevice(namespace, deviceId)) {
+    const room = namespace.get(namespace.idFromName(deviceId));
+    const directResponse = await room.fetch(
+      toDurableObjectRequest(
+        new Request('http://session/control/direct', {
+          method: 'POST',
+          headers: createHeaders(),
+          body: bodyText,
+        })
+      )
+    );
+    if (directResponse.headers.get(REGISTRY_FALLBACK_HEADER) === '1') {
+      didFallbackFromRoom = true;
+      forgetDirectDevice(namespace, deviceId);
+      await directResponse.body?.cancel?.().catch(() => undefined);
+    } else {
+      return stripInternalControlHeaders(copyDurableObjectResponse(directResponse));
+    }
+  }
+
+  const registry = namespace.get(namespace.idFromName(SESSION_CONSTANTS.REGISTRY_DO_NAME));
+  const registryResponse = await registry.fetch(
+    toDurableObjectRequest(
+      new Request('http://registry/v1/control/command', {
+        method: 'POST',
+        headers: createHeaders(),
+        body: bodyText,
+      })
+    )
+  );
+  if (!didFallbackFromRoom && registryResponse.headers.get(ROOM_DIRECT_HEADER) === '1') {
+    rememberDirectDevice(namespace, deviceId);
+  }
+  return stripInternalControlHeaders(copyDurableObjectResponse(registryResponse));
+}
 
 const COMMAND_REQUIRED_SCOPE: Readonly<Record<string, ControlScope>> = {
   ping: 'read:status',
@@ -170,9 +288,20 @@ export function normalizeUnifiedControlRequest(
 export async function handleControlCommandRoute(context: MiddlewareContext): Promise<Response> {
   const { request, env, requestId } = context;
 
+  // Worker 边缘预校验 Bearer 令牌格式，缺失/畸形鉴权零 DO RPC 快速失败，且 401 响应与 DO 完全一致。
+  const token = extractControlBearerToken(request);
+  if (!token) {
+    return controlErrorResponse(
+      ErrorCode.INVALID_TOKEN,
+      'Capability token is missing or malformed.',
+      401,
+      Date.now()
+    );
+  }
+
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await parseContextJsonBody(context);
   } catch {
     return Response.json(
       {
@@ -234,27 +363,13 @@ export async function handleControlCommandRoute(context: MiddlewareContext): Pro
   }
 
   try {
-    const registry = env.CICADA_SESSIONS.get(
-      env.CICADA_SESSIONS.idFromName(SESSION_CONSTANTS.REGISTRY_DO_NAME)
-    );
-    const headers = new Headers();
-    const authorization = request.headers.get('Authorization') ?? request.headers.get('authorization');
-    if (authorization) {
-      headers.set('Authorization', authorization);
-    }
-    headers.set('Content-Type', 'application/json');
-    headers.set('X-Request-ID', requestId);
-
-    const rawResponse = await registry.fetch(
-      toDurableObjectRequest(
-        new Request('http://registry/v1/control/command', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(normalized.payload),
-        })
-      )
-    );
-    return copyDurableObjectResponse(rawResponse);
+    return await dispatchControlCommand({
+      namespace: env.CICADA_SESSIONS,
+      authorization: `Bearer ${token}`,
+      requestId,
+      deviceId: normalized.payload.device_id,
+      bodyText: JSON.stringify(normalized.payload),
+    });
   } catch (error) {
     context.logger.error('Control command dispatch failed', {
       requestId,

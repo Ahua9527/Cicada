@@ -116,61 +116,84 @@ static float clearFilm(float wipe, constant ShieldUniforms& u) {
     return exp(-4.0 * growth * growth) * (1.0 - smoothstep(0.72, 1.0, growth)) * u.reveal;
 }
 
-fragment float4 rainFogFragment(
+// 预烘焙与时间无关的雨窗静态底纹（body / drying / 仅边角计算 frostCrystal，跳过中心屏 fbm），仅在纵横比或尺寸变化时执行一次。
+kernel void bakeRainStaticMap(
+    texture2d<half, access::write> outTex [[texture(0)]],
+    constant float& aspect [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint2 size = uint2(outTex.get_width(), outTex.get_height());
+    if (any(gid >= size)) return;
+    float2 uv = (float2(gid) + 0.5) / float2(size);
+    float2 p = uv * float2(aspect, 1.0);
+    float body = fbm(p * float2(5.8, 3.2));
+    float drying = noise2D(p * float2(36.0, 24.0)) * 0.12 + body;
+    float border = 1.0 - smoothstep(0.02, 0.38, min(min(uv.x, 1.0 - uv.x) * aspect, min(uv.y, 1.0 - uv.y)));
+    float frostCrystal = 0.0;
+    if (border > 0.001) {
+        float ice = fbm(p * float2(39.0, 62.0) + 7.0 * body);
+        frostCrystal = border * (0.12 + 0.54 * smoothstep(0.36, 0.75, ice + (drying - 0.5) * 0.47));
+    }
+    outTex.write(half4(half(body), half(drying * 0.5), half(frostCrystal), 1.0h), gid);
+}
+
+fragment half4 rainFogFragment(
     VertexOut in [[stage_in]],
     constant ShieldUniforms& u [[buffer(0)]],
-    texture2d<float> history [[texture(0)]],
-    texture2d<float> sky [[texture(1)]]
+    texture2d<half> history [[texture(0)]],
+    texture2d<half> sky [[texture(1)]],
+    texture2d<half> staticMap [[texture(2)]]
 ) {
     float2 uv = in.uv;
     float aspect = u.resolution.x / u.resolution.y;
     float2 p = uv * float2(aspect, 1.0);
-    float2 tracks = history.sample(windowSampler, uv).rg;
-    float wipe = clearFilm(tracks.x, u);
-    float trail = smoothstep(0.11, 0.97, tracks.y) * smoothstep(0.02, 0.30, u.wetness);
-    float2 trailSlope = float2(dfdx(trail), dfdy(trail)) * u.resolution.y * 0.003;
-    float rim = length(float2(dfdx(tracks.x), dfdy(tracks.x))) * u.resolution.y * 0.016;
+    half2 tracks = history.sample(windowSamplerH, uv).rg;
+    half wipe = half(clearFilm(float(tracks.x), u));
+    half trail = smoothstep(0.11h, 0.97h, tracks.y) * smoothstep(0.02h, 0.30h, half(u.wetness));
+    float2 trailSlope = float2(dfdx(float(trail)), dfdy(float(trail))) * u.resolution.y * 0.003f;
+    half rim = half(length(float2(dfdx(float(tracks.x)), dfdy(float(tracks.x)))) * u.resolution.y * 0.016f);
 
-    float body = fbm(p * float2(5.8, 3.2));
-    float grain = hash21(floor(in.position.xy)) - 0.5;
-    float drying = noise2D(p * float2(36.0, 24.0)) * 0.12 + body;
-    float mist = saturate((0.17 + u.mist * 0.76) * (0.5 + drying) + pow(uv.y, 4.0) * 0.09);
-    float2 offset = (0.002 + 0.013 * mist) * float2(1.0 / aspect, 1.0);
-    float3 scene = sky.sample(windowSampler, uv).rgb;
-    float3 scattered = sky.sample(windowSampler, uv + offset).rgb + sky.sample(windowSampler, uv - offset).rgb
-                     + sky.sample(windowSampler, uv + float2(offset.x, -offset.y)).rgb
-                     + sky.sample(windowSampler, uv + float2(-offset.x, offset.y)).rgb;
-    float3 col = mix(scene, scattered * 0.25, 0.68 * mist);
-    float3 film = mix(u.ambient.rgb, float3(0.71, 0.79, 0.89), u.frost * 0.31);
-    col = mix(col, film, mist * 0.54);
-    col += (body - 0.47) * (0.045 + 0.10 * mist);
-    col += grain * (0.011 + 0.034 * mist);
-    col = mix(col, scene, trail * 0.48);
-    col += u.sunColor.rgb * (0.09 * min(1.0, rim) + clamp(trailSlope.x, -0.7, 0.7) * 0.058 + 0.11 * trail * (1.0 - trail));
-    if (u.frost > 0.001) {
-        float border = 1 - smoothstep(0.02, 0.38, min(min(uv.x, 1 - uv.x) * aspect, min(uv.y, 1 - uv.y)));
-        float ice = fbm(p * float2(39, 62) + 7.0 * body);
-        float crystal = smoothstep(0.36, 0.75, ice + (drying - 0.5) * 0.47);
-        col = mix(col, float3(0.79, 0.90, 1.0), u.frost * border * (0.12 + 0.54 * crystal));
+    half3 sMap = staticMap.sample(windowSamplerH, uv).rgb;
+    half body = sMap.r;
+    half drying = sMap.g * 2.0h;
+    half frostFactor = sMap.b;
+
+    half grain = half(hash21(floor(in.position.xy))) - 0.5h;
+    half mist = saturate((0.17h + half(u.mist) * 0.76h) * (0.5h + drying) + half(pow(uv.y, 4.0f)) * 0.09h);
+    float2 offset = (0.002f + 0.013f * float(mist)) * float2(1.0f / aspect, 1.0f);
+    half3 scene = sky.sample(windowSamplerH, uv).rgb;
+    half3 scattered = sky.sample(windowSamplerH, uv + offset).rgb + sky.sample(windowSamplerH, uv - offset).rgb
+                    + sky.sample(windowSamplerH, uv + float2(offset.x, -offset.y)).rgb
+                    + sky.sample(windowSamplerH, uv + float2(-offset.x, offset.y)).rgb;
+    half3 col = mix(scene, scattered * 0.25h, 0.68h * mist);
+    half3 film = mix(half3(u.ambient.rgb), half3(0.71h, 0.79h, 0.89h), half(u.frost) * 0.31h);
+    col = mix(col, film, mist * 0.54h);
+    col += (body - 0.47h) * (0.045h + 0.10h * mist);
+    col += grain * (0.011h + 0.034h * mist);
+    col = mix(col, scene, trail * 0.48h);
+    col += half3(u.sunColor.rgb) * (0.09h * min(1.0h, rim) + half(clamp(trailSlope.x, -0.7f, 0.7f)) * 0.058h + 0.11h * trail * (1.0h - trail));
+    if (u.frost > 0.001f) {
+        col = mix(col, half3(0.79h, 0.90h, 1.0h), half(u.frost) * frostFactor);
     }
 
     // 贴在玻璃上的细小凝结珠，不跟随远处的风场平移。
-    if (u.wetness > 0.01) {
-        float2 cell = p * 58.0;
+    if (u.wetness > 0.01f) {
+        float2 cell = p * 58.0f;
         float2 id = floor(cell);
         float2 point = hash22(id);
-        float density = smoothstep(0.34, 0.71, drying) * (0.46 + u.rain * 0.52);
-        float2 q = (fract(cell) - (hash22(id + 4.7) * 0.72 + 0.14)) * 10.0;
-        float size = (0.34 + 0.86 * point.y * point.y) * sqrt(u.wetness);
-        float bead = (1.0 - trail) * (1.0 - smoothstep(size * 0.30, size + 0.31, length(q)));
-        float sheen = smoothstep(0.02, 0.65, q.y) + 0.52 * smoothstep(0.32, 0.71, -q.y);
-        col += (sheen * u.sunColor.rgb * 0.40 - col * 0.23) * bead * smoothstep(point.x, point.x + 0.06, density);
+        half density = smoothstep(0.34h, 0.71h, drying) * half(0.46f + u.rain * 0.52f);
+        float2 q = (fract(cell) - (hash22(id + 4.7f) * 0.72f + 0.14f)) * 10.0f;
+        half size = half((0.34f + 0.86f * point.y * point.y) * sqrt(u.wetness));
+        half bead = (1.0h - trail) * (1.0h - smoothstep(size * 0.30h, size + 0.31h, half(length(q))));
+        half sheen = smoothstep(0.02h, 0.65h, half(q.y)) + 0.52h * smoothstep(0.32h, 0.71h, half(-q.y));
+        col += (sheen * half3(u.sunColor.rgb) * 0.40h - col * 0.23h) * bead * smoothstep(half(point.x), half(point.x) + 0.06h, density);
     }
-    float2 v = uv - 0.5;
-    col *= 1.0 - 0.19 * dot(v, v);
-    float snowLight = u.snowfall * max(0.0, scene.b - scattered.b * 0.25);
-    col = softHighlightRolloff(col) + float3(0.84, 0.91, 1) * snowLight * 0.70;
-    return float4(saturate(col), 1.0 - 0.97 * wipe);
+    float2 v = uv - 0.5f;
+    col *= half(1.0f - 0.19f * dot(v, v));
+    half snowLight = half(u.snowfall) * max(0.0h, scene.b - scattered.b * 0.25h);
+    col = half3(softHighlightRolloff(float3(col))) + half3(0.84h, 0.91h, 1.0h) * snowLight * 0.70h;
+    half a = 1.0h - 0.97h * wipe;
+    return half4(saturate(col) * a, a);
 }
 
 struct BeadOut {

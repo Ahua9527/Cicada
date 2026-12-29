@@ -1,5 +1,7 @@
-import CicadaUI
+import AppKit
+@testable import CicadaUI
 import Metal
+import MetalKit
 import XCTest
 
 final class MetalAndHardwareTests: XCTestCase {
@@ -163,5 +165,173 @@ final class MetalAndHardwareTests: XCTestCase {
         XCTAssertGreaterThan(beijingNoon.dayFactor, 0.9)
         XCTAssertTrue(beijingMidnight.isDark)
         XCTAssertLessThan(beijingMidnight.dayFactor, 0.1)
+    }
+
+    func testTargetDrawableSizeAdaptsPerThemeAndCapsSoftThemes() {
+        // MBP 14" 2x (1512x982)
+        XCTAssertEqual(
+            MetalPrivacyShieldRenderer.targetDrawableSize(
+                forBoundsSize: CGSize(width: 1512, height: 982),
+                backingScaleFactor: 2,
+                theme: .sheerSilk
+            ),
+            CGSize(width: 1512, height: 982)
+        )
+        XCTAssertEqual(
+            MetalPrivacyShieldRenderer.targetDrawableSize(
+                forBoundsSize: CGSize(width: 1512, height: 982),
+                backingScaleFactor: 2,
+                theme: .rainFog
+            ),
+            CGSize(width: 1512, height: 982)
+        )
+        XCTAssertEqual(
+            MetalPrivacyShieldRenderer.targetDrawableSize(
+                forBoundsSize: CGSize(width: 1512, height: 982),
+                backingScaleFactor: 2,
+                theme: .flutedGlass
+            ),
+            CGSize(width: 3024, height: 1964)
+        )
+
+        // 5K Studio Display 2x (2560x1440)
+        XCTAssertEqual(
+            MetalPrivacyShieldRenderer.targetDrawableSize(
+                forBoundsSize: CGSize(width: 2560, height: 1440),
+                backingScaleFactor: 2,
+                theme: .sheerSilk
+            ),
+            CGSize(width: 2560, height: 1440)
+        )
+        XCTAssertEqual(
+            MetalPrivacyShieldRenderer.targetDrawableSize(
+                forBoundsSize: CGSize(width: 2560, height: 1440),
+                backingScaleFactor: 2,
+                theme: .flutedGlass
+            ),
+            CGSize(width: 5120, height: 2880)
+        )
+
+        // 6K Pro Display XDR 2x (3008x1692) -> capped to 2560x1440 for soft themes, native 6016x3384 for flutedGlass
+        XCTAssertEqual(
+            MetalPrivacyShieldRenderer.targetDrawableSize(
+                forBoundsSize: CGSize(width: 3008, height: 1692),
+                backingScaleFactor: 2,
+                theme: .sheerSilk
+            ),
+            CGSize(width: 2560, height: 1440)
+        )
+        XCTAssertEqual(
+            MetalPrivacyShieldRenderer.targetDrawableSize(
+                forBoundsSize: CGSize(width: 3008, height: 1692),
+                backingScaleFactor: 2,
+                theme: .flutedGlass
+            ),
+            CGSize(width: 6016, height: 3384)
+        )
+    }
+
+    func testMetalRendererLazyFogTexturesIdleComputeSkipAndOpenSlitEarlyOut() {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let renderer = MetalPrivacyShieldRenderer(device: device, pixelFormat: .bgra8Unorm)
+        else {
+            return
+        }
+
+        XCTAssertTrue(MetalPrivacyShieldRenderer.isWarmedUp(for: device, pixelFormat: .bgra8Unorm))
+        XCTAssertFalse(renderer.hasAllocatedFogTextures, "Default sheerSilk must not allocate 5MB fogTexA/B")
+        XCTAssertFalse(renderer.hasAllocatedRainStaticMap)
+
+        let w = 256
+        let h = 160
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            XCTFail("Failed to allocate test texture")
+            return
+        }
+
+        // 1. sheerSilk + flutedGlass 渲染不应分配雨窗纹理
+        renderer.activeTheme = .sheerSilk
+        renderer.environment = ShieldEnvironment(.day)
+        XCTAssertTrue(renderer.renderOffscreen(into: tex, dt: 1.0 / 30.0))
+        XCTAssertFalse(renderer.hasAllocatedFogTextures)
+        XCTAssertFalse(renderer.hasAllocatedRainStaticMap)
+
+        // 验证白纱拉开中央缝隙早退：中央低 alpha，两侧不透明
+        renderer.allowsDesktopReveal = true
+        renderer.peekFraction = 0.5
+        for _ in 0 ..< 15 {
+            XCTAssertTrue(renderer.renderOffscreen(into: tex, dt: 0.05))
+        }
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        tex.getBytes(&bytes, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        let centerIdx = ((h / 2) * w + (w / 2)) * 4
+        let edgeIdx = ((h / 2) * w + 8) * 4
+        XCTAssertLessThanOrEqual(bytes[centerIdx + 3], 15, "Open sheerSilk slit center must be nearly transparent")
+        XCTAssertGreaterThanOrEqual(bytes[edgeIdx + 3], 240, "SheerSilk curtain wing must remain opaque")
+        renderer.allowsDesktopReveal = false
+
+        renderer.activeTheme = .flutedGlass
+        XCTAssertTrue(renderer.renderOffscreen(into: tex, dt: 1.0 / 30.0))
+        XCTAssertFalse(renderer.hasAllocatedFogTextures)
+        XCTAssertEqual(renderer.preferredFPS, 1, "Static dry flutedGlass must drop to 1 FPS")
+
+        // 2. 切到 rainFog 按需分配，干燥稳态后跳过 fogStepKernel，擦拭时重新执行，切离即释放
+        renderer.activeTheme = .rainFog
+        renderer.environment = ShieldEnvironment(.day)
+        XCTAssertTrue(renderer.renderOffscreen(into: tex, dt: 1.0 / 30.0))
+        XCTAssertTrue(renderer.hasAllocatedFogTextures)
+        XCTAssertTrue(renderer.hasAllocatedRainStaticMap)
+
+        XCTAssertTrue(renderer.renderOffscreen(into: tex, dt: 1.0 / 30.0))
+        XCTAssertTrue(renderer.lastFrameSkippedFogCompute, "Settled dry rainFog must skip fogStepKernel")
+
+        renderer.allowsDesktopReveal = true
+        renderer.stampWipe(from: [0.3, 0.5], to: [0.6, 0.5])
+        XCTAssertTrue(renderer.renderOffscreen(into: tex, dt: 1.0 / 30.0))
+        XCTAssertFalse(renderer.lastFrameSkippedFogCompute, "Active wipe must dispatch fogStepKernel")
+
+        renderer.activeTheme = .sheerSilk
+        XCTAssertFalse(renderer.hasAllocatedFogTextures, "Switching away from rainFog must release fogTexA/B")
+        XCTAssertFalse(renderer.hasAllocatedRainStaticMap, "Switching away from rainFog must release rainStaticMap")
+    }
+
+    @MainActor
+    func testMetalRendererDrawPausesOccludedOrDisplayPausedMTKView() {
+        _ = NSApplication.shared
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let renderer = MetalPrivacyShieldRenderer(device: device, pixelFormat: .bgra8Unorm)
+        else {
+            return
+        }
+
+        let mtkView = MTKView(frame: NSRect(x: 0, y: 0, width: 320, height: 200), device: device)
+        let hiddenWindow = NSWindow(
+            contentRect: mtkView.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        hiddenWindow.isReleasedWhenClosed = false
+        hiddenWindow.contentView = mtkView
+        defer {
+            mtkView.isPaused = true
+            hiddenWindow.contentView = nil
+            hiddenWindow.close()
+        }
+
+        // 未显示（被遮挡/不可见）窗口调用 draw(in:) 必须立刻将 view.isPaused 置为 true，防止 CVDisplayLink 空转
+        mtkView.isPaused = false
+        renderer.draw(in: mtkView)
+        XCTAssertTrue(mtkView.isPaused, "Occluded window must pause MTKView instead of spinning CVDisplayLink")
+
+        // 无窗口但处于 isDisplayPaused 时同样立刻暂停
+        let standaloneView = MTKView(frame: NSRect(x: 0, y: 0, width: 320, height: 200), device: device)
+        standaloneView.isPaused = false
+        renderer.isDisplayPaused = true
+        renderer.draw(in: standaloneView)
+        XCTAssertTrue(standaloneView.isPaused, "Display-paused renderer must pause MTKView")
     }
 }

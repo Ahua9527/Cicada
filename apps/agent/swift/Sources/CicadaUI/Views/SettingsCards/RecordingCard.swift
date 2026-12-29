@@ -17,6 +17,7 @@ struct RecordingCard: View {
     @State private var authStatus: CameraAuthorizationStatus?
     @State private var isRequestingPermission = false
     @State private var cameras: [CameraOption] = []
+    @State private var cameraRefreshTask: Task<Void, Never>?
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -37,13 +38,23 @@ struct RecordingCard: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: permissionPhase)
-        .task {
-            refreshAuthorizationState()
+        .onAppear {
+            refreshAuthorizationStateAsync()
+        }
+        .onDisappear {
+            cameraRefreshTask?.cancel()
+            cameraRefreshTask = nil
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                refreshAuthorizationState()
+                refreshAuthorizationStateAsync()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: CameraDeviceNotifications.wasConnected)) { _ in
+            refreshAuthorizationStateAsync()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: CameraDeviceNotifications.wasDisconnected)) { _ in
+            refreshAuthorizationStateAsync()
         }
     }
 
@@ -110,16 +121,31 @@ struct RecordingCard: View {
     private func requestPermission() {
         guard let requestCameraPermission else { return }
         isRequestingPermission = true
+        let optionsBox = UncheckedSendableBox(value: cameraOptions)
         Task { @MainActor in
-            authStatus = await requestCameraPermission()
-            cameras = cameraOptions()
+            let nextStatus = await requestCameraPermission()
+            let nextCameras = await Task.detached(priority: .utility) {
+                optionsBox.value()
+            }.value
+            if authStatus != nextStatus { authStatus = nextStatus }
+            if cameras != nextCameras { cameras = nextCameras }
             isRequestingPermission = false
         }
     }
 
-    private func refreshAuthorizationState() {
-        authStatus = cameraAuthorizationStatus()
-        cameras = cameraOptions()
+    private func refreshAuthorizationStateAsync() {
+        cameraRefreshTask?.cancel()
+        let authBox = UncheckedSendableBox(value: cameraAuthorizationStatus)
+        let optionsBox = UncheckedSendableBox(value: cameraOptions)
+        cameraRefreshTask = Task { @MainActor in
+            let (nextStatus, nextCameras) = await Task.detached(priority: .utility) {
+                (authBox.value(), optionsBox.value())
+            }.value
+            guard !Task.isCancelled else { return }
+            if authStatus != nextStatus { authStatus = nextStatus }
+            if cameras != nextCameras { cameras = nextCameras }
+            cameraRefreshTask = nil
+        }
     }
 
     private var permissionPhase: PermissionPhase {

@@ -7,6 +7,17 @@ const SENSITIVE_QUERY_KEYS = new Set([
   'code',
 ]);
 
+export function sanitizePathname(pathname: string): string {
+  if (!pathname.startsWith('/relay/')) {
+    return pathname;
+  }
+
+  const nextSlash = pathname.indexOf('/', 7);
+  return nextSlash === -1
+    ? '/relay/[session]'
+    : `/relay/[session]${pathname.slice(nextSlash)}`;
+}
+
 export function sanitizeRequestUrl(rawUrl: string | URL): string {
   const url = new URL(rawUrl.toString());
   redactRelayPath(url);

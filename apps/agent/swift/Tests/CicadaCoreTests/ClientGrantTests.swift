@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import CicadaCore
 
@@ -146,5 +147,254 @@ final class ClientGrantTests: XCTestCase {
         XCTAssertTrue(active.contains(where: { $0.grantId == otherDevice.grant.grantId }))
         XCTAssertTrue(active.contains(where: { $0.grantId == secondModern.grant.grantId }))
         XCTAssertEqual(store.authorize(grantId: firstModern.grant.grantId, command: "ping").code, "grant_revoked")
+    }
+
+    func testCacheInvalidatesImmediatelyOnExternalStoreWritesAndDeletion() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-grant-ext-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let path = tempDir.appendingPathComponent("client-grants.json").path
+        let deviceId = "MAC_0123456789ABCDEF0123456789ABCDEF"
+
+        let readerStore = ClientGrantStore(path: path)
+        let writerStore = ClientGrantStore(path: path)
+
+        XCTAssertTrue(try readerStore.list().isEmpty)
+
+        // 外部进程（独立 store 实例）写入新授权后，readerStore 立即通过 stat 失效并命中
+        let created = try writerStore.create(
+            deviceId: deviceId,
+            name: "External CLI",
+            commands: ["ping", "status"],
+            ttlMs: 60_000
+        )
+        XCTAssertTrue(readerStore.authorize(grantId: created.grant.grantId, deviceId: deviceId, command: "status").allowed)
+        XCTAssertTrue(readerStore.authorizeToken(created.token, deviceId: deviceId, command: "status").allowed)
+
+        let signMsg = "POST\n/v1/local/command\n1735480000000\nnonce-1\ndeadbeef"
+        let sigB64 = ClientGrantStore.lanHMACSignature(tokenHash: created.grant.tokenHash, message: signMsg).base64EncodedString()
+        XCTAssertTrue(readerStore.authorizeHMAC(
+            grantId: created.grant.grantId,
+            deviceId: deviceId,
+            command: "status",
+            signingMessage: signMsg,
+            signatureBase64: sigB64
+        ).allowed)
+
+        // 外部吊销后立即生效（含 HMAC 路径）
+        _ = try writerStore.revoke(grantId: created.grant.grantId)
+        XCTAssertEqual(
+            readerStore.authorize(grantId: created.grant.grantId, deviceId: deviceId, command: "status").code,
+            "grant_revoked"
+        )
+        XCTAssertEqual(
+            readerStore.authorizeToken(created.token, deviceId: deviceId, command: "status").code,
+            "grant_revoked"
+        )
+        XCTAssertEqual(
+            readerStore.authorizeHMAC(
+                grantId: created.grant.grantId,
+                deviceId: deviceId,
+                command: "status",
+                signingMessage: signMsg,
+                signatureBase64: sigB64
+            ).code,
+            "grant_revoked"
+        )
+
+        // 文件被外部删除后缓存立刻清空
+        try FileManager.default.removeItem(atPath: path)
+        XCTAssertTrue(try readerStore.list().isEmpty)
+        XCTAssertEqual(
+            readerStore.authorize(grantId: created.grant.grantId, deviceId: deviceId, command: "status").code,
+            "invalid_token"
+        )
+    }
+
+    func testConcurrentAuthorizeHMACAndIndexedAuthScaleCleanly() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-grant-conc-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let path = tempDir.appendingPathComponent("client-grants.json").path
+        let deviceId = "MAC_0123456789ABCDEF0123456789ABCDEF"
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        let targetToken = "cicada_tk_concurrent_test_token_0123456789abcdef"
+        let targetHash = ClientGrantStore.hashToken(targetToken)
+        var grants: [ClientGrant] = (0 ..< 500).map { i in
+            ClientGrant(
+                grantId: "grant-bulk-\(i)",
+                deviceId: deviceId,
+                name: "Bulk \(i)",
+                tokenHash: ClientGrantStore.hashToken("cicada_tk_bulk_token_\(i)_0123456789abcdef"),
+                tokenPreview: "cicada_tk_bulk...cdef",
+                allowedCommands: ["ping", "status"],
+                expiresAt: nowMs + 600_000,
+                createdAt: nowMs - 1_000,
+                updatedAt: nowMs - 1_000
+            )
+        }
+        grants.append(ClientGrant(
+            grantId: "grant-target",
+            deviceId: deviceId,
+            name: "Target",
+            tokenHash: targetHash,
+            tokenPreview: ClientGrantStore.previewToken(targetToken),
+            allowedCommands: ["ping", "status"],
+            expiresAt: nowMs + 600_000,
+            createdAt: nowMs - 1_000,
+            updatedAt: nowMs - 1_000
+        ))
+        try JSONEncoder().encode(grants).write(to: URL(fileURLWithPath: path))
+
+        let store = ClientGrantStore(path: path)
+        let msg = "POST\n/v1/local/command\n1735480000000\nnonce-conc\n0123456789abcdef"
+        let goodSig = ClientGrantStore.lanHMACSignature(tokenHash: targetHash, message: msg).base64EncodedString()
+        let badSig = Data(repeating: 0xAB, count: 32).base64EncodedString()
+
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var failures: [String] = []
+        for t in 0 ..< 8 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                for i in 0 ..< 40 {
+                    let ok = store.authorizeHMAC(
+                        grantId: "grant-target",
+                        deviceId: deviceId,
+                        command: "status",
+                        signingMessage: msg,
+                        signatureBase64: goodSig
+                    )
+                    if !ok.allowed {
+                        lock.withLock { failures.append("t\(t)-i\(i)-hmac-ok") }
+                    }
+                    let bad = store.authorizeHMAC(
+                        grantId: "grant-target",
+                        deviceId: deviceId,
+                        command: "status",
+                        signingMessage: msg,
+                        signatureBase64: badSig
+                    )
+                    if bad.code != "invalid_signature" {
+                        lock.withLock { failures.append("t\(t)-i\(i)-hmac-bad") }
+                    }
+                    let tok = store.authorizeToken(targetToken, deviceId: deviceId, command: "ping")
+                    if !tok.allowed {
+                        lock.withLock { failures.append("t\(t)-i\(i)-token") }
+                    }
+                }
+                group.leave()
+            }
+        }
+        group.wait()
+        XCTAssertEqual(failures, [])
+    }
+
+    func testWritePrunesGrantsExpiredOrRevokedBeyondThirtyDaysOnly() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-grant-prune-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let path = tempDir.appendingPathComponent("client-grants.json").path
+        let deviceId = "MAC_0123456789ABCDEF0123456789ABCDEF"
+        let dayMs: Int64 = 24 * 60 * 60 * 1000
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+
+        let seedGrants = [
+            ClientGrant(
+                grantId: "grant-old-revoked",
+                deviceId: deviceId,
+                name: "Old Revoked",
+                tokenHash: "h1",
+                tokenPreview: "p1",
+                allowedCommands: ["ping"],
+                expiresAt: nowMs + 10 * dayMs,
+                revokedAt: nowMs - 31 * dayMs,
+                createdAt: nowMs - 40 * dayMs,
+                updatedAt: nowMs - 31 * dayMs
+            ),
+            ClientGrant(
+                grantId: "grant-recent-revoked",
+                deviceId: deviceId,
+                name: "Recent Revoked",
+                tokenHash: "h2",
+                tokenPreview: "p2",
+                allowedCommands: ["ping"],
+                expiresAt: nowMs + 10 * dayMs,
+                revokedAt: nowMs - 10 * dayMs,
+                createdAt: nowMs - 20 * dayMs,
+                updatedAt: nowMs - 10 * dayMs
+            ),
+            ClientGrant(
+                grantId: "grant-old-expired",
+                deviceId: deviceId,
+                name: "Old Expired",
+                tokenHash: "h3",
+                tokenPreview: "p3",
+                allowedCommands: ["ping"],
+                expiresAt: nowMs - 31 * dayMs,
+                revokedAt: nil,
+                createdAt: nowMs - 60 * dayMs,
+                updatedAt: nowMs - 60 * dayMs
+            ),
+            ClientGrant(
+                grantId: "grant-recent-expired",
+                deviceId: deviceId,
+                name: "Recent Expired",
+                tokenHash: "h4",
+                tokenPreview: "p4",
+                allowedCommands: ["ping"],
+                expiresAt: nowMs - 5 * dayMs,
+                revokedAt: nil,
+                createdAt: nowMs - 20 * dayMs,
+                updatedAt: nowMs - 20 * dayMs
+            ),
+            ClientGrant(
+                grantId: "grant-active",
+                deviceId: deviceId,
+                name: "Active",
+                tokenHash: "h5",
+                tokenPreview: "p5",
+                allowedCommands: ["ping"],
+                expiresAt: nowMs + 10 * dayMs,
+                revokedAt: nil,
+                createdAt: nowMs - 1 * dayMs,
+                updatedAt: nowMs - 1 * dayMs
+            ),
+        ]
+        try JSONEncoder().encode(seedGrants).write(to: URL(fileURLWithPath: path))
+
+        let store = ClientGrantStore(path: path)
+        let created = try store.create(
+            deviceId: deviceId,
+            name: "Fresh",
+            commands: ["ping"],
+            ttlMs: 7 * dayMs,
+            now: now
+        )
+
+        let remainingIds = Set(try store.list().map(\.grantId))
+        XCTAssertFalse(remainingIds.contains("grant-old-revoked"))
+        XCTAssertFalse(remainingIds.contains("grant-old-expired"))
+        XCTAssertTrue(remainingIds.contains("grant-recent-revoked"))
+        XCTAssertTrue(remainingIds.contains("grant-recent-expired"))
+        XCTAssertTrue(remainingIds.contains("grant-active"))
+        XCTAssertTrue(remainingIds.contains(created.grant.grantId))
+    }
+
+    func testHashTokenMatchesReferenceBase64URLSHA256() {
+        let samples = [
+            "cicada_tk_a",
+            "cicada_tk_0123456789abcdef0123456789abcdef",
+            "cicada_tk_with_special_chars_+/=xyz1234567890",
+        ]
+        for token in samples {
+            let expected = Data(SHA256.hash(data: Data(token.utf8)))
+                .base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            XCTAssertEqual(ClientGrantStore.hashToken(token), expected)
+        }
     }
 }

@@ -167,7 +167,10 @@ describe('public server error boundary', () => {
     );
     const controlRequest = new Request('https://relay.example.com/v1/control/command', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer cicada_tk_public_error_boundary',
+      },
       body: JSON.stringify({
         device_id: 'MAC_1234567890ABCDEF1234567890ABCDEF',
         command: 'ping',

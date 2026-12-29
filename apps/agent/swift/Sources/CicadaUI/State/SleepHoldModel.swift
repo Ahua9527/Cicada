@@ -63,36 +63,45 @@ final class SleepHoldModel: ObservableObject {
     /// - Returns: 是否成功拿到 sleephold 响应且 `ok == true`（用于轮询退避）。
     @discardableResult
     func refresh() async -> Bool {
-        serviceInstalled = isInstalledProvider()
-        guard serviceInstalled else {
+        let installedProviderBox = UncheckedSendableBox(value: isInstalledProvider)
+        let installed = await Task.detached(priority: .utility) {
+            installedProviderBox.value()
+        }.value
+
+        if serviceInstalled != installed {
+            serviceInstalled = installed
+        }
+        guard installed else {
             // 服务未安装时连 socket 必失败（ENOENT），直接给出可行动诊断，不做无谓连接。
-            isActive = false
-            serviceResponding = false
-            cells = []
-            diagnostic = Diagnostic(level: .warn, message: "唤醒服务尚未开启")
+            let nextDiag = Diagnostic(level: .warn, message: "唤醒服务尚未开启")
+            if isActive { isActive = false }
+            if serviceResponding { serviceResponding = false }
+            if !cells.isEmpty { cells = [] }
+            if diagnostic != nextDiag { diagnostic = nextDiag }
             return false
         }
         do {
             let resp = try await statusProvider()
             guard resp.ok else {
-                isActive = false
-                serviceResponding = false
-                cells = []
-                diagnostic = Diagnostic(
+                let nextDiag = Diagnostic(
                     level: .warn,
                     message: resp.error ?? resp.message ?? "读取唤醒状态未成功"
                 )
+                if isActive { isActive = false }
+                if serviceResponding { serviceResponding = false }
+                if !cells.isEmpty { cells = [] }
+                if diagnostic != nextDiag { diagnostic = nextDiag }
                 return false
             }
 
             let activeSessions = resp.activeSessions ?? 0
-            isActive = resp.status == .hold || activeSessions > 0
-            cells = [
+            let nextActive = resp.status == .hold || activeSessions > 0
+            let nextCells = [
                 SleepHoldCellData(
                     label: "服务状态",
-                    value: isActive ? "运行中" : "待命",
+                    value: nextActive ? "运行中" : "待命",
                     isMono: false,
-                    ok: isActive
+                    ok: nextActive
                 ),
                 SleepHoldCellData(
                     label: "休眠控制",
@@ -107,21 +116,24 @@ final class SleepHoldModel: ObservableObject {
                     ok: activeSessions > 0
                 ),
             ]
-            serviceResponding = true
-            diagnostic = nil
+            if isActive != nextActive { isActive = nextActive }
+            if cells != nextCells { cells = nextCells }
+            if !serviceResponding { serviceResponding = true }
+            if diagnostic != nil { diagnostic = nil }
             return true
         } catch {
-            isActive = false
-            serviceResponding = false
-            cells = []
             // 已安装但连不上：服务可能未运行。错误细节用 `description`（如
             // SleepHoldControlError.unavailable 的 errno 短句），不走
             // `localizedDescription`——NSError 桥接会产出
             // “CicadaSystem.SleepHoldControlError 错误0” 这类带内部类型名的文案。
-            diagnostic = Diagnostic(
+            let nextDiag = Diagnostic(
                 level: .warn,
                 message: "唤醒服务暂未响应: " + describe(error)
             )
+            if isActive { isActive = false }
+            if serviceResponding { serviceResponding = false }
+            if !cells.isEmpty { cells = [] }
+            if diagnostic != nextDiag { diagnostic = nextDiag }
             return false
         }
     }

@@ -3,8 +3,10 @@ import CicadaCore
 import CicadaRelayClient
 import CicadaUI
 import Combine
+import CoreLocation
 import Darwin
 import SwiftUI
+import WeatherKit
 import XCTest
 @testable import Sentry
 
@@ -1705,6 +1707,156 @@ final class SentryStabilityTests: XCTestCase {
             vm_size_t(n * MemoryLayout<thread_t>.stride)
         )
         return n
+    }
+
+    @MainActor
+    func testShieldWeatherRefreshDelayEnforcesFloorAndBackoff() {
+        let now = Date(timeIntervalSinceReferenceDate: 1_000_000)
+
+        // 临近过期强制保底 >= 30s，彻底杜绝 0.01s 死循环
+        XCTAssertEqual(ShieldWeatherController.refreshDelay(expiresAt: now.addingTimeInterval(0.01), now: now), 30, accuracy: 0.001)
+        XCTAssertEqual(ShieldWeatherController.refreshDelay(expiresAt: now.addingTimeInterval(0.5), now: now), 30, accuracy: 0.001)
+        XCTAssertEqual(ShieldWeatherController.refreshDelay(expiresAt: now.addingTimeInterval(15), now: now), 30, accuracy: 0.001)
+        XCTAssertEqual(ShieldWeatherController.refreshDelay(expiresAt: now.addingTimeInterval(65), now: now), 30, accuracy: 0.001)
+        XCTAssertEqual(ShieldWeatherController.refreshDelay(expiresAt: now.addingTimeInterval(59), now: now), 59, accuracy: 0.001)
+        XCTAssertEqual(ShieldWeatherController.refreshDelay(expiresAt: now.addingTimeInterval(1800), now: now), 1740, accuracy: 0.001)
+        XCTAssertEqual(ShieldWeatherController.refreshDelay(expiresAt: now.addingTimeInterval(3600), now: now), 1800, accuracy: 0.001)
+        XCTAssertEqual(ShieldWeatherController.refreshDelay(expiresAt: now.addingTimeInterval(-5), now: now), 120, accuracy: 0.001)
+        XCTAssertEqual(ShieldWeatherController.refreshDelay(expiresAt: nil, now: now), 120, accuracy: 0.001)
+
+        // 连续失败指数退避：60s → 120s → 300s → 900s（封顶）
+        let expectedBackoff: [TimeInterval] = [60, 120, 300, 900, 900]
+        for (index, expected) in expectedBackoff.enumerated() {
+            XCTAssertEqual(
+                ShieldWeatherController.refreshDelay(expiresAt: now.addingTimeInterval(1800), now: now, consecutiveFailures: index + 1),
+                expected,
+                accuracy: 0.001
+            )
+        }
+    }
+
+    func testShieldWeatherFallbackSkipsOfflineTimeoutAndPermissionErrors() {
+        XCTAssertFalse(ShieldWeatherController.shouldFallbackToCurrentOnly(after: URLError(.notConnectedToInternet)))
+        XCTAssertFalse(ShieldWeatherController.shouldFallbackToCurrentOnly(after: URLError(.timedOut)))
+        XCTAssertFalse(ShieldWeatherController.shouldFallbackToCurrentOnly(after: URLError(.cannotFindHost)))
+        XCTAssertFalse(ShieldWeatherController.shouldFallbackToCurrentOnly(after: WeatherError.permissionDenied))
+        XCTAssertFalse(ShieldWeatherController.shouldFallbackToCurrentOnly(after: CancellationError()))
+
+        let wrappedOffline = NSError(
+            domain: "WeatherKitTest",
+            code: 1,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSURLErrorDomain, code: URLError.notConnectedToInternet.rawValue)]
+        )
+        XCTAssertFalse(ShieldWeatherController.shouldFallbackToCurrentOnly(after: wrappedOffline))
+
+        let hourlyDataUnavailable = NSError(domain: "WeatherKitHourlyDataset", code: 42)
+        XCTAssertTrue(ShieldWeatherController.shouldFallbackToCurrentOnly(after: hourlyDataUnavailable))
+    }
+
+    @MainActor
+    func testShieldWeatherControllerBacksOffOfflineAndStopsPermanentlyOnPermissionDenied() async {
+        let model = PrivacyShieldModel()
+        model.engage(theme: .rainFog)
+
+        final class FetchTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var attempts = 0
+            var sleeps: [TimeInterval] = []
+            func nextAttempt() -> Int {
+                lock.withLock {
+                    attempts += 1
+                    return attempts
+                }
+            }
+            func recordSleep(_ s: TimeInterval) {
+                lock.withLock { sleeps.append(s) }
+            }
+            func snapshot() -> (Int, [TimeInterval]) {
+                lock.withLock { (attempts, sleeps) }
+            }
+        }
+
+        let tracker = FetchTracker()
+        let controller = ShieldWeatherController(
+            model: model,
+            weatherFetcher: { _, _ in
+                let attempt = tracker.nextAttempt()
+                if attempt <= 4 {
+                    throw URLError(.notConnectedToInternet)
+                }
+                throw WeatherError.permissionDenied
+            },
+            sleep: { seconds in
+                tracker.recordSleep(seconds)
+                await Task.yield()
+            }
+        )
+        defer { controller.stop() }
+
+        let location = CLLocation(latitude: 31.2, longitude: 121.5)
+        controller.startWeatherRefreshLoop(for: location, initialDelay: 0)
+
+        for _ in 0 ..< 50 where !controller.isPermissionDenied {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let (attempts, sleeps) = tracker.snapshot()
+        XCTAssertTrue(controller.isPermissionDenied, "permissionDenied must mark permanent stop")
+        XCTAssertEqual(attempts, 5)
+        XCTAssertEqual(sleeps, [60, 120, 300, 900], "Offline failures must follow 60 -> 120 -> 300 -> 900s backoff")
+        XCTAssertEqual(model.environment.status, "当前构建没有 WeatherKit 权限")
+
+        // 永久停机后再次触发不得再发请求
+        controller.startWeatherRefreshLoop(for: location, initialDelay: 0)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(tracker.snapshot().0, 5)
+    }
+
+    @MainActor
+    func testNotchBackgroundShapeEliminatesOffscreenMaskAndShadowWithoutPath() {
+        let shape = NotchBackgroundShape(cornerRadius: 32)
+        let path = shape.path(in: CGRect(x: 0, y: 0, width: 664, height: 160))
+        XCTAssertFalse(path.isEmpty)
+        XCTAssertEqual(path.boundingRect.width, 664, accuracy: 1)
+        XCTAssertEqual(path.boundingRect.height, 160, accuracy: 1)
+
+        let vm = NotchNotificationViewModel()
+        vm.showNotification(NotchNotificationPayload(level: .info, title: "Test", message: "Body", durationMs: 1000))
+        let host = NSHostingView(rootView: NotchNotificationWindowView(vm: vm))
+        host.frame = NSRect(x: 0, y: 0, width: 700, height: 200)
+        host.wantsLayer = true
+        let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.contentView = host
+        defer {
+            win.contentView = nil
+            win.close()
+        }
+        host.layoutSubtreeIfNeeded()
+
+        var maskedLayers = 0
+        var shadowsWithoutPath = 0
+        func walk(_ layer: CALayer?) {
+            guard let layer else { return }
+            if layer.mask != nil { maskedLayers += 1 }
+            if layer.shadowOpacity > 0 && layer.shadowPath == nil { shadowsWithoutPath += 1 }
+            for sub in layer.sublayers ?? [] { walk(sub) }
+        }
+        walk(host.layer)
+        XCTAssertEqual(maskedLayers, 0, "Notch shape must not allocate offscreen CALayer.mask")
+        XCTAssertEqual(shadowsWithoutPath, 0, "Notch shadow must not fall back to shadow-without-path")
+    }
+
+    @MainActor
+    func testNotchCoordinatorScreenParametersChangeDoesNotEagerlyCreateWindow() async {
+        let coordinator = NotchNotificationCoordinator()
+        coordinator.start()
+        defer { coordinator.stop() }
+
+        XCTAssertFalse(coordinator.hasWindowController)
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(coordinator.hasWindowController, "Screen parameter changes must not eagerly create a notch window")
     }
 }
 

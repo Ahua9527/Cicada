@@ -4,18 +4,62 @@ import CoreLocation
 import Security
 import WeatherKit
 
+private actor WeatherAttributionCache {
+    static let shared = WeatherAttributionCache()
+    private var cached: WeatherAttribution?
+
+    func attribution(from service: WeatherService) async throws -> WeatherAttribution {
+        if let cached {
+            return cached
+        }
+        let fetched = try await service.attribution
+        cached = fetched
+        return fetched
+    }
+}
+
 /// 一次授权动作只取一次位置。各块屏幕共享同一份天气，离开实况时立即停止。
 @MainActor
 final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManagerDelegate {
+    typealias WeatherFetcher = @Sendable (CLLocation, Date?) async throws -> ShieldWeather?
+    typealias SleepFunction = @Sendable (TimeInterval) async -> Void
+
+    static let minimumRefreshDelay: TimeInterval = 30
+    static let maximumRefreshDelay: TimeInterval = 1800
+    static let failureBackoffSchedule: [TimeInterval] = [60, 120, 300, 900]
+
     private weak var model: PrivacyShieldModel?
-    private var manager: CLLocationManager?
+    /// 复用单个 CLLocationManager 实例，避免反复创建一次性对象读取 authorizationStatus 建立多余 XPC。
+    private var locationManager: CLLocationManager?
+    private var isSessionActive = false
     private var requested = false
+    private(set) var isPermissionDenied = false
     private var timeout: Task<Void, Never>?
     private var refresh: Task<Void, Never>?
     private var lastLocation: CLLocation?
+    private let weatherFetcher: WeatherFetcher
+    private let sleep: SleepFunction
 
-    init(model: PrivacyShieldModel) {
+    private var sharedLocationManager: CLLocationManager {
+        if let locationManager {
+            return locationManager
+        }
+        let created = CLLocationManager()
+        created.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        locationManager = created
+        return created
+    }
+
+    init(
+        model: PrivacyShieldModel,
+        weatherFetcher: @escaping WeatherFetcher = ShieldWeatherController.fetch,
+        sleep: @escaping SleepFunction = { seconds in
+            try? await Task.sleep(for: .seconds(seconds))
+        }
+    ) {
         self.model = model
+        self.weatherFetcher = weatherFetcher
+        self.sleep = sleep
         super.init()
         if let task = SecTaskCreateFromSelf(nil) {
             model.supportsWeatherKit = SecTaskCopyValueForEntitlement(
@@ -27,13 +71,15 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
     }
 
     func stop() {
-        manager?.delegate = nil
-        manager?.stopUpdatingLocation()
-        manager = nil
+        locationManager?.delegate = nil
+        locationManager?.stopUpdatingLocation()
+        isSessionActive = false
         requested = false
         NotificationCenter.default.removeObserver(self)
         timeout?.cancel()
+        timeout = nil
         refresh?.cancel()
+        refresh = nil
     }
 
     private func unavailable(_ reason: String) {
@@ -49,18 +95,18 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
     /// 若用户已在引导页或系统设置中授予过定位权限，静默启动或恢复本地日照与天气定时刷新（绝不触发系统弹窗）。
     func beginIfAlreadyAuthorized() {
         guard let model else { return }
-        guard Self.isAuthorized(CLLocationManager().authorizationStatus) else {
+        guard Self.isAuthorized(sharedLocationManager.authorizationStatus) else {
             unavailable("定位未授权或服务已关闭")
             return
         }
         // 开幕帘或切换材质时，复用正在进行的定位与实况请求。
-        if manager != nil, model.environment.scene == .live { return }
+        if isSessionActive, model.environment.scene == .live { return }
         if model.environment.scene == .live,
            let location = lastLocation,
            let weather = model.environment.weather,
            Date() < weather.expires
         {
-            if refresh == nil || refresh?.isCancelled == true {
+            if !isPermissionDenied && (refresh == nil || refresh?.isCancelled == true) {
                 timeout?.cancel()
                 startWeatherRefreshLoop(for: location, initialDelay: Self.refreshDelay(for: weather))
             }
@@ -71,14 +117,14 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
 
     private func begin(allowWhenEngaged: Bool = false) {
         guard let model else { return }
-        let currentStatus = CLLocationManager().authorizationStatus
+        let manager = sharedLocationManager
+        let currentStatus = manager.authorizationStatus
         let isAuthorized = Self.isAuthorized(currentStatus)
         if model.isEngaged && !(allowWhenEngaged && isAuthorized) { return }
         if !NSApp.isActive && !isAuthorized { return }
         stop()
         model.environment = ShieldEnvironment(.live, status: isAuthorized ? "正在获取大致位置" : "等待定位许可")
-        let manager = CLLocationManager()
-        self.manager = manager
+        isSessionActive = true
         manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
         manager.delegate = self
         NotificationCenter.default.addObserver(
@@ -98,12 +144,12 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        guard manager === self.manager else { return }
+        guard isSessionActive, manager === locationManager else { return }
         requestIfReady()
     }
 
     @objc private func requestIfReady() {
-        guard let manager else { return }
+        guard isSessionActive, let manager = locationManager else { return }
         switch manager.authorizationStatus {
         case .authorizedAlways:
             guard !requested else { return }
@@ -120,12 +166,12 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        guard manager === self.manager else { return }
+        guard isSessionActive, manager === locationManager else { return }
         unavailable((error as? CLError)?.code == .denied ? "定位未授权" : "暂时无法定位")
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard manager === self.manager, let model else { return }
+        guard isSessionActive, manager === locationManager, let model else { return }
         timeout?.cancel()
         guard let fix = locations.last, (0...25_000).contains(fix.horizontalAccuracy),
               (-1200...30).contains(fix.timestamp.timeIntervalSinceNow),
@@ -139,7 +185,7 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         model.environment = ShieldEnvironment(latitude: latitude, longitude: longitude, status: "正在获取天气")
         // 预热没有拿到实况时，最多保留五分钟粗略位置。
         expireIfIdle(after: 300)
-        guard model.supportsWeatherKit else {
+        guard model.supportsWeatherKit, !isPermissionDenied else {
             model.environment.status = "当前构建没有 WeatherKit 权限"
             return
         }
@@ -158,19 +204,28 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         }
     }
 
-    private func startWeatherRefreshLoop(for location: CLLocation, initialDelay: TimeInterval) {
+    func startWeatherRefreshLoop(for location: CLLocation, initialDelay: TimeInterval) {
         refresh?.cancel()
+        guard !isPermissionDenied else {
+            model?.environment.status = "当前构建没有 WeatherKit 权限"
+            refresh = nil
+            return
+        }
+        let fetcher = weatherFetcher
+        let sleepFn = sleep
         refresh = Task { [weak self, weak model] in
             if initialDelay > 0 {
-                try? await Task.sleep(for: .seconds(initialDelay))
+                await sleepFn(initialDelay)
                 guard !Task.isCancelled, self != nil, model != nil else { return }
             }
             var lastRain: Date? = model?.environment.weather?.lastRain
+            var consecutiveFailures = 0
             repeat {
                 do {
-                    let sample = try await Self.fetch(for: location, previousRain: lastRain)
+                    let sample = try await fetcher(location, lastRain)
                     guard !Task.isCancelled, self != nil else { return }
                     if let sample {
+                        consecutiveFailures = 0
                         lastRain = sample.lastRain
                         model?.environment.weather = sample
                         model?.environment.status = ""
@@ -181,30 +236,88 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
                             return
                         }
                     } else {
+                        consecutiveFailures += 1
                         model?.environment.status = "天气数据无效或已过期"
                     }
+                } catch WeatherError.permissionDenied {
+                    guard !Task.isCancelled, let self else { return }
+                    self.isPermissionDenied = true
+                    model?.environment.status = "当前构建没有 WeatherKit 权限"
+                    self.refresh = nil
+                    return
                 } catch {
                     guard !Task.isCancelled, self != nil else { return }
+                    consecutiveFailures += 1
                     // 错误详情可能带有位置或服务请求信息，不输出。
                     model?.environment.status = "天气服务不可用或离线"
                 }
-                let wait = Self.refreshDelay(for: model?.environment.weather)
-                try? await Task.sleep(for: .seconds(wait))
+                let wait = Self.refreshDelay(
+                    for: model?.environment.weather,
+                    consecutiveFailures: consecutiveFailures
+                )
+                await sleepFn(wait)
             } while !Task.isCancelled && self != nil && model != nil
         }
     }
 
-    // 过期前先更新；若服务仍返回同一份观测，等它到期再取，避免循环请求。
-    private static func refreshDelay(for weather: ShieldWeather?) -> TimeInterval {
-        guard let remaining = weather?.expires.timeIntervalSinceNow, remaining > 0 else { return 120 }
-        return remaining > 60 ? min(1800, remaining - 60) : remaining
+    nonisolated static func failureBackoffDelay(consecutiveFailures: Int) -> TimeInterval {
+        let index = min(max(0, consecutiveFailures - 1), failureBackoffSchedule.count - 1)
+        return failureBackoffSchedule[index]
     }
 
-    private static func fetch(for location: CLLocation, previousRain: Date?) async throws -> ShieldWeather? {
+    /// 过期前先更新，并强制保底 >= 30s 防止临近过期空转；失败时按 60s → 120s → 300s → 900s 指数退避。
+    nonisolated static func refreshDelay(
+        for weather: ShieldWeather?,
+        now: Date = Date(),
+        consecutiveFailures: Int = 0
+    ) -> TimeInterval {
+        refreshDelay(expiresAt: weather?.expires, now: now, consecutiveFailures: consecutiveFailures)
+    }
+
+    nonisolated static func refreshDelay(
+        expiresAt: Date?,
+        now: Date = Date(),
+        consecutiveFailures: Int = 0
+    ) -> TimeInterval {
+        if consecutiveFailures > 0 {
+            return failureBackoffDelay(consecutiveFailures: consecutiveFailures)
+        }
+        guard let expiresAt else { return 120 }
+        let remaining = expiresAt.timeIntervalSince(now)
+        guard remaining > 0 else { return 120 }
+        let raw = remaining > 60 ? min(maximumRefreshDelay, remaining - 60) : remaining
+        return max(minimumRefreshDelay, raw)
+    }
+
+    /// 仅在非网络/离线/超时/取消/权限拒绝的逐小时查询异常时回退单独请求 `.current`，避免离线双倍请求放大。
+    nonisolated static func shouldFallbackToCurrentOnly(after error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let weatherError = error as? WeatherError, weatherError == .permissionDenied {
+            return false
+        }
+        if error is URLError { return false }
+
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 6 {
+            let domain = nsError.domain
+            if domain == NSURLErrorDomain
+                || domain == (kCFErrorDomainCFNetwork as String)
+                || domain == NSPOSIXErrorDomain
+            {
+                return false
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return true
+    }
+
+    nonisolated private static func fetch(for location: CLLocation, previousRain: Date?) async throws -> ShieldWeather? {
         let service = WeatherService.shared
         let now = Date()
         let start = now.addingTimeInterval(-6 * 3600)
-        async let attribution = service.attribution
+        async let attribution = WeatherAttributionCache.shared.attribution(from: service)
         let current: CurrentWeather
         let past: [HourWeather]
         do {
@@ -214,10 +327,11 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
             current = conditions
             // 只用已经结束的整小时，不能把预报或降雨概率当作历史。
             past = hours.filter { $0.date >= start && $0.date.addingTimeInterval(3600) <= now }
-        } catch WeatherError.permissionDenied {
-            throw WeatherError.permissionDenied
         } catch {
-            // 历史降雨只用于模拟窗上残留水珠，缺失时单独请求实况。
+            guard shouldFallbackToCurrentOnly(after: error) else {
+                throw error
+            }
+            // 历史降雨只用于模拟窗上残留水珠，仅在逐小时数据集缺失时单独请求实况。
             try Task.checkCancellation()
             current = try await service.weather(for: location, including: .current)
             past = []

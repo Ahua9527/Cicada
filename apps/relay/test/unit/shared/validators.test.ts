@@ -94,6 +94,45 @@ describe('shared validators', () => {
       validator.clear();
       expect(validator.isNonceUsed('three')).toBe(false);
     });
+
+    it('enforces maxEntries cap with FIFO eviction while rejecting replays of recent nonces', () => {
+      const validator = new NonceValidator(60_000, 5);
+
+      for (let i = 0; i < 20; i++) {
+        expect(validator.validate(`nonce-${i}`, 10_000)).toBe(true);
+      }
+
+      // Most recent 5 nonces remain tracked and must reject replays.
+      for (let i = 15; i < 20; i++) {
+        expect(validator.isNonceUsed(`nonce-${i}`)).toBe(true);
+        expect(validator.validate(`nonce-${i}`, 10_000)).toBe(false);
+      }
+
+      // Oldest nonces were evicted so memory stays strictly bounded at maxEntries=5.
+      expect(validator.isNonceUsed('nonce-0')).toBe(false);
+      expect(validator.isNonceUsed('nonce-14')).toBe(false);
+
+      // Refreshing an existing nonce via markNonceUsed must not evict other active nonces.
+      validator.markNonceUsed('nonce-19');
+      expect(validator.isNonceUsed('nonce-15')).toBe(true);
+    });
+
+    it('reclaims expired entries periodically during validate() without manual cleanup calls', () => {
+      const dateNowSpy = jest.spyOn(Date, 'now').mockReturnValue(10_000);
+      const validator = new NonceValidator(1_000, 100);
+
+      for (let i = 0; i < 20; i++) {
+        expect(validator.validate(`old-${i}`, 10_000)).toBe(true);
+      }
+
+      // Advance past expiry + cleanup interval; validate() runs bounded cleanup automatically.
+      dateNowSpy.mockReturnValue(12_001);
+      expect(validator.validate('fresh-1', 12_001)).toBe(true);
+
+      const retained = (validator as unknown as { usedNonces: Map<string, number> }).usedNonces;
+      expect(retained.size).toBe(1);
+      expect(validator.isNonceUsed('fresh-1')).toBe(true);
+    });
   });
 
   describe('SessionValidator', () => {

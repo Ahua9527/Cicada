@@ -5,18 +5,86 @@ import Foundation
 
 final class NativeLockController: NativeLockControlling {
     private typealias SACLockScreenImmediateFn = @convention(c) () -> Void
+    static let screenLockedNotification = Notification.Name("com.apple.screenIsLocked")
+    static let defaultConfirmTimeout: TimeInterval = 1.0
+    private static let fallbackPollIntervalsMs: [Int] = [5, 10, 20]
 
-    var isScreenLocked: Bool? { MacSession.isScreenLocked }
+    /// `login.framework` 位于系统 dyld 共享缓存中，进程内仅解析一次函数符号避免重复 `dlopen`/`dlsym`/`dlclose`。
+    private static let sacLockScreenImmediate: SACLockScreenImmediateFn? = {
+        let path = "/System/Library/PrivateFrameworks/login.framework/Versions/A/login"
+        guard let handle = dlopen(path, RTLD_LAZY) else { return nil }
+        guard let sym = dlsym(handle, "SACLockScreenImmediate") else {
+            dlclose(handle)
+            return nil
+        }
+        return unsafeBitCast(sym, to: SACLockScreenImmediateFn.self)
+    }()
+
+    private let isScreenLockedProvider: () -> Bool?
+    private let triggerLockHandler: (() -> Result<Void, NativeCommandError>)?
+    private let notificationCenter: NotificationCenter
+    private let notificationName: Notification.Name
+    private let confirmTimeout: TimeInterval
+
+    init(
+        isScreenLockedProvider: @escaping () -> Bool? = { MacSession.isScreenLocked },
+        triggerLockHandler: (() -> Result<Void, NativeCommandError>)? = nil,
+        notificationCenter: NotificationCenter = DistributedNotificationCenter.default(),
+        notificationName: Notification.Name = NativeLockController.screenLockedNotification,
+        confirmTimeout: TimeInterval = NativeLockController.defaultConfirmTimeout
+    ) {
+        self.isScreenLockedProvider = isScreenLockedProvider
+        self.triggerLockHandler = triggerLockHandler
+        self.notificationCenter = notificationCenter
+        self.notificationName = notificationName
+        self.confirmTimeout = confirmTimeout
+    }
+
+    var isScreenLocked: Bool? { isScreenLockedProvider() }
 
     func lockScreen() -> Result<Void, NativeCommandError> {
         if isScreenLocked == true { return .success(()) }
-        if case let .failure(error) = requestLock() { return .failure(error) }
-        // 发出快捷键或调用系统接口并不表示登录窗口已经接管。调用方在后台等待确认。
-        for _ in 0..<25 {
-            if isScreenLocked == true { return .success(()) }
-            Thread.sleep(forTimeInterval: 0.04)
+
+        // 先订阅系统锁屏通知再触发锁屏，避免竞态丢事件，同时保留渐进式短轮询兜底。
+        let semaphore = DispatchSemaphore(value: 0)
+        let observer = notificationCenter.addObserver(
+            forName: notificationName,
+            object: nil,
+            queue: nil
+        ) { _ in
+            semaphore.signal()
         }
-        return .failure(.message("未能确认 Mac 已锁屏，请重试"))
+        defer {
+            notificationCenter.removeObserver(observer)
+        }
+
+        let triggerResult = triggerLockHandler?() ?? requestLock()
+        if case let .failure(error) = triggerResult { return .failure(error) }
+        if isScreenLocked == true { return .success(()) }
+
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds
+            &+ UInt64(max(confirmTimeout, 0) * 1_000_000_000)
+        var backoffIndex = 0
+
+        while true {
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            if nowNanos >= deadlineNanos {
+                break
+            }
+            let remainingNanos = deadlineNanos - nowNanos
+            let sliceMs = Self.fallbackPollIntervalsMs[min(backoffIndex, Self.fallbackPollIntervalsMs.count - 1)]
+            let waitNanos = min(remainingNanos, UInt64(sliceMs) * 1_000_000)
+            _ = semaphore.wait(timeout: DispatchTime(uptimeNanoseconds: nowNanos &+ waitNanos))
+
+            if isScreenLocked == true { return .success(()) }
+            if backoffIndex + 1 < Self.fallbackPollIntervalsMs.count {
+                backoffIndex += 1
+            }
+        }
+
+        return isScreenLocked == true
+            ? .success(())
+            : .failure(.message("未能确认 Mac 已锁屏，请重试"))
     }
 
     private func requestLock() -> Result<Void, NativeCommandError> {
@@ -48,11 +116,7 @@ final class NativeLockController: NativeLockControlling {
     }
 
     private func invokeSACLockScreenImmediate() -> Bool {
-        let path = "/System/Library/PrivateFrameworks/login.framework/Versions/A/login"
-        guard let handle = dlopen(path, RTLD_LAZY) else { return false }
-        defer { dlclose(handle) }
-        guard let sym = dlsym(handle, "SACLockScreenImmediate") else { return false }
-        let fn = unsafeBitCast(sym, to: SACLockScreenImmediateFn.self)
+        guard let fn = Self.sacLockScreenImmediate else { return false }
         fn()
         return true
     }

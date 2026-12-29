@@ -253,7 +253,10 @@ public final class PrivacyShieldModel: ObservableObject {
 
     // 擦雾雨窗参数
     @Published public var rainClimate: RainClimate = .rain
-    @Published public private(set) var wipePoints: [FogWipePoint] = []
+    /// 保留只读数组以兼容既有调用与单测；不再直接 `@Published`，避免擦雾拖动每 26px 触发全屏 SwiftUI 重建。
+    public private(set) var wipePoints: [FogWipePoint] = []
+    /// 仅在 `empty ↔ non-empty` 状态翻转时发布变更，消除擦雾期间多屏 SwiftUI 重绘风暴。
+    @Published public private(set) var hasActiveWipes: Bool = false
 
     /// 最近一次解锁失败提示与连续失败次数（达上限后自动升级系统锁屏防试探）。
     @Published public var authErrorMessage: String?
@@ -285,6 +288,7 @@ public final class PrivacyShieldModel: ObservableObject {
     public var onEscalateToSystemLock: (() -> Void)?
 
     private var healTask: Task<Void, Never>?
+    private var healDeadlineUptimeNs: UInt64 = 0
     private var unlockID: UUID?
     private let autoHealNanoseconds: UInt64
 
@@ -318,7 +322,11 @@ public final class PrivacyShieldModel: ObservableObject {
         }
         healTask?.cancel()
         healTask = nil
+        healDeadlineUptimeNs = 0
         wipePoints = []
+        if hasActiveWipes {
+            hasActiveWipes = false
+        }
         isThemeHubOpen = false
         authErrorMessage = nil
         failedUnlockAttempts = 0
@@ -412,6 +420,9 @@ public final class PrivacyShieldModel: ObservableObject {
             wipePoints.removeFirst(wipePoints.count - 27)
         }
         wipePoints.append(FogWipePoint(x: clampedX, y: clampedY, radius: radius))
+        if !hasActiveWipes {
+            hasActiveWipes = true
+        }
         scheduleAutoRecondense()
     }
 
@@ -419,16 +430,34 @@ public final class PrivacyShieldModel: ObservableObject {
     public func clearWipes() {
         healTask?.cancel()
         healTask = nil
+        healDeadlineUptimeNs = 0
         wipePoints = []
+        if hasActiveWipes {
+            hasActiveWipes = false
+        }
     }
 
     private func scheduleAutoRecondense() {
-        healTask?.cancel()
-        let delay = autoHealNanoseconds
+        let now = DispatchTime.now().uptimeNanoseconds
+        let (deadline, overflow) = now.addingReportingOverflow(autoHealNanoseconds)
+        healDeadlineUptimeNs = overflow ? .max : deadline
+        guard healTask == nil else { return }
         healTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: delay)
-            guard !Task.isCancelled else { return }
-            self?.wipePoints = []
+            while let self, !Task.isCancelled {
+                let current = DispatchTime.now().uptimeNanoseconds
+                let target = self.healDeadlineUptimeNs
+                if current >= target {
+                    self.wipePoints = []
+                    if self.hasActiveWipes {
+                        self.hasActiveWipes = false
+                    }
+                    self.healDeadlineUptimeNs = 0
+                    self.healTask = nil
+                    return
+                }
+                let remaining = target - current
+                try? await Task.sleep(nanoseconds: remaining)
+            }
         }
     }
 }
