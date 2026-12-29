@@ -136,9 +136,17 @@ public protocol HTTPPerforming: Sendable {
 }
 
 public final class URLSessionHTTPPerformer: HTTPPerforming, @unchecked Sendable {
+    public static let defaultSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 24
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
     private let session: URLSession
 
-    public init(session: URLSession = .shared) {
+    public init(session: URLSession = URLSessionHTTPPerformer.defaultSession) {
         self.session = session
     }
 
@@ -291,7 +299,7 @@ public struct HTTPControlTransport: ControlTransporting {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        let bodyHashHex = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+        let bodyHashHex = FastHex.lowercaseHex(SHA256.hash(data: body))
         let signingMessage = "POST\n\(path)\n\(timestampMs)\n\(nonce)\n\(bodyHashHex)"
 
         let ikm = SymmetricKey(data: Data(tokenHash.utf8))
@@ -391,8 +399,16 @@ public final class CicadaControlClient: @unchecked Sendable {
         var failoverExhausted = false
         // 主动取消的旧查询不应引发通道切换或将设备标记为离线。
         if shouldAttemptFailover && !Task.isCancelled {
-            routeSelector.invalidateStickyRoute(deviceId: device.deviceId)
-            if let fallbackRoute = await routeSelector.selectRoute(for: device, forceReprobe: true),
+            routeSelector.recordRouteFailure(
+                deviceId: device.deviceId,
+                channel: route.channel,
+                endpoint: route.endpoint
+            )
+            if let fallbackRoute = await routeSelector.selectRoute(
+                for: device,
+                forceReprobe: true,
+                excluding: [route.channel]
+            ),
                !Task.isCancelled,
                fallbackRoute.endpoint != route.endpoint || fallbackRoute.channel != route.channel,
                let fallbackTransport = transports[fallbackRoute.channel]

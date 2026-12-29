@@ -16,11 +16,14 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
         case failed(String)
     }
 
+    private static let txtKeys = ["device_id", "name", "fp", "v", "auth", "port", "host"]
+
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.cicada.ios.bonjour.browser")
     private let pairingManager: PairingManager
     private var browser: NWBrowser?
     private var state: BrowseState = .idle
+    private var lastEmittedDevices: [BonjourDiscoveredDevice]?
     private var onDevicesChanged: (@Sendable ([BonjourDiscoveredDevice]) -> Void)?
     private var onStateChanged: (@Sendable (BrowseState) -> Void)?
 
@@ -103,6 +106,7 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
         lock.withLock {
             browser = newBrowser
             state = .scanning
+            lastEmittedDevices = nil
         }
         onStateChanged?(.scanning)
         newBrowser.start(queue: queue)
@@ -127,11 +131,12 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
     }
 
     private func handleBrowseResults(_ results: Set<NWBrowser.Result>) {
-        var activeDeviceIds = Set<String>()
+        var discoveredBatch: [BonjourDiscoveredDevice] = []
+        discoveredBatch.reserveCapacity(results.count)
         for result in results {
             guard case let .bonjour(txtRecord) = result.metadata else { continue }
-            var dict: [String: String] = [:]
-            for key in ["device_id", "name", "fp", "v", "auth", "port", "host"] {
+            var dict: [String: String] = Dictionary(minimumCapacity: Self.txtKeys.count)
+            for key in Self.txtKeys {
                 if let entry = txtRecord.getEntry(for: key), case let .string(val) = entry {
                     dict[key] = val
                 }
@@ -157,14 +162,50 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
             else {
                 continue
             }
-            activeDeviceIds.insert(discovered.deviceId)
-            pairingManager.recordDiscoveredDevice(discovered)
+            discoveredBatch.append(discovered)
         }
-        // 移除已下线或停止广播的幽灵设备，保持附近电脑列表与真实局域网一致。
-        for existing in pairingManager.discoveredDevices where !activeDeviceIds.contains(existing.deviceId) {
-            pairingManager.removeDiscoveredDevice(deviceId: existing.deviceId)
+        applyDiscoveredDevices(discoveredBatch)
+    }
+
+    /// 原子同步批量发现结果，仅当排序后快照与上次通知不同时才触发 `onDevicesChanged`。
+    @discardableResult
+    func applyDiscoveredDevices(_ devices: [BonjourDiscoveredDevice]) -> Bool {
+        let (_, snapshot) = pairingManager.replaceDiscoveredDevices(devices)
+        let shouldEmit: Bool = lock.withLock {
+            if let last = lastEmittedDevices, last == snapshot {
+                return false
+            }
+            lastEmittedDevices = snapshot
+            return true
         }
-        onDevicesChanged?(pairingManager.discoveredDevices)
+        if shouldEmit {
+            onDevicesChanged?(snapshot)
+        }
+        return shouldEmit
+    }
+
+    /// 零分配 ASCII 校验：`^MAC_[A-Fa-f0-9]{32}$`。
+    @inline(__always)
+    static func isValidMacDeviceId(_ deviceId: String) -> Bool {
+        let utf8 = deviceId.utf8
+        guard utf8.count == 36 else { return false }
+        var iterator = utf8.makeIterator()
+        guard iterator.next() == 0x4D, // 'M'
+              iterator.next() == 0x41, // 'A'
+              iterator.next() == 0x43, // 'C'
+              iterator.next() == 0x5F  // '_'
+        else {
+            return false
+        }
+        while let byte = iterator.next() {
+            let isHex = (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x46)
+                || (byte >= 0x61 && byte <= 0x66)
+            if !isHex {
+                return false
+            }
+        }
+        return true
     }
 
     /// 纯解析函数：验证发现 TXT 记录必须包含合法 `device_id`、`fp` 及 `auth=required`。
@@ -174,13 +215,26 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
     ) -> BonjourDiscoveredDevice? {
         guard txt["auth"] == "required",
               let deviceId = txt["device_id"],
-              deviceId.range(of: #"^MAC_[A-Fa-f0-9]{32}$"#, options: .regularExpression) != nil,
-              let fp = txt["fp"], fp.count >= 8
+              Self.isValidMacDeviceId(deviceId),
+              let fp = txt["fp"], fp.utf8.count >= 8, fp.count >= 8
         else {
             return nil
         }
-        let name = (txt["name"]?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Mac"
-        let version = Int(txt["v"] ?? "2") ?? 2
+        let name: String
+        if let rawName = txt["name"], !rawName.isEmpty {
+            let utf8 = rawName.utf8
+            if let first = utf8.first, let last = utf8.last,
+               first > 0x20 && first < 0x7F && last > 0x20 && last < 0x7F
+            {
+                name = rawName
+            } else {
+                let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                name = trimmed.isEmpty ? "Mac" : trimmed
+            }
+        } else {
+            name = "Mac"
+        }
+        let version = txt["v"].flatMap(Int.init) ?? 2
         return BonjourDiscoveredDevice(
             deviceId: deviceId,
             displayName: name,
@@ -191,22 +245,28 @@ public final class BonjourDeviceBrowser: @unchecked Sendable {
     }
 
     static func sanitizeMDNSLabel(_ raw: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-"))
-        var result = ""
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(raw.utf8.count)
         var previousDash = false
-        for scalar in raw.unicodeScalars {
-            if allowed.contains(scalar), scalar.isASCII {
-                result.unicodeScalars.append(scalar)
-                previousDash = (scalar == "-")
-            } else if scalar == " " || scalar == "_" {
-                if !result.isEmpty && !previousDash {
-                    result.append("-")
+        for scalar in raw.unicodeScalars where scalar.isASCII {
+            let v = UInt8(scalar.value)
+            let isAlnum = (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+            if isAlnum || v == 0x2D { // '-'
+                bytes.append(v)
+                previousDash = (v == 0x2D)
+            } else if v == 0x20 || v == 0x5F { // ' ' or '_'
+                if !bytes.isEmpty && !previousDash {
+                    bytes.append(0x2D)
                     previousDash = true
                 }
             }
         }
-        let trimmed = result.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return trimmed.isEmpty ? "cicada-mac" : trimmed
+        var start = 0
+        while start < bytes.count && bytes[start] == 0x2D { start += 1 }
+        var end = bytes.count
+        while end > start && bytes[end - 1] == 0x2D { end -= 1 }
+        guard start < end else { return "cicada-mac" }
+        return String(decoding: bytes[start..<end], as: UTF8.self)
     }
 
     static func makeEndpointURL(host rawHost: String, port: Int) -> URL? {
