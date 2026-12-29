@@ -127,7 +127,7 @@ public struct PairingPassPayload: Equatable, Sendable {
             uniquingKeysWith: { _, last in last }
         )
         guard let deviceId = items["device"],
-              deviceId.range(of: #"^MAC_[A-Fa-f0-9]{32}$"#, options: .regularExpression) != nil,
+              BonjourDeviceBrowser.isValidMacDeviceId(deviceId),
               let fp = items["fp"], fp.count >= 8,
               let code = items["code"], code.count >= 6
         else {
@@ -216,6 +216,7 @@ public final class PairingManager: @unchecked Sendable {
     private let directory: DeviceDirectory
     private let authorizationStore: AuthorizationStore
     private var discovered: [String: BonjourDiscoveredDevice] = [:]
+    private var sortedDiscoveredCache: [BonjourDiscoveredDevice]?
 
     public init(directory: DeviceDirectory, authorizationStore: AuthorizationStore) {
         self.directory = directory
@@ -225,20 +226,66 @@ public final class PairingManager: @unchecked Sendable {
     /// 记录 Bonjour 发现的局域网设备：绝不创建授权，也不会自动加入可控制设备列表。
     public func recordDiscoveredDevice(_ device: BonjourDiscoveredDevice) {
         lock.lock()
-        discovered[device.deviceId] = device
+        if discovered[device.deviceId] != device {
+            discovered[device.deviceId] = device
+            sortedDiscoveredCache = nil
+        }
         lock.unlock()
     }
 
     public func removeDiscoveredDevice(deviceId: String) {
         lock.lock()
-        discovered.removeValue(forKey: deviceId)
+        if discovered.removeValue(forKey: deviceId) != nil {
+            sortedDiscoveredCache = nil
+        }
         lock.unlock()
+    }
+
+    /// 单次加锁原子替换局域网发现列表；若内容未变则免重排并直接返回缓存快照。
+    @discardableResult
+    public func replaceDiscoveredDevices(
+        _ devices: [BonjourDiscoveredDevice]
+    ) -> (changed: Bool, devices: [BonjourDiscoveredDevice]) {
+        var nextMap: [String: BonjourDiscoveredDevice] = Dictionary(minimumCapacity: devices.count)
+        for device in devices {
+            nextMap[device.deviceId] = device
+        }
+        return lock.withLock {
+            if discovered == nextMap {
+                if let cached = sortedDiscoveredCache {
+                    return (false, cached)
+                }
+                let sorted = Self.sortDiscovered(discovered.values)
+                sortedDiscoveredCache = sorted
+                return (false, sorted)
+            }
+            discovered = nextMap
+            let sorted = Self.sortDiscovered(nextMap.values)
+            sortedDiscoveredCache = sorted
+            return (true, sorted)
+        }
     }
 
     public var discoveredDevices: [BonjourDiscoveredDevice] {
         lock.lock()
         defer { lock.unlock() }
-        return Array(discovered.values).sorted { $0.displayName < $1.displayName }
+        if let cached = sortedDiscoveredCache {
+            return cached
+        }
+        let sorted = Self.sortDiscovered(discovered.values)
+        sortedDiscoveredCache = sorted
+        return sorted
+    }
+
+    private static func sortDiscovered(
+        _ values: Dictionary<String, BonjourDiscoveredDevice>.Values
+    ) -> [BonjourDiscoveredDevice] {
+        values.sorted { lhs, rhs in
+            if lhs.displayName != rhs.displayName {
+                return lhs.displayName < rhs.displayName
+            }
+            return lhs.deviceId < rhs.deviceId
+        }
     }
 
     public func isAuthorized(deviceId: String) -> Bool {
@@ -306,8 +353,7 @@ public final class PairingManager: @unchecked Sendable {
                 sentryArmed: existing?.sentryArmed ?? false,
                 lastSeenAt: Date()
             )
-            directory.upsert(record)
-            directory.select(deviceId: record.deviceId)
+            directory.upsertAndSelect(record)
             return .success(record)
         }
     }
@@ -337,19 +383,22 @@ public struct LocalHTTPPairingClient: Sendable {
     private let clientName: String
     private let maxPollAttempts: Int
     private let pollIntervalNanoseconds: UInt64
+    private let longPollWaitMs: Int
 
     public init(
         http: any HTTPPerforming = URLSessionHTTPPerformer(),
         clientId: String = LocalHTTPPairingClient.persistentClientId(),
         clientName: String = "iPhone",
         maxPollAttempts: Int = 90,
-        pollIntervalNanoseconds: UInt64 = 1_000_000_000
+        pollIntervalNanoseconds: UInt64 = 1_000_000_000,
+        longPollWaitMs: Int = 15_000
     ) {
         self.http = http
         self.clientId = clientId
         self.clientName = clientName
         self.maxPollAttempts = max(1, maxPollAttempts)
         self.pollIntervalNanoseconds = pollIntervalNanoseconds
+        self.longPollWaitMs = max(0, longPollWaitMs)
     }
 
     public func confirm(pass: PairingPassPayload, fallbackEndpoint: URL? = nil) async -> Result<DeviceAuthorizationGrant, PairingError> {
@@ -411,25 +460,51 @@ public struct LocalHTTPPairingClient: Sendable {
         let effectivePairingCode = normalizedCode.isEmpty ? pass.pairingCode : normalizedCode
         var consecutiveNetworkErrors = 0
 
+        let pollTimeout: TimeInterval = longPollWaitMs > 0
+            ? max(20.0, Double(longPollWaitMs) / 1000.0 + 5.0)
+            : 5.0
+        let overallDeadline: Date? = pollIntervalNanoseconds > 0
+            ? Date().addingTimeInterval(
+                max(
+                    Double(maxPollAttempts) * (Double(pollIntervalNanoseconds) / 1_000_000_000.0),
+                    pollTimeout
+                )
+            )
+            : nil
+
         // Poll Mac local confirmation until approved, rejected, or timed out.
+        // 支持 `wait_ms` 长轮询（新版 Mac 即刻唤醒），同时完全兼容旧版 Mac 立即返回 `202 pending` 的退避轮询。
         for attempt in 0 ..< maxPollAttempts {
             if Task.isCancelled {
                 return .failure(.confirmationRejected)
             }
+            if let overallDeadline, attempt > 0, Date() >= overallDeadline {
+                return .failure(.approvalTimedOut)
+            }
             var components = URLComponents(url: baseURL.appendingPathComponent("v1/local/pair/status"), resolvingAgainstBaseURL: false)
-            components?.queryItems = [URLQueryItem(name: "request_id", value: requestId)]
+            var queryItems = [URLQueryItem(name: "request_id", value: requestId)]
+            if longPollWaitMs > 0 {
+                queryItems.append(URLQueryItem(name: "wait_ms", value: String(longPollWaitMs)))
+            }
+            components?.queryItems = queryItems
             guard let pollURL = components?.url else { return .failure(.invalidPairingURI) }
 
             var pollReq = URLRequest(url: pollURL)
             pollReq.httpMethod = "GET"
-            pollReq.timeoutInterval = 5
+            pollReq.cachePolicy = .reloadIgnoringLocalCacheData
+            pollReq.timeoutInterval = pollTimeout
             pollReq.setValue(effectivePairingCode, forHTTPHeaderField: "X-Pairing-Code")
 
+            let pollStarted = Date()
             do {
                 let (data, response) = try await http.perform(pollReq)
                 consecutiveNetworkErrors = 0
                 if response.statusCode == 202 {
-                    if attempt + 1 < maxPollAttempts, pollIntervalNanoseconds > 0 {
+                    if let overallDeadline, Date() >= overallDeadline {
+                        return .failure(.approvalTimedOut)
+                    }
+                    let serverHeldLongPoll = longPollWaitMs > 0 && Date().timeIntervalSince(pollStarted) >= 0.5
+                    if attempt + 1 < maxPollAttempts, pollIntervalNanoseconds > 0, !serverHeldLongPoll {
                         try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
                     }
                     continue

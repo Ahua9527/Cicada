@@ -282,28 +282,78 @@ public final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
 /// 按目标 Mac 隔离存储授权凭据与能力范围。
 public final class AuthorizationStore: @unchecked Sendable {
     private let keychain: any KeychainStoring
+    private let writeLock = NSLock()
     private let lock = NSLock()
     private var index: Set<String> = []
+    /// 写通内存缓存：键不存在表示未加载，`.some(nil)` 表示负缓存（确认 Keychain 中无记录）。
+    private var cache: [String: DeviceAuthorizationGrant?] = [:]
+    private var allAccountsHydrated = false
+    private var cacheGeneration: UInt64 = 0
 
     public init(keychain: any KeychainStoring = SecurityKeychainStore()) {
         self.keychain = keychain
     }
 
+    public func invalidateCache() {
+        lock.withLock {
+            cache.removeAll()
+            index.removeAll()
+            allAccountsHydrated = false
+            cacheGeneration &+= 1
+        }
+    }
+
     public func save(_ grant: DeviceAuthorizationGrant) throws {
         let data = try JSONEncoder().encode(grant)
+        writeLock.lock()
+        defer { writeLock.unlock() }
         try keychain.save(data: data, for: accountKey(for: grant.deviceId))
         lock.lock()
+        cache[grant.deviceId] = .some(grant)
         index.insert(grant.deviceId)
+        cacheGeneration &+= 1
         lock.unlock()
     }
 
     public func grant(for deviceId: String) -> DeviceAuthorizationGrant? {
-        guard let data = try? keychain.load(account: accountKey(for: deviceId)),
-              let grant = try? JSONDecoder().decode(DeviceAuthorizationGrant.self, from: data)
-        else {
+        let (hit, cachedGrant, generation): (Bool, DeviceAuthorizationGrant?, UInt64) = lock.withLock {
+            if let existing = cache[deviceId] {
+                return (true, existing, cacheGeneration)
+            }
+            return (false, nil, cacheGeneration)
+        }
+        if hit {
+            return cachedGrant
+        }
+
+        let rawData: Data?
+        do {
+            rawData = try keychain.load(account: accountKey(for: deviceId))
+        } catch {
+            // 临时性 Keychain 错误（如设备未首次解锁）绝不负缓存。
             return nil
         }
-        return grant
+
+        let decoded: DeviceAuthorizationGrant?
+        if let rawData {
+            decoded = try? JSONDecoder().decode(DeviceAuthorizationGrant.self, from: rawData)
+        } else {
+            decoded = nil
+        }
+
+        return lock.withLock {
+            if cacheGeneration == generation {
+                cache[deviceId] = .some(decoded)
+                if decoded != nil {
+                    index.insert(deviceId)
+                }
+                return decoded
+            }
+            if let updated = cache[deviceId] {
+                return updated
+            }
+            return decoded
+        }
     }
 
     public func activeGrant(for deviceId: String, now: Date = Date()) -> DeviceAuthorizationGrant? {
@@ -314,23 +364,81 @@ public final class AuthorizationStore: @unchecked Sendable {
     }
 
     public func revoke(deviceId: String) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
         try keychain.delete(account: accountKey(for: deviceId))
         lock.lock()
+        cache[deviceId] = .some(nil)
         index.remove(deviceId)
+        cacheGeneration &+= 1
         lock.unlock()
     }
 
     public func authorizedDeviceIds() -> [String] {
+        let now = Date()
+        let fastResult: [String]? = lock.withLock {
+            guard allAccountsHydrated else { return nil }
+            return index.compactMap { id -> String? in
+                guard let entry = cache[id], let grant = entry, grant.isActive(at: now) else {
+                    return nil
+                }
+                return id
+            }.sorted()
+        }
+        if let fastResult {
+            return fastResult
+        }
+
+        let startGeneration = lock.withLock { cacheGeneration }
         let prefix = "grant."
         let persisted = keychain.listAccounts().compactMap { account -> String? in
             guard account.hasPrefix(prefix) else { return nil }
             return String(account.dropFirst(prefix.count))
         }
-        lock.lock()
-        index.formUnion(persisted)
-        let snapshot = Array(index)
-        lock.unlock()
-        return snapshot.filter { activeGrant(for: $0) != nil }.sorted()
+
+        let missingIds: [String] = lock.withLock {
+            index.formUnion(persisted)
+            return index.filter { cache[$0] == nil }
+        }
+
+        var hydrated: [(String, DeviceAuthorizationGrant?)] = []
+        hydrated.reserveCapacity(missingIds.count)
+        var hadLoadError = false
+        let decoder = JSONDecoder()
+        for id in missingIds {
+            do {
+                if let data = try keychain.load(account: accountKey(for: id)) {
+                    let grant = try? decoder.decode(DeviceAuthorizationGrant.self, from: data)
+                    hydrated.append((id, grant))
+                } else {
+                    hydrated.append((id, nil))
+                }
+            } catch {
+                hadLoadError = true
+            }
+        }
+
+        let checkNow = Date()
+        return lock.withLock {
+            if cacheGeneration == startGeneration {
+                for (id, grant) in hydrated {
+                    cache[id] = .some(grant)
+                }
+                if !hadLoadError {
+                    allAccountsHydrated = true
+                }
+            } else {
+                for (id, grant) in hydrated where cache[id] == nil {
+                    cache[id] = .some(grant)
+                }
+            }
+            return index.compactMap { id -> String? in
+                guard let entry = cache[id], let grant = entry, grant.isActive(at: checkNow) else {
+                    return nil
+                }
+                return id
+            }.sorted()
+        }
     }
 
     private func accountKey(for deviceId: String) -> String {

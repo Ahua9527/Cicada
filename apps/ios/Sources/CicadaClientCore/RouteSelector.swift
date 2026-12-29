@@ -56,6 +56,26 @@ public struct SelectedRoute: Equatable, Sendable {
 
 public typealias RouteProber = @Sendable (RouteCandidate) async -> RouteProbeResult
 
+enum FastHex {
+    private static let lut: [UInt8] = [
+        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+    ]
+
+    @inline(__always)
+    static func lowercaseHex(_ digest: SHA256.Digest) -> String {
+        String(unsafeUninitializedCapacity: 64) { buffer in
+            var index = 0
+            for byte in digest {
+                buffer[index] = lut[Int(byte >> 4)]
+                buffer[index + 1] = lut[Int(byte & 0x0F)]
+                index += 2
+            }
+            return 64
+        }
+    }
+}
+
 /// 智能路由选择器：`LAN > VPN > self-hosted Relay` 自动选路。
 ///
 /// 安全与稳定性约束：
@@ -67,11 +87,146 @@ public final class RouteSelector: @unchecked Sendable {
         let cachedAt: Date
     }
 
+    private struct NegativeCacheEntry {
+        let expiresAt: Date
+        let pathSignature: String?
+    }
+
+    private enum WaiterState {
+        case pending
+        case waiting(CheckedContinuation<SelectedRoute?, Never>)
+        case cancelled
+    }
+
+    private final class InFlightProbe: @unchecked Sendable {
+        let key: String
+        let deviceId: String
+        private let lock = NSLock()
+        private var nextWaiterId: UInt64 = 1
+        private var waiters: [UInt64: WaiterState] = [:]
+        private var activeWaiters = 0
+        private var finished = false
+        private var result: SelectedRoute?
+        private var task: Task<Void, Never>?
+
+        init(key: String, deviceId: String) {
+            self.key = key
+            self.deviceId = deviceId
+        }
+
+        func attachTask(_ task: Task<Void, Never>) {
+            let shouldCancel: Bool = lock.withLock {
+                self.task = task
+                return finished
+            }
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+
+        /// Reserves a waiter slot before releasing the selector lock so concurrent cancellations cannot prematurely cancel the flight.
+        /// Returns `nil` if the flight has already completed.
+        func reserveWaiter() -> UInt64? {
+            lock.withLock {
+                guard !finished else { return nil }
+                let id = nextWaiterId
+                nextWaiterId &+= 1
+                waiters[id] = .pending
+                activeWaiters += 1
+                return id
+            }
+        }
+
+        func registerWaiter(id: UInt64, continuation: CheckedContinuation<SelectedRoute?, Never>) {
+            let immediate: (Bool, SelectedRoute?) = lock.withLock {
+                if case .cancelled = waiters[id] {
+                    waiters.removeValue(forKey: id)
+                    return (true, nil)
+                }
+                if finished {
+                    waiters.removeValue(forKey: id)
+                    return (true, result)
+                }
+                waiters[id] = .waiting(continuation)
+                return (false, nil)
+            }
+            if immediate.0 {
+                continuation.resume(returning: immediate.1)
+            }
+        }
+
+        /// Cancels a single waiter; returns `true` if all waiters have left and the underlying probe was cancelled.
+        func cancelWaiter(id: UInt64) -> Bool {
+            let (cont, shouldCancelTask, taskToCancel): (CheckedContinuation<SelectedRoute?, Never>?, Bool, Task<Void, Never>?) = lock.withLock {
+                if finished {
+                    return (nil, false, nil)
+                }
+                switch waiters[id] {
+                case let .waiting(c):
+                    waiters.removeValue(forKey: id)
+                    activeWaiters = max(0, activeWaiters - 1)
+                    if activeWaiters == 0 {
+                        finished = true
+                        return (c, true, task)
+                    }
+                    return (c, false, nil)
+                case .pending:
+                    waiters[id] = .cancelled
+                    activeWaiters = max(0, activeWaiters - 1)
+                    if activeWaiters == 0 {
+                        finished = true
+                        return (nil, true, task)
+                    }
+                    return (nil, false, nil)
+                case .cancelled, .none:
+                    return (nil, false, nil)
+                }
+            }
+            cont?.resume(returning: nil)
+            if shouldCancelTask {
+                taskToCancel?.cancel()
+            }
+            return shouldCancelTask
+        }
+
+        func complete(with route: SelectedRoute?) {
+            let continuations: [CheckedContinuation<SelectedRoute?, Never>] = lock.withLock {
+                guard !finished else { return [] }
+                finished = true
+                result = route
+                activeWaiters = 0
+                var list: [CheckedContinuation<SelectedRoute?, Never>] = []
+                list.reserveCapacity(waiters.count)
+                for state in waiters.values {
+                    if case let .waiting(cont) = state {
+                        list.append(cont)
+                    }
+                }
+                waiters.removeAll()
+                return list
+            }
+            for cont in continuations {
+                cont.resume(returning: route)
+            }
+        }
+    }
+
+    private enum ProbeEvent: Sendable {
+        case finished(RouteProbeResult, verified: Bool)
+        case lanHeadStartExpired
+        case vpnGraceExpired
+    }
+
     private let lock = NSLock()
     private var stickyRoutes: [String: SelectedRoute] = [:]
     private var cachedRoutes: [String: CachedRouteEntry] = [:]
+    private var negativeCache: [String: NegativeCacheEntry] = [:]
+    private var inFlightProbes: [String: InFlightProbe] = [:]
     private var highRiskLockCounts: [String: Int] = [:]
     private let cacheTTL: TimeInterval
+    private let negativeCacheTTL: TimeInterval
+    private let lanHeadStartNs: UInt64
+    private let vpnGraceNs: UInt64
     private let prober: RouteProber
     private var pathMonitor: NWPathMonitor?
     private let pathQueue = DispatchQueue(label: "com.cicada.ios.route.path-monitor", qos: .utility)
@@ -81,9 +236,15 @@ public final class RouteSelector: @unchecked Sendable {
     public init(
         cacheTTL: TimeInterval = 20,
         monitorNetworkChanges: Bool = false,
+        negativeCacheTTL: TimeInterval = 60,
+        lanHeadStart: TimeInterval = 0.12,
+        vpnGracePeriod: TimeInterval = 0.12,
         prober: @escaping RouteProber
     ) {
         self.cacheTTL = max(0, cacheTTL)
+        self.negativeCacheTTL = max(0, negativeCacheTTL)
+        self.lanHeadStartNs = UInt64(max(0, lanHeadStart) * 1_000_000_000.0)
+        self.vpnGraceNs = UInt64(max(0, vpnGracePeriod) * 1_000_000_000.0)
         self.prober = prober
         if monitorNetworkChanges {
             startNetworkPathMonitor()
@@ -101,23 +262,32 @@ public final class RouteSelector: @unchecked Sendable {
             let usesWiFiOrWired = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
             let usesCellular = path.usesInterfaceType(.cellular)
             let sig = "\(path.status)|wifi:\(usesWiFiOrWired)|cell:\(usesCellular)|other:\(path.usesInterfaceType(.other))"
-            self.lock.withLock {
-                self.isCellularOnly = (path.status == .satisfied && !usesWiFiOrWired && usesCellular)
-                if self.lastPathSignature != nil && self.lastPathSignature != sig {
-                    self.stickyRoutes.removeAll()
-                    self.cachedRoutes.removeAll()
-                }
-                self.lastPathSignature = sig
-            }
+            let cellularOnly = (path.status == .satisfied && !usesWiFiOrWired && usesCellular)
+            self.handleNetworkPathChange(isCellularOnly: cellularOnly, signature: sig)
         }
         pathMonitor = monitor
         monitor.start(queue: pathQueue)
+    }
+
+    func handleNetworkPathChange(isCellularOnly: Bool, signature: String) {
+        lock.withLock {
+            self.isCellularOnly = isCellularOnly
+            if self.lastPathSignature != nil && self.lastPathSignature != signature {
+                self.stickyRoutes.removeAll()
+                self.cachedRoutes.removeAll()
+                self.negativeCache.removeAll()
+                self.inFlightProbes.removeAll()
+            }
+            self.lastPathSignature = signature
+        }
     }
 
     public func invalidateAllRoutes() {
         lock.withLock {
             stickyRoutes.removeAll()
             cachedRoutes.removeAll()
+            negativeCache.removeAll()
+            inFlightProbes.removeAll()
         }
     }
 
@@ -139,6 +309,24 @@ public final class RouteSelector: @unchecked Sendable {
         lock.withLock {
             stickyRoutes.removeValue(forKey: deviceId)
             cachedRoutes.removeValue(forKey: deviceId)
+            clearNegativeCacheLocked(forDeviceId: deviceId)
+            removeInFlightProbesLocked(forDeviceId: deviceId)
+        }
+    }
+
+    /// 传输失败后清除当前粘性/缓存路由，并将失败的 LAN/VPN 端点记入当前网络签名下的负缓存，保留其它通道状态。
+    public func recordRouteFailure(deviceId: String, channel: RouteChannel, endpoint: URL) {
+        lock.withLock {
+            stickyRoutes.removeValue(forKey: deviceId)
+            cachedRoutes.removeValue(forKey: deviceId)
+            removeInFlightProbesLocked(forDeviceId: deviceId)
+            if negativeCacheTTL > 0 && (channel == .lan || channel == .vpn) {
+                let key = Self.negativeCacheKey(deviceId: deviceId, channel: channel, endpoint: endpoint)
+                negativeCache[key] = NegativeCacheEntry(
+                    expiresAt: Date().addingTimeInterval(negativeCacheTTL),
+                    pathSignature: lastPathSignature
+                )
+            }
         }
     }
 
@@ -162,15 +350,33 @@ public final class RouteSelector: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func selectRoute(for device: MacDeviceRecord, forceReprobe: Bool = false) async -> SelectedRoute? {
-        let candidates = Self.orderedCandidates(for: device)
-        let candidateSet = Set(candidates.map { "\($0.channel.rawValue)|\($0.endpoint.absoluteString)" })
+    public func selectRoute(
+        for device: MacDeviceRecord,
+        forceReprobe: Bool = false,
+        excluding: Set<RouteChannel> = []
+    ) async -> SelectedRoute? {
+        let allCandidates = Self.orderedCandidates(for: device)
+        let eligibleCandidates = excluding.isEmpty
+            ? allCandidates
+            : allCandidates.filter { !excluding.contains($0.channel) }
+        guard !eligibleCandidates.isEmpty else { return nil }
 
-        let (isLocked, currentSticky, cachedEntry) = lock.withLock {
-            ((highRiskLockCounts[device.deviceId] ?? 0) > 0, stickyRoutes[device.deviceId], cachedRoutes[device.deviceId])
+        let candidateSet = Set(eligibleCandidates.map { "\($0.channel.rawValue)|\($0.endpoint.absoluteString)" })
+
+        let (isLocked, currentSticky, cachedEntry, skipLanOnCellular) = lock.withLock {
+            () -> (Bool, SelectedRoute?, CachedRouteEntry?, Bool) in
+            if forceReprobe && excluding.isEmpty {
+                clearNegativeCacheLocked(forDeviceId: device.deviceId)
+            }
+            return (
+                (highRiskLockCounts[device.deviceId] ?? 0) > 0,
+                stickyRoutes[device.deviceId],
+                cachedRoutes[device.deviceId],
+                isCellularOnly
+            )
         }
 
-        if isLocked, !forceReprobe, let currentSticky,
+        if isLocked, !forceReprobe, excluding.isEmpty, let currentSticky,
            candidateSet.contains("\(currentSticky.channel.rawValue)|\(currentSticky.endpoint.absoluteString)")
         {
             return SelectedRoute(
@@ -181,7 +387,7 @@ public final class RouteSelector: @unchecked Sendable {
             )
         }
 
-        if !forceReprobe, cacheTTL > 0, let cachedEntry,
+        if !forceReprobe, excluding.isEmpty, cacheTTL > 0, let cachedEntry,
            Date().timeIntervalSince(cachedEntry.cachedAt) < cacheTTL,
            candidateSet.contains("\(cachedEntry.route.channel.rawValue)|\(cachedEntry.route.endpoint.absoluteString)")
         {
@@ -193,83 +399,347 @@ public final class RouteSelector: @unchecked Sendable {
             )
         }
 
-        guard !candidates.isEmpty else { return nil }
+        // Single-flight deduplication: coalesce concurrent non-forced, non-excluding probes for the same device/candidates.
+        if !forceReprobe && excluding.isEmpty {
+            let flightKey = Self.singleFlightKey(deviceId: device.deviceId, candidates: eligibleCandidates)
+            let (flight, waiterId, isOwner): (InFlightProbe, UInt64, Bool) = lock.withLock {
+                if let existing = inFlightProbes[flightKey], let id = existing.reserveWaiter() {
+                    return (existing, id, false)
+                }
+                let created = InFlightProbe(key: flightKey, deviceId: device.deviceId)
+                let id = created.reserveWaiter()!
+                inFlightProbes[flightKey] = created
+                return (created, id, true)
+            }
 
-        // 优先探测局域网直连（仅在非纯蜂窝网络时尝试，避免在 5G 环境下每 20s 干等 1s 探活死局域网 IP）；
-        // 命中且公钥指纹一致时立即短路，避免每次请求都额外探测 Relay `/health` 消耗配额。
-        let skipLanOnCellular = lock.withLock { isCellularOnly }
-        var remainingCandidates = candidates
-        if let first = candidates.first, first.channel == .lan {
-            if skipLanOnCellular && candidates.count > 1 {
-                remainingCandidates = Array(candidates.dropFirst())
-            } else {
-                let lanProbe = await prober(first)
-                if lanProbe.reachable,
-                   Self.fingerprintMatches(expected: device.publicKeyFingerprint, observed: lanProbe.observedFingerprint)
-                {
-                    let chosen = SelectedRoute(
-                        channel: .lan,
-                        endpoint: lanProbe.candidate.endpoint,
-                        latencyMs: lanProbe.latencyMs,
-                        lockedForHighRisk: isLocked
+            if isOwner {
+                let ownerTask = Task<Void, Never> { [weak self] in
+                    guard let self else {
+                        flight.complete(with: nil)
+                        return
+                    }
+                    let probed = await self.performProbe(
+                        for: device,
+                        eligibleCandidates: eligibleCandidates,
+                        skipLanOnCellular: skipLanOnCellular
                     )
-                    lock.withLock {
-                        stickyRoutes[device.deviceId] = chosen
-                        cachedRoutes[device.deviceId] = CachedRouteEntry(route: chosen, cachedAt: Date())
+                    self.lock.withLock {
+                        if self.inFlightProbes[flightKey] === flight {
+                            self.inFlightProbes.removeValue(forKey: flightKey)
+                        }
                     }
-                    return chosen
+                    flight.complete(with: probed)
                 }
-                remainingCandidates = Array(candidates.dropFirst())
+                flight.attachTask(ownerTask)
             }
-        }
 
-        guard !remainingCandidates.isEmpty else { return nil }
-
-        // 局域网不可达时并行探测 VPN 与 Relay，避免顺序等待拖慢外出切网体验。
-        let prober = self.prober
-        let expectedFingerprint = device.publicKeyFingerprint
-        var verifiedResults: [RouteProbeResult] = await withTaskGroup(of: RouteProbeResult?.self) { group in
-            for candidate in remainingCandidates {
-                group.addTask {
-                    let probe = await prober(candidate)
-                    guard probe.reachable else { return nil }
-                    guard Self.fingerprintMatches(expected: expectedFingerprint, observed: probe.observedFingerprint) else {
-                        return nil
+            let sharedRoute = await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<SelectedRoute?, Never>) in
+                    flight.registerWaiter(id: waiterId, continuation: continuation)
+                }
+            } onCancel: { [weak self] in
+                if flight.cancelWaiter(id: waiterId) {
+                    self?.lock.withLock {
+                        if self?.inFlightProbes[flightKey] === flight {
+                            self?.inFlightProbes.removeValue(forKey: flightKey)
+                        }
                     }
-                    return probe
                 }
             }
-            var collected: [RouteProbeResult] = []
-            for await item in group {
-                if let item {
-                    collected.append(item)
+
+            guard let sharedRoute else { return nil }
+            let lockedNow = lock.withLock { (highRiskLockCounts[device.deviceId] ?? 0) > 0 }
+            return SelectedRoute(
+                channel: sharedRoute.channel,
+                endpoint: sharedRoute.endpoint,
+                latencyMs: sharedRoute.latencyMs,
+                lockedForHighRisk: lockedNow
+            )
+        }
+
+        return await performProbe(
+            for: device,
+            eligibleCandidates: eligibleCandidates,
+            skipLanOnCellular: skipLanOnCellular
+        )
+    }
+
+    private func performProbe(
+        for device: MacDeviceRecord,
+        eligibleCandidates: [RouteCandidate],
+        skipLanOnCellular: Bool
+    ) async -> SelectedRoute? {
+        let now = Date()
+        var primaryCandidates: [RouteCandidate] = []
+        var negativeSkipped: [RouteCandidate] = []
+
+        lock.withLock {
+            for candidate in eligibleCandidates {
+                if candidate.channel == .lan && skipLanOnCellular && eligibleCandidates.count > 1 {
+                    continue
                 }
+                if isNegativelyCachedLocked(deviceId: device.deviceId, candidate: candidate, now: now) {
+                    negativeSkipped.append(candidate)
+                    continue
+                }
+                primaryCandidates.append(candidate)
             }
-            return collected
         }
 
-        verifiedResults.sort { lhs, rhs in
-            if lhs.candidate.channel != rhs.candidate.channel {
-                return lhs.candidate.channel < rhs.candidate.channel
-            }
-            return lhs.latencyMs < rhs.latencyMs
+        let candidatesToProbe: [RouteCandidate]
+        let fallbackToNegativeSkipped: [RouteCandidate]
+        if primaryCandidates.isEmpty {
+            candidatesToProbe = eligibleCandidates
+            fallbackToNegativeSkipped = []
+        } else {
+            candidatesToProbe = primaryCandidates
+            fallbackToNegativeSkipped = negativeSkipped
         }
 
-        guard let best = verifiedResults.first else {
+        var winner = await probeCandidatesStaggered(candidatesToProbe, device: device)
+        if winner == nil && !fallbackToNegativeSkipped.isEmpty && !Task.isCancelled {
+            winner = await probeCandidatesStaggered(fallbackToNegativeSkipped, device: device)
+        }
+
+        guard let best = winner, !Task.isCancelled else {
             return nil
         }
 
-        let chosen = SelectedRoute(
-            channel: best.candidate.channel,
-            endpoint: best.candidate.endpoint,
-            latencyMs: best.latencyMs,
-            lockedForHighRisk: isLocked
-        )
-        lock.withLock {
-            stickyRoutes[device.deviceId] = chosen
-            cachedRoutes[device.deviceId] = CachedRouteEntry(route: chosen, cachedAt: Date())
+        let chosen: SelectedRoute = lock.withLock {
+            let isLocked = (highRiskLockCounts[device.deviceId] ?? 0) > 0
+            let selected = SelectedRoute(
+                channel: best.candidate.channel,
+                endpoint: best.candidate.endpoint,
+                latencyMs: best.latencyMs,
+                lockedForHighRisk: isLocked
+            )
+            stickyRoutes[device.deviceId] = selected
+            cachedRoutes[device.deviceId] = CachedRouteEntry(route: selected, cachedAt: Date())
+            if best.candidate.channel == .lan || best.candidate.channel == .vpn {
+                let negKey = Self.negativeCacheKey(
+                    deviceId: device.deviceId,
+                    channel: best.candidate.channel,
+                    endpoint: best.candidate.endpoint
+                )
+                negativeCache.removeValue(forKey: negKey)
+            }
+            return selected
         }
         return chosen
+    }
+
+    private func probeCandidatesStaggered(
+        _ candidates: [RouteCandidate],
+        device: MacDeviceRecord
+    ) async -> RouteProbeResult? {
+        guard !candidates.isEmpty else { return nil }
+
+        let prober = self.prober
+        let expectedFingerprint = device.publicKeyFingerprint
+
+        // Single-candidate fast path: no task group or timers needed.
+        if candidates.count == 1 {
+            let only = candidates[0]
+            let probe = await prober(only)
+            if probe.reachable,
+               Self.fingerprintMatches(expected: expectedFingerprint, observed: probe.observedFingerprint)
+            {
+                return probe
+            }
+            if !probe.reachable && !Task.isCancelled {
+                recordNegativeCache(deviceId: device.deviceId, candidate: only)
+            }
+            return nil
+        }
+
+        let hasLan = candidates.first?.channel == .lan
+        let lanCandidate = hasLan ? candidates.first : nil
+        let fallbackCandidates = hasLan ? Array(candidates.dropFirst()) : candidates
+        let lanHeadStartNs = self.lanHeadStartNs
+        let vpnGraceNs = self.vpnGraceNs
+
+        return await withTaskGroup(of: ProbeEvent.self) { group in
+            var pendingByChannel: [RouteChannel: RouteCandidate] = [:]
+            var launchedFallback = false
+            var lanHeadStartHasExpired = !hasLan
+            var vpnGraceHasExpired = false
+            var bestResult: RouteProbeResult?
+
+            func launchFallbackIfNeeded() {
+                guard !launchedFallback, !fallbackCandidates.isEmpty else { return }
+                launchedFallback = true
+                var hasVpn = false
+                var hasRelay = false
+                for candidate in fallbackCandidates {
+                    pendingByChannel[candidate.channel] = candidate
+                    if candidate.channel == .vpn { hasVpn = true }
+                    if candidate.channel == .relay { hasRelay = true }
+                    group.addTask {
+                        let probe = await prober(candidate)
+                        let verified = probe.reachable && Self.fingerprintMatches(
+                            expected: expectedFingerprint,
+                            observed: probe.observedFingerprint
+                        )
+                        return .finished(probe, verified: verified)
+                    }
+                }
+                if hasVpn && hasRelay {
+                    group.addTask {
+                        if vpnGraceNs > 0 {
+                            try? await Task.sleep(nanoseconds: vpnGraceNs)
+                        }
+                        return .vpnGraceExpired
+                    }
+                } else if !hasVpn {
+                    vpnGraceHasExpired = true
+                }
+            }
+
+            func shouldReturnBestNow() -> Bool {
+                guard let best = bestResult else { return false }
+                switch best.candidate.channel {
+                case .lan:
+                    return true
+                case .vpn:
+                    return pendingByChannel[.lan] == nil || lanHeadStartHasExpired
+                case .relay:
+                    if pendingByChannel[.lan] != nil && !lanHeadStartHasExpired {
+                        return false
+                    }
+                    if pendingByChannel[.vpn] != nil && !vpnGraceHasExpired {
+                        return false
+                    }
+                    return true
+                }
+            }
+
+            func finalizeBest() -> RouteProbeResult? {
+                for (channel, candidate) in pendingByChannel {
+                    if channel == .lan && lanHeadStartHasExpired {
+                        self.recordNegativeCache(deviceId: device.deviceId, candidate: candidate)
+                    } else if channel == .vpn && vpnGraceHasExpired {
+                        self.recordNegativeCache(deviceId: device.deviceId, candidate: candidate)
+                    }
+                }
+                group.cancelAll()
+                return bestResult
+            }
+
+            if let lan = lanCandidate {
+                pendingByChannel[.lan] = lan
+                group.addTask {
+                    let probe = await prober(lan)
+                    let verified = probe.reachable && Self.fingerprintMatches(
+                        expected: expectedFingerprint,
+                        observed: probe.observedFingerprint
+                    )
+                    return .finished(probe, verified: verified)
+                }
+                group.addTask {
+                    if lanHeadStartNs > 0 {
+                        try? await Task.sleep(nanoseconds: lanHeadStartNs)
+                    }
+                    return .lanHeadStartExpired
+                }
+            } else {
+                launchFallbackIfNeeded()
+            }
+
+            for await event in group {
+                switch event {
+                case .lanHeadStartExpired:
+                    if Task.isCancelled { continue }
+                    lanHeadStartHasExpired = true
+                    launchFallbackIfNeeded()
+                    if shouldReturnBestNow() {
+                        return finalizeBest()
+                    }
+
+                case .vpnGraceExpired:
+                    if Task.isCancelled { continue }
+                    vpnGraceHasExpired = true
+                    if shouldReturnBestNow() {
+                        return finalizeBest()
+                    }
+
+                case let .finished(probe, verified):
+                    pendingByChannel.removeValue(forKey: probe.candidate.channel)
+                    if verified {
+                        if let current = bestResult {
+                            if probe.candidate.channel < current.candidate.channel ||
+                                (probe.candidate.channel == current.candidate.channel && probe.latencyMs < current.latencyMs)
+                            {
+                                bestResult = probe
+                            }
+                        } else {
+                            bestResult = probe
+                        }
+                    } else {
+                        if !probe.reachable && !Task.isCancelled {
+                            self.recordNegativeCache(deviceId: device.deviceId, candidate: probe.candidate)
+                        }
+                        if probe.candidate.channel == .lan {
+                            lanHeadStartHasExpired = true
+                            launchFallbackIfNeeded()
+                        }
+                    }
+
+                    if shouldReturnBestNow() {
+                        return finalizeBest()
+                    }
+                    if launchedFallback && pendingByChannel.isEmpty {
+                        group.cancelAll()
+                        return bestResult
+                    }
+                }
+            }
+
+            return bestResult
+        }
+    }
+
+    private func recordNegativeCache(deviceId: String, candidate: RouteCandidate) {
+        guard negativeCacheTTL > 0, candidate.channel == .lan || candidate.channel == .vpn else { return }
+        let key = Self.negativeCacheKey(deviceId: deviceId, channel: candidate.channel, endpoint: candidate.endpoint)
+        let expiresAt = Date().addingTimeInterval(negativeCacheTTL)
+        lock.withLock {
+            negativeCache[key] = NegativeCacheEntry(expiresAt: expiresAt, pathSignature: lastPathSignature)
+        }
+    }
+
+    private func isNegativelyCachedLocked(deviceId: String, candidate: RouteCandidate, now: Date) -> Bool {
+        guard negativeCacheTTL > 0, candidate.channel == .lan || candidate.channel == .vpn else { return false }
+        let key = Self.negativeCacheKey(deviceId: deviceId, channel: candidate.channel, endpoint: candidate.endpoint)
+        guard let entry = negativeCache[key] else { return false }
+        if entry.pathSignature != lastPathSignature || entry.expiresAt <= now {
+            negativeCache.removeValue(forKey: key)
+            return false
+        }
+        return true
+    }
+
+    private func clearNegativeCacheLocked(forDeviceId deviceId: String) {
+        let prefix = "\(deviceId)|"
+        negativeCache = negativeCache.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    private func removeInFlightProbesLocked(forDeviceId deviceId: String) {
+        inFlightProbes = inFlightProbes.filter { $0.value.deviceId != deviceId }
+    }
+
+    private static func negativeCacheKey(deviceId: String, channel: RouteChannel, endpoint: URL) -> String {
+        "\(deviceId)|\(channel.rawValue)|\(endpoint.absoluteString)"
+    }
+
+    private static func singleFlightKey(deviceId: String, candidates: [RouteCandidate]) -> String {
+        var key = deviceId
+        for c in candidates {
+            key.append("|")
+            key.append(c.channel.rawValue)
+            key.append(":")
+            key.append(c.endpoint.absoluteString)
+        }
+        return key
     }
 
     public static func orderedCandidates(for device: MacDeviceRecord) -> [RouteCandidate] {
@@ -420,7 +890,7 @@ public enum HTTPHealthRouteProber {
               let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: rawPub)
         else { return false }
 
-        let computedFp = SHA256.hash(data: rawPub).map { String(format: "%02x", $0) }.joined()
+        let computedFp = FastHex.lowercaseHex(SHA256.hash(data: rawPub))
         guard RouteSelector.fingerprintMatches(expected: expectedFingerprint, observed: computedFp) else {
             return false
         }
