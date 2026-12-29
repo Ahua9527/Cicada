@@ -2,7 +2,7 @@ import CicadaUI
 import CoreAudio
 import Foundation
 
-struct StartupDiagnostic: Identifiable, Equatable, Hashable {
+struct StartupDiagnostic: Identifiable, Equatable, Hashable, Sendable {
     let id: String
     let message: String
 }
@@ -49,12 +49,12 @@ enum StartupLaunchPolicy {
     static func evaluate(
         isRunningTests: Bool,
         isDebugBuild: Bool,
-        isSandboxEnabled: Bool,
+        isSandboxEnabled: @autoclosure () -> Bool,
         allowsLocalUnsignedLaunch: Bool = false,
         requiresSandbox: Bool = true
     ) -> StartupLaunchDecision {
         guard !isRunningTests, requiresSandbox else { return .allow }
-        guard !isSandboxEnabled else { return .allow }
+        guard !isSandboxEnabled() else { return .allow }
         guard isDebugBuild || allowsLocalUnsignedLaunch else {
             return .block(sandboxRequiredMessage)
         }
@@ -103,7 +103,7 @@ struct SandboxEnvironmentProbe {
     }
 }
 
-struct StartupCheckSnapshot {
+struct StartupCheckSnapshot: Sendable {
     let clamshellClosed: Bool?
     let screenLocked: Bool?
     let wifiConnected: Bool
@@ -134,21 +134,25 @@ struct StartupCheckSnapshot {
     }
 }
 
-protocol StartupCheckProviding {
+protocol StartupCheckProviding: Sendable {
     func snapshot() -> StartupCheckSnapshot
 }
 
 struct DeviceStartupCheckProvider: StartupCheckProviding {
     func snapshot() -> StartupCheckSnapshot {
         let profile = MacHardwareProfile.current
+        let powerSnapshot = DeviceCheck.powerAndBatterySnapshot()
+        let speakerDevice = AlarmEngine.defaultSpeakerDevice()
+        let hasDefaultSpeaker = speakerDevice != kAudioDeviceUnknown
+        let systemVolume = hasDefaultSpeaker ? AlarmEngine.readSystemVolume(device: speakerDevice) : nil
         return .init(
-            clamshellClosed: DeviceCheck.isMacLidClosed(),
+            clamshellClosed: profile.isDesktop ? nil : DeviceCheck.isMacLidClosed(),
             screenLocked: DeviceCheck.isMacLocked(),
             wifiConnected: DeviceCheck.isConnectedToWirelessNetwork(),
-            powerConnected: DeviceCheck.isConnectedToPower(),
-            batteryLevel: DeviceCheck.getBatteryLevel(),
-            hasDefaultSpeaker: AlarmEngine.defaultSpeakerDevice() != kAudioDeviceUnknown,
-            systemVolume: AlarmEngine.readSystemVolume(),
+            powerConnected: powerSnapshot.isConnectedToPower,
+            batteryLevel: powerSnapshot.batteryLevel,
+            hasDefaultSpeaker: hasDefaultSpeaker,
+            systemVolume: systemVolume,
             hasClamshellAndBattery: !profile.isDesktop
         )
     }

@@ -94,15 +94,9 @@ enum MaintenanceHostInjections {
         return cameraAuthorizationStatus()
     }
 
-    /// 可用相机列表（映射 AVCaptureDevice.DiscoverySession → 包内 CameraOption）。
-    /// 与 `CameraManager.discoverCameras` 同源，供 RecordingCard 设备选择器。
+    /// 可用相机列表（读取后台预热并监听热插拔更新的 `CameraDiscoveryCache`，避免在主线程触发 400–990ms 冷冻结）。
     static func availableCameraOptions() -> [CameraOption] {
-        let session = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .externalUnknown],
-            mediaType: .video,
-            position: .unspecified
-        )
-        return session.devices.map { CameraOption(id: $0.uniqueID, name: $0.localizedName) }
+        CameraDiscoveryCache.shared.cachedOptions()
     }
 
     /// 维护页 SleepHold 手动安装命令（沙箱下 App 无法自动注册 root LaunchDaemon，
@@ -306,15 +300,10 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
                 MaintenanceHostInjections.availableCameraOptions()
             }
             .environment(\.runStartupChecks) {
-                // `AppDelegate` 是 `@MainActor` 类，`runStartupChecks()` main-actor 隔离。
-                // `runStartupChecks` 环境值类型是 `(() -> Void)?` nonisolated 闭包，
-                // 用 `Task { @MainActor in ... }` 异步派发到主线程执行（fire-and-forget）。
+                // `runStartupChecksAsync()` 在后台 utility 线程执行硬件与音频探测，完成后再切回 `@MainActor`
+                // 更新 `startupDiagnostics` 并同步至 `AppModel`，避免阻塞主线程。
                 Task { @MainActor in
-                    appDelegate.runStartupChecks()
-                    // 把启动检查失败项映射为诊断写回 AppModel，供维护页诊断卡展示
-                    // （否则失败项只留在 AppDelegate.startupDiagnostics，UI 无任何读取者）。
-                    let messages = appDelegate.startupDiagnostics.map(\.message).joined(separator: "\n")
-                    AppModel.shared.setStartupDiagnostic(message: messages.isEmpty ? nil : messages)
+                    await appDelegate.runStartupChecksAsync()
                 }
             }
     }

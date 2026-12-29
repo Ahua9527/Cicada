@@ -7,6 +7,7 @@
 
 import Cocoa
 import CicadaUI
+import Combine
 import CoreAudio
 import Foundation
 import IOKit
@@ -22,6 +23,8 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     private let startupCheckProvider: StartupCheckProviding
     private let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     private var windowCloseObserver: NSObjectProtocol?
+    private var privacyShieldActivityCancellable: AnyCancellable?
+    private var startupCheckTask: Task<Void, Never>?
 
     @Published private(set) var startupDiagnostics: [StartupDiagnostic] = []
     private var launchDiagnostics: [StartupDiagnostic] = []
@@ -91,18 +94,23 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         syncStartupDiagnosticsToAppModel()
         PermissionFlowCameraStatus.register()
         PrivacyShieldWindowController.shared.bind(to: AppModel.shared.privacyShield)
-        // ⭐ P4.2 迁移：1s 状态机驱动接线，从旧 ContentView.onAppear 迁到 AppDelegate，
-        // 一次性接线、全程生效（与 3s 轮询是两条独立链路：1s 驱动 lock 状态机，3s 拉 IPC 快照）。
+        // 事件驱动状态机接线：空闲态 0 Hz（监听锁屏/解锁通知），仅在守护运行或幕帘开启时启用带 tolerance 的 1s 兜底定时器。
         ViewModel.shared.setTimerCallback {
             PrivacyShieldWindowController.shared.checkSession()
             SentinelController.shared.handleTimerTick()
         }
+        privacyShieldActivityCancellable = AppModel.shared.privacyShield.$isEngaged
+            .removeDuplicates()
+            .sink { isEngaged in
+                ViewModel.shared.setExternalActivityActive(isEngaged)
+            }
         if !isRunningTests {
             MenuBarStatusItemController.shared.setVisible(showMenuBarIcon)
             // 先拉起本机 IPC 服务，再启动进程内控制服务，确保远程指令能立即访问 Sentinel/通知通道。
             NotchNotificationCoordinator.shared.start()
             SentinelIPCServer.shared.start()
             SentinelNotifierServer.shared.start()
+            CameraDiscoveryCache.shared.warmUp()
             Task.detached(priority: .userInitiated) {
                 _ = EmbeddedDaemonHost.shared.ensureRunning()
                 await MainActor.run {
@@ -112,7 +120,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
                     }
                 }
             }
-            runStartupChecks()
+            scheduleStartupChecks()
         }
         // ⭐ P4 新增：启动 AppModel 3s 轮询（sentinels / sleepHold / localInstrument）
         AppModel.shared.startPolling()
@@ -123,6 +131,11 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         AppModel.shared.config.flushPendingSentrySave()
         // ⭐ P4 新增：停止 AppModel 轮询
         AppModel.shared.stopPolling()
+        startupCheckTask?.cancel()
+        startupCheckTask = nil
+        privacyShieldActivityCancellable?.cancel()
+        privacyShieldActivityCancellable = nil
+        ViewModel.shared.setExternalActivityActive(false)
         if let observer = windowCloseObserver {
             NotificationCenter.default.removeObserver(observer)
             windowCloseObserver = nil
@@ -166,7 +179,32 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func runStartupChecks() {
-        let snapshot = startupCheckProvider.snapshot()
+        applyStartupSnapshot(startupCheckProvider.snapshot())
+    }
+
+    func scheduleStartupChecks() {
+        startupCheckTask?.cancel()
+        let provider = startupCheckProvider
+        startupCheckTask = Task { @MainActor [weak self] in
+            let snapshot = await Task.detached(priority: .utility) {
+                provider.snapshot()
+            }.value
+            guard !Task.isCancelled else { return }
+            self?.applyStartupSnapshot(snapshot)
+        }
+    }
+
+    func runStartupChecksAsync() async {
+        startupCheckTask?.cancel()
+        let provider = startupCheckProvider
+        let snapshot = await Task.detached(priority: .utility) {
+            provider.snapshot()
+        }.value
+        guard !Task.isCancelled else { return }
+        applyStartupSnapshot(snapshot)
+    }
+
+    private func applyStartupSnapshot(_ snapshot: StartupCheckSnapshot) {
         logStartupSnapshot(snapshot)
         // 用最新检查结果替换上次检查项（同时保留启动期持久告警），确保修复问题后点击「立即检查」可清除已解决的告警。
         let freshCheckDiagnostics = StartupDiagnosticsEvaluator.evaluate(snapshot)

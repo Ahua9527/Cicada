@@ -22,56 +22,95 @@ struct SentinelNotifyResponse: Codable, Equatable {
 
 @MainActor
 final class SentinelNotifierRequestHandler {
+    struct ValidatedRequest: Sendable {
+        let isPairingRefresh: Bool
+        let levelRawValue: String
+        let title: String
+        let message: String?
+        let durationMs: Int
+    }
+
+    enum DecodeOutcome: Sendable {
+        case valid(ValidatedRequest)
+        case invalid(SentinelNotifyResponse)
+    }
+
     private weak var renderer: (any SentinelNotificationRendering)?
 
     init(renderer: any SentinelNotificationRendering) {
         self.renderer = renderer
     }
 
+    nonisolated static func decodeAndValidate(data: Data) -> DecodeOutcome {
+        do {
+            let request = try JSONDecoder().decode(SentinelNotifyRequest.self, from: data)
+            let title = request.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard request.version == 1,
+                  request.style == "dynamic_island",
+                  !title.isEmpty
+            else {
+                return .invalid(.invalid("invalid request"))
+            }
+
+            let trimmedMessage = request.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .valid(
+                ValidatedRequest(
+                    isPairingRefresh: request.source == "pairing",
+                    levelRawValue: request.level,
+                    title: title,
+                    message: trimmedMessage?.isEmpty == true ? nil : trimmedMessage,
+                    durationMs: max(request.durationMs ?? 2500, 500)
+                )
+            )
+        } catch {
+            return .invalid(.invalid("decode failed"))
+        }
+    }
+
+    func apply(_ request: ValidatedRequest) {
+        if request.isPairingRefresh {
+            // 通知只触发刷新。设备信息及可操作的请求 ID 必须来自后台的真实待批列表。
+            AppModel.shared.localInstrument.refreshFromHost()
+        } else {
+            renderer?.render(
+                NotchNotificationPayload(
+                    level: .from(rawValue: request.levelRawValue),
+                    title: request.title,
+                    message: request.message,
+                    durationMs: request.durationMs
+                )
+            )
+        }
+    }
+
     func handle(line: String) -> SentinelNotifyResponse {
         guard let data = line.data(using: .utf8) else {
             return .invalid("invalid utf8")
         }
-
-        do {
-            let request = try JSONDecoder().decode(SentinelNotifyRequest.self, from: data)
-            guard let payload = payload(from: request) else {
-                return .invalid("invalid request")
-            }
-            if request.source == "pairing" {
-                // 通知只触发刷新。设备信息及可操作的请求 ID 必须来自后台的真实待批列表。
-                AppModel.shared.localInstrument.refreshFromHost()
-            } else {
-                renderer?.render(payload)
-            }
+        switch Self.decodeAndValidate(data: data) {
+        case let .valid(validated):
+            apply(validated)
             return SentinelNotifyResponse(ok: true, code: nil, error: nil)
-        } catch {
-            return .invalid("decode failed")
+        case let .invalid(errorResponse):
+            return errorResponse
         }
-    }
-
-    private func payload(from request: SentinelNotifyRequest) -> NotchNotificationPayload? {
-        let title = request.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard request.version == 1,
-              request.style == "dynamic_island",
-              !title.isEmpty
-        else { return nil }
-
-        let message = request.message?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return NotchNotificationPayload(
-            level: .from(rawValue: request.level),
-            title: title,
-            message: message?.isEmpty == true ? nil : message,
-            durationMs: max(request.durationMs ?? 2500, 500)
-        )
     }
 }
 
 final class SentinelNotifierServer {
     static let shared = SentinelNotifierServer()
 
+    private static let maxRequestBytes = 16 * 1024
+
     private let socketPath: String
-    private let queue = DispatchQueue(label: "com.cicada.sentinel.notifier", qos: .userInitiated)
+    private let ioTimeout: TimeInterval
+    private let acceptQueue = DispatchQueue(label: "com.cicada.sentinel.notifier", qos: .userInitiated)
+    private let workerQueue = DispatchQueue(
+        label: "com.cicada.sentinel.notifier.worker",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let concurrencyLimit: DispatchSemaphore
     // fd/running 跨线程访问（start/stop 主线程，acceptLoop 专用 queue）需加锁保护，
     // 否则在 Swift 内存模型下存在数据竞争。
     private let stateLock = NSLock()
@@ -82,23 +121,23 @@ final class SentinelNotifierServer {
     private var acceptLoopDidStart = false
     private let handlerProvider: @MainActor () -> SentinelNotifierRequestHandler
 
-    private var fd: Int32 {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _fd }
-        set { stateLock.lock(); defer { stateLock.unlock() }; _fd = newValue }
-    }
-
-    private var running: Bool {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _running }
-        set { stateLock.lock(); defer { stateLock.unlock() }; _running = newValue }
+    private func currentListenFD() -> Int32 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _running ? _fd : -1
     }
 
     init(
         socketPath: String = CicadaSentinelPaths.notifierSocketPath(),
+        ioTimeout: TimeInterval = 1.5,
+        maxConcurrentClients: Int = 8,
         handlerProvider: @escaping @MainActor () -> SentinelNotifierRequestHandler = {
             SentinelNotifierRequestHandler(renderer: NotchNotificationCoordinator.shared)
         }
     ) {
         self.socketPath = socketPath
+        self.ioTimeout = max(0.05, ioTimeout)
+        self.concurrencyLimit = DispatchSemaphore(value: max(1, maxConcurrentClients))
         self.handlerProvider = handlerProvider
     }
 
@@ -126,7 +165,7 @@ final class SentinelNotifierServer {
                     bind(socketFd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
                 }
             }
-            guard bound == 0, listen(socketFd, 16) == 0 else {
+            guard bound == 0, listen(socketFd, 64) == 0 else {
                 close(socketFd)
                 return
             }
@@ -137,7 +176,7 @@ final class SentinelNotifierServer {
             _running = true
             acceptLoopDidStart = true
             stateLock.unlock()
-            queue.async { [weak self] in
+            acceptQueue.async { [weak self] in
                 self?.acceptLoop()
                 self?.acceptExited.signal()
             }
@@ -169,54 +208,141 @@ final class SentinelNotifierServer {
     }
 
     private func acceptLoop() {
-        while running {
-            let clientFd = accept(fd, nil, nil)
+        while true {
+            let listenFd = currentListenFD()
+            guard listenFd >= 0 else { break }
+
+            let clientFd = accept(listenFd, nil, nil)
             if clientFd < 0 {
-                if !running { break }
+                if errno == EINTR { continue }
+                if currentListenFD() < 0 { break }
                 continue
             }
             // 客户端可能等不到回包先断开；不设这个选项，回包时的 SIGPIPE 会杀掉整个进程。
             var noSigPipe: Int32 = 1
             _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-            handleClient(clientFd)
-            close(clientFd)
+            var timeout = Self.makeTimeval(seconds: ioTimeout)
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            _ = setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+            guard acquireWorkerSlot() else {
+                close(clientFd)
+                break
+            }
+
+            workerQueue.async { [weak self] in
+                defer {
+                    close(clientFd)
+                    self?.concurrencyLimit.signal()
+                }
+                self?.handleClient(clientFd)
+            }
+        }
+    }
+
+    private func acquireWorkerSlot() -> Bool {
+        while true {
+            if concurrencyLimit.wait(timeout: .now() + 0.05) == .success {
+                return true
+            }
+            if currentListenFD() < 0 {
+                return false
+            }
+        }
+    }
+
+    private enum ReadLineResult {
+        case line(Data)
+        case payloadTooLarge
+        case closedOrTimedOut
+    }
+
+    private func readLine(from clientFd: Int32) -> ReadLineResult {
+        var received = Data()
+        received.reserveCapacity(512)
+        var chunk = [UInt8](repeating: 0, count: 1024)
+
+        while true {
+            let readSize = recv(clientFd, &chunk, chunk.count, 0)
+            if readSize > 0 {
+                let count = Int(readSize)
+                if let newlineIndex = chunk[0 ..< count].firstIndex(of: 0x0A) {
+                    if received.count + newlineIndex > Self.maxRequestBytes {
+                        return .payloadTooLarge
+                    }
+                    received.append(contentsOf: chunk[0 ..< newlineIndex])
+                    if received.last == 0x0D {
+                        received.removeLast()
+                    }
+                    return .line(received)
+                }
+                if received.count + count > Self.maxRequestBytes {
+                    return .payloadTooLarge
+                }
+                received.append(contentsOf: chunk[0 ..< count])
+            } else if readSize == 0 {
+                guard !received.isEmpty else { return .closedOrTimedOut }
+                if received.last == 0x0D {
+                    received.removeLast()
+                }
+                return .line(received)
+            } else {
+                if errno == EINTR { continue }
+                return .closedOrTimedOut
+            }
         }
     }
 
     private func handleClient(_ clientFd: Int32) {
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        let readSize = recv(clientFd, &buffer, buffer.count, 0)
-        guard readSize > 0 else { return }
-
-        let raw = String(decoding: buffer.prefix(Int(readSize)), as: UTF8.self)
-        let line = raw.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true)
-            .first.map(String.init) ?? ""
-        let response = dispatch(line: line)
-
-        writeResponse(clientFD: clientFd, response: response)
-    }
-
-    private func dispatch(line: String) -> SentinelNotifyResponse {
-        let semaphore = DispatchSemaphore(value: 0)
-        var response: SentinelNotifyResponse?
-
-        Task { @MainActor in
-            response = handlerProvider().handle(line: line)
-            semaphore.signal()
+        switch readLine(from: clientFd) {
+        case .closedOrTimedOut:
+            return
+        case .payloadTooLarge:
+            writeResponse(clientFD: clientFd, response: .invalid("payload too large"))
+        case let .line(lineData):
+            // 在 worker 线程完成 JSON 解码与字段校验，仅将校验通过的通知切回 @MainActor 呈现。
+            switch SentinelNotifierRequestHandler.decodeAndValidate(data: lineData) {
+            case let .invalid(errorResponse):
+                writeResponse(clientFD: clientFd, response: errorResponse)
+            case let .valid(validated):
+                let provider = handlerProvider
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        provider().apply(validated)
+                    }
+                }
+                writeResponse(
+                    clientFD: clientFd,
+                    response: SentinelNotifyResponse(ok: true, code: nil, error: nil)
+                )
+            }
         }
-
-        if semaphore.wait(timeout: .now() + 2) == .timedOut {
-            return SentinelNotifyResponse(ok: false, code: "RENDER_FAILED", error: "notify timed out")
-        }
-        return response ?? SentinelNotifyResponse(ok: false, code: "RENDER_FAILED", error: "empty response")
     }
 
     private func writeResponse(clientFD: Int32, response: SentinelNotifyResponse) {
         guard var data = try? JSONEncoder().encode(response) else { return }
         data.append(0x0A)
-        data.withUnsafeBytes {
-            _ = Darwin.send(clientFD, $0.baseAddress, data.count, 0)
+        data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            var totalSent = 0
+            while totalSent < data.count {
+                let sent = Darwin.send(clientFD, baseAddress.advanced(by: totalSent), data.count - totalSent, 0)
+                if sent > 0 {
+                    totalSent += sent
+                } else if sent < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
         }
+    }
+
+    private static func makeTimeval(seconds: TimeInterval) -> timeval {
+        let clamped = max(0.05, seconds)
+        let wholeSeconds = Int(clamped)
+        let microseconds = Int32(((clamped - Double(wholeSeconds)) * 1_000_000).rounded())
+        return timeval(tv_sec: wholeSeconds, tv_usec: microseconds)
     }
 
     private func copySocketPath(_ path: String, into addr: inout sockaddr_un) throws {

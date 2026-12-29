@@ -202,6 +202,7 @@ final class Sentry: NSObject, ObservableObject {
                 }
             }
         }
+        timer.tolerance = 0.1
         RunLoop.main.add(timer, forMode: .common)
         volumeTimer = timer
     }
@@ -324,9 +325,9 @@ final class Sentry: NSObject, ObservableObject {
     private func makeMonitorRuntime() -> SentryMonitorRuntime {
         SentryMonitorRuntime(
             configuration: configuration,
-            onHeartbeat: {
+            onHeartbeatWithNextDelay: {
                 await MainActor.run {
-                    SentryConfigurationManager.shared.communicateWithSleepHoldServiceIfNeeded()
+                    SentryConfigurationManager.shared.communicateWithSleepHoldServiceAndReturnNextDelay()
                 }
             },
             onAlarm: { [weak self] reason in
