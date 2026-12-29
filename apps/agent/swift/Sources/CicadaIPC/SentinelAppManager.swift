@@ -261,12 +261,17 @@ public final class SentinelAppManager {
     public func status() -> SentinelAppStatus {
         let appExists = fm.fileExists(atPath: executablePath(appPath: paths.sentinelAppPath))
         let plistExists = fm.fileExists(atPath: paths.sentinelPlistPath)
-        let listResult = runner.run("/bin/launchctl", args: ["list"], timeoutMs: 5_000)
-        let listed = listResult.code == 0
-            && (listResult.stdout.contains(paths.sentinelLabel)
-                || listResult.stdout.contains("application.com.ahua.cicada."))
         let notifierSocketReady = isSocketReady(paths.notifierSocketPath)
         let sentinelSocketReady = isSocketReady(paths.sentinelSocketPath)
+        let listed: Bool
+        if notifierSocketReady && sentinelSocketReady {
+            let listResult = runner.run("/bin/launchctl", args: ["list"], timeoutMs: 5_000)
+            listed = listResult.code == 0
+                && (listResult.stdout.contains(paths.sentinelLabel)
+                    || listResult.stdout.contains("application.com.ahua.cicada."))
+        } else {
+            listed = false
+        }
         let running = listed && notifierSocketReady && sentinelSocketReady
         // 兼容直接安装运行的 DMG Cicada.app（无需旧版 LaunchAgent plist）。
         let installed = appExists || (plistExists && appExists) || running
@@ -395,10 +400,19 @@ public final class SentinelAppManager {
     }
 
     private func cleanupLegacyNotifier() {
+        let hasLegacyPlist = fm.fileExists(atPath: paths.legacyNotifierPlistPath)
+        let hasLegacyBinary = fm.fileExists(atPath: paths.legacyNotifierBinaryPath)
+        guard hasLegacyPlist || hasLegacyBinary else {
+            return
+        }
         _ = runner.run("/bin/launchctl", args: ["stop", paths.legacyNotifierLabel], timeoutMs: 5_000)
-        _ = runner.run("/bin/launchctl", args: ["unload", paths.legacyNotifierPlistPath], timeoutMs: 5_000)
-        _ = try? fm.removeItem(atPath: paths.legacyNotifierPlistPath)
-        _ = try? fm.removeItem(atPath: paths.legacyNotifierBinaryPath)
+        if hasLegacyPlist {
+            _ = runner.run("/bin/launchctl", args: ["unload", paths.legacyNotifierPlistPath], timeoutMs: 5_000)
+            _ = try? fm.removeItem(atPath: paths.legacyNotifierPlistPath)
+        }
+        if hasLegacyBinary {
+            _ = try? fm.removeItem(atPath: paths.legacyNotifierBinaryPath)
+        }
     }
 
     private func removeLegacySentinelAppIfNeeded() throws {

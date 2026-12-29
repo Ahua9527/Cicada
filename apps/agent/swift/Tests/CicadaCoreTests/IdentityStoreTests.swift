@@ -23,5 +23,18 @@ final class IdentityStoreTests: XCTestCase {
             message: transcript,
             signatureBase64: signature
         ))
+        XCTAssertEqual(first.publicKeyFingerprint.count, 64)
+        XCTAssertEqual(first.publicKeyFingerprint, second.publicKeyFingerprint)
+        XCTAssertEqual(
+            first.shortPublicKeyFingerprint,
+            "\(first.publicKeyFingerprint.prefix(4))…\(first.publicKeyFingerprint.suffix(4))"
+        )
+    }
+
+    func testCicadaHexMatchesReferenceFormat() {
+        let sample = Data([0x00, 0x09, 0x0A, 0x1F, 0x80, 0xAB, 0xCD, 0xEF, 0xFF])
+        let expected = sample.map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(CicadaHex.encode(sample), expected)
+        XCTAssertEqual(CicadaHex.encode(Data()), "")
     }
 }

@@ -137,6 +137,78 @@ final class DaemonControlTests: XCTestCase {
         XCTAssertEqual(response.clientGrants?.count, 40)
     }
 
+    /// 回归：超大回包（>1MB、多块 recv）与分片请求帧（split-write）均必须正确解码。
+    func testClientReadsMultiChunkMegabyteReplyAndServerHandlesSplitWriteRequest() throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cicada-big-\(UUID().uuidString.prefix(8)).sock")
+            .path
+        let grants = (0 ..< 3000).map { index in
+            ClientGrant(
+                grantId: "grant-big-\(index)",
+                deviceId: "MAC_0123456789ABCDEF0123456789ABCDEF",
+                name: "Phone \(index)",
+                tokenHash: String(repeating: "h", count: 43),
+                tokenPreview: "cicada_tk_prev...1234",
+                allowedCommands: ["ping", "status", "work_session_start", "work_session_stop"],
+                expiresAt: 2_000_000_000_000,
+                createdAt: 1,
+                updatedAt: 1
+            )
+        }
+        let server = UdsDaemonControlServer(socketPath: path)
+        try server.start { req in
+            if req.action == .grantList {
+                return DaemonControlResponse(ok: true, clientGrants: grants)
+            }
+            return DaemonControlResponse(ok: true, code: "action:\(req.action.rawValue)")
+        }
+        defer { server.stop() }
+
+        let response = try UdsDaemonControlClient(socketPath: path, timeoutMs: 5_000).grantList()
+        XCTAssertEqual(response.clientGrants?.count, 3000)
+        XCTAssertEqual(response.clientGrants?.last?.grantId, "grant-big-2999")
+
+        // 分片写入请求到 UdsDaemonControlServer，验证服务端循环 recv 至 0x0A
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.initializeMemory(as: CChar.self, repeating: 0)
+            _ = path.withCString { src in
+                strncpy(buf.baseAddress?.assumingMemoryBound(to: CChar.self), src, maxLen - 1)
+            }
+        }
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(connected, 0)
+
+        let chunks = [
+            Data(#"{"act"#.utf8),
+            Data(#"ion":"work_ses"#.utf8),
+            Data(#"sion_status"}"#.utf8) + Data([0x0A]),
+        ]
+        for chunk in chunks {
+            let written = chunk.withUnsafeBytes { send(fd, $0.baseAddress, chunk.count, 0) }
+            XCTAssertEqual(written, chunk.count)
+            usleep(5_000)
+        }
+        var replyBuf = [UInt8](repeating: 0, count: 1024)
+        let readLen = recv(fd, &replyBuf, replyBuf.count, 0)
+        XCTAssertGreaterThan(readLen, 0)
+        let replyData = Data(replyBuf.prefix(Int(readLen)).prefix(while: { $0 != 0x0A }))
+        let decoded = try JSONDecoder().decode(DaemonControlResponse.self, from: replyData)
+        XCTAssertTrue(decoded.ok)
+        XCTAssertEqual(decoded.code, "action:work_session_status")
+    }
+
     func testClientGrantControlPayloadsRoundTrip() throws {
         let request = DaemonControlRequest(
             action: .grantCreate,
@@ -382,6 +454,27 @@ final class DaemonControlTests: XCTestCase {
 
         _ = notifierServer
         _ = sentinelServer
+    }
+
+    func testSentinelInstallSkipsLegacyLaunchctlWhenNoLegacyArtifactsExist() throws {
+        let fixture = try SentinelAppManagerFixture()
+        try fixture.createSourceApp()
+
+        try fixture.manager.install(sourceAppPath: fixture.sourceAppPath)
+
+        XCTAssertFalse(fixture.runner.calls.contains(.init("/bin/launchctl", ["stop", fixture.paths.legacyNotifierLabel])))
+        XCTAssertFalse(fixture.runner.calls.contains(.init("/bin/launchctl", ["unload", fixture.paths.legacyNotifierPlistPath])))
+    }
+
+    func testSentinelStatusSkipsLaunchctlWhenSocketsAreNotReady() throws {
+        let fixture = try SentinelAppManagerFixture()
+        try fixture.createInstalledSentinel()
+
+        let status = fixture.manager.status()
+
+        XCTAssertFalse(status.running)
+        XCTAssertTrue(status.installed)
+        XCTAssertTrue(fixture.runner.calls.isEmpty, "Should not invoke launchctl when sockets are not ready")
     }
 }
 

@@ -18,22 +18,11 @@ public enum RelayIdentityError: Error, CustomStringConvertible {
 public struct RelayIdentity {
     public let identityId: String
     private let signingPrivateKey: Curve25519.Signing.PrivateKey
-
-    public var signingPublicKeyBase64: String {
-        signingPrivateKey.publicKey.rawRepresentation.base64EncodedString()
-    }
-
+    public let signingPublicKeyBase64: String
     /// SHA-256 hex fingerprint of the raw Ed25519 public key (64 lowercase hex chars).
-    public var publicKeyFingerprint: String {
-        let digest = SHA256.hash(data: signingPrivateKey.publicKey.rawRepresentation)
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
-
+    public let publicKeyFingerprint: String
     /// Human-readable short fingerprint preview (e.g. `82c1…19de`).
-    public var shortPublicKeyFingerprint: String {
-        let full = publicKeyFingerprint
-        return "\(full.prefix(4))…\(full.suffix(4))"
-    }
+    public let shortPublicKeyFingerprint: String
 
     public static func generate(identityId: String) -> RelayIdentity {
         RelayIdentity(
@@ -71,8 +60,10 @@ public struct RelayIdentity {
         guard let signingData = Data(base64Encoded: stored.signingPrivateKey) else {
             throw RelayIdentityError.invalidStoredIdentity
         }
-        self.identityId = stored.identityId
-        self.signingPrivateKey = try Curve25519.Signing.PrivateKey(rawRepresentation: signingData)
+        self.init(
+            identityId: stored.identityId,
+            signingPrivateKey: try Curve25519.Signing.PrivateKey(rawRepresentation: signingData)
+        )
     }
 
     private init(
@@ -81,6 +72,12 @@ public struct RelayIdentity {
     ) {
         self.identityId = identityId
         self.signingPrivateKey = signingPrivateKey
+        let rawPublicKey = signingPrivateKey.publicKey.rawRepresentation
+        self.signingPublicKeyBase64 = rawPublicKey.base64EncodedString()
+        let digest = SHA256.hash(data: rawPublicKey)
+        let fullFingerprint = CicadaHex.encode(digest)
+        self.publicKeyFingerprint = fullFingerprint
+        self.shortPublicKeyFingerprint = "\(fullFingerprint.prefix(4))…\(fullFingerprint.suffix(4))"
     }
 }
 
@@ -93,6 +90,13 @@ private struct StoredRelayIdentity: Codable {
 public final class RelayIdentityStore {
     private let path: String
     private let fm: FileManager
+    private let lock = NSLock()
+    private let decoder = JSONDecoder()
+    private let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return encoder
+    }()
 
     public init(path: String, fileManager: FileManager = .default) {
         self.path = path
@@ -113,21 +117,17 @@ public final class RelayIdentityStore {
     }
 
     public func load() throws -> RelayIdentity {
-        let data = try Data(contentsOf: URL(fileURLWithPath: path))
-        let stored = try JSONDecoder().decode(StoredRelayIdentity.self, from: data)
-        return try RelayIdentity(stored: stored)
+        try lock.withLock {
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            let stored = try decoder.decode(StoredRelayIdentity.self, from: data)
+            return try RelayIdentity(stored: stored)
+        }
     }
 
     public func save(_ identity: RelayIdentity) throws {
-        let data = try JSONEncoder.prettyIdentity.encode(identity.stored)
-        try AtomicFileWriter.writePrivate(data, to: path, fileManager: fm)
-    }
-}
-
-private extension JSONEncoder {
-    static var prettyIdentity: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return encoder
+        try lock.withLock {
+            let data = try encoder.encode(identity.stored)
+            try AtomicFileWriter.writePrivate(data, to: path, fileManager: fm)
+        }
     }
 }
