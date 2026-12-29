@@ -26,30 +26,36 @@ final class SentinelsModel: ObservableObject {
         do {
             let resp = try await statusProvider()
             if let snap = resp.status {
-                lastSnapshot = snap
-                state = SnapshotMapper.toState(snap)
+                let nextState = SnapshotMapper.toState(snap)
                 let triggersOn = configProvider?.sentry.hasTriggerEnabled ?? false
                 let notifOn = configProvider?.sentry.hasNotificationEnabled ?? false
-                readiness = SnapshotMapper.toReadiness(snap, triggersOn: triggersOn, notifOn: notifOn)
-                diagnostic = SnapshotMapper.toDiagnostic(snap)
-                activeTriggerCount = configProvider?.sentry.enabledTriggerCount ?? 0
+                let nextReadiness = SnapshotMapper.toReadiness(snap, triggersOn: triggersOn, notifOn: notifOn)
+                let nextDiagnostic = SnapshotMapper.toDiagnostic(snap)
+                let nextTriggerCount = configProvider?.sentry.enabledTriggerCount ?? 0
+
+                if lastSnapshot != snap { lastSnapshot = snap }
+                if state != nextState { state = nextState }
+                if readiness != nextReadiness { readiness = nextReadiness }
+                if diagnostic != nextDiagnostic { diagnostic = nextDiagnostic }
+                if activeTriggerCount != nextTriggerCount { activeTriggerCount = nextTriggerCount }
             } else {
                 // snap 为 nil：清空陈旧状态，避免 UI 展示与真实状态不一致。
-                lastSnapshot = nil
-                readiness = []
-                diagnostic = nil
-                activeTriggerCount = 0
-                state = .idle
+                if lastSnapshot != nil { lastSnapshot = nil }
+                if !readiness.isEmpty { readiness = [] }
+                if diagnostic != nil { diagnostic = nil }
+                if activeTriggerCount != 0 { activeTriggerCount = 0 }
+                if state != .idle { state = .idle }
             }
             return true
         } catch {
             // 与 snap 为 nil 的分支一致清空陈旧状态：连接失败后继续展示上一次
             // 成功的快照/就绪项/触发数会让 Overview 与菜单栏把过期状态当实时。
-            lastSnapshot = nil
-            readiness = []
-            activeTriggerCount = 0
-            state = .idle
-            diagnostic = Diagnostic(level: .warn, message: "守护服务暂未响应: " + error.localizedDescription)
+            let nextDiagnostic = Diagnostic(level: .warn, message: "守护服务暂未响应: " + error.localizedDescription)
+            if lastSnapshot != nil { lastSnapshot = nil }
+            if !readiness.isEmpty { readiness = [] }
+            if activeTriggerCount != 0 { activeTriggerCount = 0 }
+            if state != .idle { state = .idle }
+            if diagnostic != nextDiagnostic { diagnostic = nextDiagnostic }
             return false
         }
     }

@@ -1124,7 +1124,9 @@ public struct CicadaLiquidCapsuleSlider: View {
                             lastTickStep = step
                             CicadaHaptics.tick()
                         }
-                        fraction = snapped
+                        if fraction != snapped {
+                            fraction = snapped
+                        }
                     }
                     .onEnded { _ in
                         isDragging = false
