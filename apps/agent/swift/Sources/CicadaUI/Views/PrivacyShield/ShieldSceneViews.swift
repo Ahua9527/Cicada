@@ -7,6 +7,8 @@ struct WeatherCredit: View {
     let date: Date
     let isDark: Bool
     @State private var showSources = false
+    // 幕帘重开会重建窗口。按 WeatherKit 给出的日夜标识地址复用已加载的图，不缓存天气。
+    @MainActor private static var marks: [URL: Image] = [:]
 
     var body: some View {
         let weather = environment.currentWeather(at: date)
@@ -18,12 +20,7 @@ struct WeatherCredit: View {
             } label: {
                 HStack(spacing: DesignMetrics.Spacing.s2) {
                     if let credit = weather?.credit {
-                        AsyncImage(url: isDark ? credit.combinedMarkLightURL : credit.combinedMarkDarkURL) { image in
-                            image.resizable().scaledToFit().frame(height: 14)
-                                .accessibilityLabel(credit.serviceName)
-                        } placeholder: {
-                            Text(credit.serviceName)
-                        }
+                        weatherMark(credit)
                         Text("数据来源")
                     } else {
                         Text(environment.lightSource)
@@ -68,6 +65,24 @@ struct WeatherCredit: View {
         .foregroundStyle(fgColor)
         .tint(fgColor)
         .shadow(color: .black.opacity(isDark ? 0.30 : 0.08), radius: 10, y: 4)
+    }
+
+    private func weatherMark(_ credit: WeatherAttribution) -> some View {
+        let url = isDark ? credit.combinedMarkLightURL : credit.combinedMarkDarkURL
+        return Group {
+            if let image = Self.marks[url] {
+                image.resizable()
+            } else {
+                AsyncImage(url: url) { image in
+                    image.resizable().onAppear { Self.marks[url] = image }
+                } placeholder: {
+                    Text(credit.serviceName)
+                }
+            }
+        }
+        .scaledToFit()
+        .frame(height: 14)
+        .accessibilityLabel(credit.serviceName)
     }
 
     private var glass: some View {

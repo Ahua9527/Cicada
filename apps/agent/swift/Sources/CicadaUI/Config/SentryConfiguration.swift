@@ -52,6 +52,13 @@ public struct SentryConfiguration: Codable, Equatable, Hashable {
         enabledTriggerCount > 0
     }
 
+    /// 引导页、控制中心和单次守护共用同一组机型适用的触发条件。
+    public mutating func setDefaultTriggers(enabled: Bool) {
+        sentryTriggersLidEnabled = enabled && !MacHardwareProfile.current.isDesktop
+        sentryTriggersPowerEnabled = enabled
+        sentryTriggersInternetEnabled = enabled
+    }
+
     /// 已启用的触发器数量（lid / internet / power）。
     public var enabledTriggerCount: Int {
         var count = 0

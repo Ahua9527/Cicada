@@ -515,8 +515,12 @@ public final class CicadaCLI {
             // 优先从正在运行的 cicada-agent 读取真实防休眠与工作会话倒计时，避免返回 CLI 短命进程内的空状态。
             if let wsResp = try? daemonControlClient.workSessionStatus(), wsResp.ok {
                 var merged = base.data ?? [:]
-                if let noSleep = wsResp.commandResult?.data?["no_sleep_active"] {
-                    merged["lid_guard_active"] = noSleep
+                let protectionKey = MacHardwareProfile.current.isDesktop ? "no_sleep_active" : "sleep_hold_active"
+                if let active = wsResp.commandResult?.data?["lid_guard_active"] ?? wsResp.commandResult?.data?[protectionKey] {
+                    merged["lid_guard_active"] = active
+                }
+                if let continuous = wsResp.commandResult?.data?["continuous"] {
+                    merged["continuous"] = continuous
                 }
                 if let sessionId = wsResp.commandResult?.data?["work_session_id"] {
                     merged["work_session_id"] = sessionId

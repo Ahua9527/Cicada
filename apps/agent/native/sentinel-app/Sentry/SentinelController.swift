@@ -248,6 +248,15 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
         result(ok: true, code: nil, message: statusTitle)
     }
 
+    /// 仅由明确的锁屏操作触发。单纯熄屏期间登录窗口也可能临时接管会话。
+    func systemLockConfirmed() {
+        guard isMacLockedProvider() == true else { return }
+        let shield = AppModel.shared.privacyShield
+        if shield.isEngaged { shield.disengage() }
+        startFromWelcomeIfLocked()
+        sentry?.showOverlayIfNeeded()
+    }
+
     func statusSnapshot() -> SentinelStatusSnapshot {
         let config = SentryConfigurationManager.shared
         let sleepHoldId = config.sleepHoldSessionIdentifier
@@ -311,8 +320,10 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
             return sentryFactory()
         }
 
-        // 构造 sentry 并注入警戒桥接（onAlarmingActivaty 触发 UI 层 AlarmModel）。
-        let sentry = Sentry(configuration: SentryConfigurationManager.shared.cfg) { [weak self] alarmingReason in
+        // 自动守护关闭时，主动布防只为这一次补齐监测条件，不改本机偏好和告警方式。
+        var configuration = SentryConfigurationManager.shared.cfg
+        if !configuration.hasTriggerEnabled { configuration.setDefaultTriggers(enabled: true) }
+        let sentry = Sentry(configuration: configuration) { [weak self] alarmingReason in
             guard let self else { return }
             print("[*] alarming reason: \(alarmingReason)")
             viewModel.status = .activityDetected

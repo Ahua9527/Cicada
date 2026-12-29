@@ -52,7 +52,11 @@ public final class ConfigModel: ObservableObject {
     public func load() {
         isLoading = true
         defer { isLoading = false }
-        draft = (try? store.load()) ?? .defaultConfig()
+        do {
+            draft = try store.initializeLocalDefaultIfNeeded()
+        } catch {
+            connectionSaveState = .err("无法读取本机连接配置")
+        }
         if saveSentryTask == nil && sentrySaveState != .saving {
             sentry = sentryStore.load()
         }

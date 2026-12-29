@@ -47,6 +47,7 @@ struct GalleryControlCenterView: View {
     @Environment(\.sleepHoldInstallCommand) private var sleepHoldInstallCommand
     @Environment(\.launchDaemonInstaller) private var launchDaemonInstaller
     @Environment(\.launchSleepHoldInstaller) private var launchSleepHoldInstaller
+    @Environment(\.setSleepGuard) private var setSleepGuard
     @Environment(\.openSetupGuide) private var openSetupGuide
     @Environment(\.launchAtLoginToggle) private var launchAtLoginToggle
     @Environment(\.interfaceLanguageStore) private var languageStore
@@ -66,12 +67,10 @@ struct GalleryControlCenterView: View {
 
     @State private var settingsSection: UnifiedSettingsSection = .connection
     @State private var showLockConfirmSheet = false
-    @State private var isPreparingSleepGuard = false
+    @State private var sleepGuardRequest: Bool?
     @State private var isDraggingLeaseSlider = false
     @State private var copiedPairCode = false
     @State private var copiedDaemonCmd = false
-    @State private var pendingGrantShieldScope = true
-    @State private var pendingGrantHighRiskScope = true
 
     // 远程连接保存反馈
     @State private var connectionSaveBanner: (ok: Bool, text: String)?
@@ -205,7 +204,6 @@ struct GalleryControlCenterView: View {
                     isDark: isDark,
                     onConfirm: {
                         showLockConfirmSheet = false
-                        appModel.privacyShield.disengage()
                         appModel.privacyShield.onEscalateToSystemLock?()
                     },
                     onCancel: {
@@ -426,34 +424,34 @@ struct GalleryControlCenterView: View {
                 VStack(spacing: DesignMetrics.Spacing.s4) {
                     HStack(spacing: DesignMetrics.Spacing.s4) {
                         MicroBentoTile(
-                            title: hardware.sleepTileTitle,
+                            title: isTimedWakeOnly ? "定时唤醒" : hardware.sleepTileTitle,
                             value: sleepGuardSubtitle,
                             systemImage: hardware.isDesktop ? "bolt.shield" : "sunrise",
                             activeSystemImage: hardware.isDesktop ? "bolt.shield.fill" : "sunrise.fill",
-                            isOn: isSleepGuardActive,
+                            isOn: isSleepGuardActive || isTimedWakeOnly,
                             isDark: isDark,
-                            isBusy: isPreparingSleepGuard || appModel.localInstrument.isTogglingLidSleepPrevention
+                            isBusy: sleepGuardRequest != nil || appModel.localInstrument.isTogglingLidSleepPrevention
                         ) { newState in
-                            Task {
-                                await handleSleepGuardToggle(targetEnabled: newState)
-                            }
+                            sleepGuardRequest = newState
                         }
+                        .task(id: sleepGuardRequest) {
+                            guard let enabled = sleepGuardRequest else { return }
+                            await setSleepGuard?(appModel, enabled)
+                            if !Task.isCancelled { sleepGuardRequest = nil }
+                        }
+                        .onDisappear { sleepGuardRequest = nil }
 
                         MicroBentoTile(
-                            title: "离席守护",
+                            title: "锁屏时自动守护",
                             value: appModel.config.sentry.hasTriggerEnabled
-                                ? (appModel.config.sentry.hasNotificationEnabled ? "锁屏即守护" : "未配告警方式")
+                                ? (appModel.config.sentry.hasNotificationEnabled ? "已开启" : "未配告警方式")
                                 : "已关闭",
                             systemImage: "eye",
                             activeSystemImage: "eye.fill",
                             isOn: appModel.config.sentry.hasTriggerEnabled,
                             isDark: isDark
                         ) { newState in
-                            if !hardware.isDesktop {
-                                appModel.config.sentry.sentryTriggersLidEnabled = newState
-                            }
-                            appModel.config.sentry.sentryTriggersPowerEnabled = newState
-                            appModel.config.sentry.sentryTriggersInternetEnabled = newState
+                            appModel.config.sentry.setDefaultTriggers(enabled: newState)
                             if newState && !appModel.config.sentry.hasNotificationEnabled {
                                 appModel.config.sentry.sentryAlarmsSoundsEnabled = true
                                 appModel.localInstrument.toastMessage = "已开启离席守护与本机告警音（可在设置中配置 Bark 手机推送）"
@@ -464,7 +462,8 @@ struct GalleryControlCenterView: View {
                     HStack(spacing: DesignMetrics.Spacing.s4) {
                         MicroBentoTile(
                             title: "同网直连",
-                            value: appModel.localInstrument.bonjourEnabled ? "局域网可发现" : "已关闭",
+                            value: appModel.localInstrument.isLocalNetworkReady ? "局域网可发现"
+                                : (appModel.localInstrument.bonjourEnabled ? "等待后台服务" : "已关闭"),
                             systemImage: "wifi",
                             activeSystemImage: "wifi",
                             isOn: appModel.localInstrument.bonjourEnabled,
@@ -476,7 +475,7 @@ struct GalleryControlCenterView: View {
 
                         MicroBentoTile(
                             title: "到期自动锁屏",
-                            value: appModel.localInstrument.autoLockOnLeaseExpiry ? "租约到期锁屏" : "仅恢复休眠",
+                            value: appModel.localInstrument.autoLockOnLeaseExpiry ? "计时结束后锁屏" : "仅结束计时",
                             systemImage: "lock.rotation",
                             activeSystemImage: "lock.fill",
                             isOn: appModel.localInstrument.autoLockOnLeaseExpiry,
@@ -523,12 +522,6 @@ struct GalleryControlCenterView: View {
                     case .awake:
                         if privacyShield.isEngaged {
                             Task { await privacyShield.requestUnlock() }
-                        }
-                        if appModel.sentinels.state == .running || appModel.sentinels.state == .warning {
-                            Task {
-                                await appModel.sentinels.stop()
-                                await appModel.sentinels.refresh()
-                            }
                         }
                     case .privacyShield:
                         if !privacyShield.isEngaged { privacyShield.toggle() }
@@ -753,11 +746,9 @@ struct GalleryControlCenterView: View {
                                         Text(pending.clientName)
                                             .font(CicadaTypography.cardTitle)
                                             .foregroundStyle(inkPrimary)
-                                        Text("ID: \(pending.clientId)")
-                                            .font(CicadaTypography.code)
+                                        Text("请求控制这台 Mac")
+                                            .font(CicadaTypography.caption)
                                             .foregroundStyle(inkSecondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
                                     }
                                     Spacer()
                                     Button {
@@ -768,22 +759,11 @@ struct GalleryControlCenterView: View {
                                     .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
 
                                     Button {
-                                        var scopes: [ControlScope] = [.readStatus, .controlWorkSession]
-                                        if pendingGrantShieldScope { scopes.append(.controlPrivacyShield) }
-                                        if pendingGrantHighRiskScope { scopes.append(.systemHighRisk) }
-                                        appModel.localInstrument.approvePendingPairing(requestId: pending.requestId, scopes: scopes)
+                                        appModel.localInstrument.approvePendingPairing(requestId: pending.requestId)
                                     } label: {
-                                        Text("允许连接").padding(.horizontal, DesignMetrics.Spacing.s4)
+                                        Text("允许控制").padding(.horizontal, DesignMetrics.Spacing.s4)
                                     }
                                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 30))
-                                }
-
-                                HStack(spacing: 6) {
-                                    Text("允许功能：")
-                                        .font(CicadaTypography.caption)
-                                        .foregroundStyle(inkSecondary)
-                                    scopeToggleChip("隐私幕帘", isOn: $pendingGrantShieldScope)
-                                    scopeToggleChip("锁屏守护", isOn: $pendingGrantHighRiskScope)
                                 }
                             }
                             .padding(DesignMetrics.Spacing.s4)
@@ -1889,107 +1869,30 @@ struct GalleryControlCenterView: View {
     }
 
     private var isSleepGuardActive: Bool {
-        if hardware.isDesktop {
-            return appModel.sleepHold.isActive || appModel.localInstrument.nativePowerAssertionActive
-        }
-        return appModel.sleepHold.isActive
+        appModel.isSleepGuardEnabled
+    }
+
+    private var isTimedWakeOnly: Bool {
+        localInstrument.activeLeaseRemainingSeconds > 0 && !isSleepGuardActive
     }
 
     private var sleepGuardSubtitle: String {
-        if isPreparingSleepGuard || appModel.localInstrument.isTogglingLidSleepPrevention {
+        if sleepGuardRequest != nil || appModel.localInstrument.isTogglingLidSleepPrevention {
             return "切换中…"
         }
+        if isTimedWakeOnly {
+            return hardware.isDesktop ? "定时运行中" : "合盖仍会休眠"
+        }
         if isSleepGuardActive {
-            return hardware.sleepTileActiveSubtitle
+            return localInstrument.activeLeaseRemainingSeconds > 0 ? "定时运行中" : "持续开启"
+        }
+        if sentinels.state != .idle && (appModel.isSleepHoldActive || (hardware.isDesktop && localInstrument.nativePowerAssertionActive)) {
+            return "离席守护中"
         }
         if !hardware.isDesktop && !appModel.isSleepHoldReady {
             return "点击开启"
         }
         return "跟随系统"
-    }
-
-    /// 完整闭环处理「防合盖 / 防休眠」开关：
-    /// 1. 后台 `cicada-agent` 未启动时自动拉起；
-    /// 2. 笔记本开启防合盖时若 `cicada-sleephold` 守护未就绪，自动注册 `SMAppService.daemon` 并等待 socket 响应；
-    /// 3. 真正开启/关闭断言并刷新 `sleepHold` 真实状态，绝不谎报成功。
-    @MainActor
-    private func handleSleepGuardToggle(targetEnabled: Bool) async {
-        guard !isPreparingSleepGuard else { return }
-        isPreparingSleepGuard = true
-        defer { isPreparingSleepGuard = false }
-
-        let requireSleepHold = !hardware.isDesktop
-
-        if targetEnabled {
-            if !appModel.localInstrument.isLocalDaemonReady, let launchDaemonInstaller {
-                let daemonOutcome = await Task.detached(priority: .userInitiated) {
-                    launchDaemonInstaller()
-                }.value
-                switch daemonOutcome {
-                case .enabled:
-                    for _ in 0 ..< 8 {
-                        try? await Task.sleep(nanoseconds: 200_000_000)
-                        await appModel.localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
-                        if appModel.localInstrument.isLocalDaemonReady { break }
-                    }
-                case .requiresApproval:
-                    appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-                    return
-                case .failed:
-                    appModel.localInstrument.toastMessage = "后台服务启动未成功，请稍后重试"
-                    return
-                }
-            }
-
-            if requireSleepHold {
-                await appModel.sleepHold.refresh()
-                if !appModel.isSleepHoldReady {
-                    guard let launchSleepHoldInstaller else {
-                        appModel.localInstrument.toastMessage = "请先在「设置 → 系统」中开启唤醒服务"
-                        return
-                    }
-                    let installOutcome = await Task.detached(priority: .userInitiated) {
-                        launchSleepHoldInstaller()
-                    }.value
-                    switch installOutcome {
-                    case .enabled:
-                        for _ in 0 ..< 10 {
-                            try? await Task.sleep(nanoseconds: 250_000_000)
-                            if await appModel.sleepHold.refresh(), appModel.isSleepHoldReady {
-                                break
-                            }
-                        }
-                        if !appModel.isSleepHoldReady {
-                            appModel.localInstrument.toastMessage = "服务正在启动，请稍后再点一次"
-                            return
-                        }
-                    case .requiresApproval:
-                        appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-                        return
-                    case .failed:
-                        appModel.localInstrument.toastMessage = "开启防合盖服务未成功，请稍后重试"
-                        return
-                    }
-                }
-            }
-        }
-
-        let outcome = await appModel.localInstrument.toggleLidSleepPreventionAsync(
-            enabled: targetEnabled,
-            requireSleepHold: requireSleepHold
-        )
-        await appModel.sleepHold.refresh()
-
-        if targetEnabled, case .sleepHoldUnavailable = outcome, requireSleepHold {
-            if let launchSleepHoldInstaller {
-                let retryInstall = await Task.detached(priority: .userInitiated) {
-                    launchSleepHoldInstaller()
-                }.value
-                if case .requiresApproval = retryInstall {
-                    appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-                }
-            }
-        }
     }
 
     private var heroHeading: some View {
@@ -2013,7 +1916,7 @@ struct GalleryControlCenterView: View {
         switch currentAwayMode {
         case .awake:
             if appModel.localInstrument.activeLeaseRemainingSeconds > 0 {
-                return "\(hostName) · 定时保持唤醒，到时恢复休眠"
+                return "\(hostName) · 定时保持唤醒"
             }
             if isSleepGuardActive {
                 return "\(hostName) · \(hardware.sleepTileActiveSubtitle)"
@@ -2021,31 +1924,12 @@ struct GalleryControlCenterView: View {
             return "\(hostName) · 拖动下方滑块可开启定时唤醒"
         case .privacyShield: return "\(hostName) · \(privacyShield.inputMode.statusText)"
         case .systemLock:
-            return appModel.sentinels.state == .warning
-                ? "\(hostName) · 检测到异常，点击「常亮」可解除守护"
-                : "\(hostName) · 离席守护已开启"
+            switch appModel.sentinels.state {
+            case .warning: return "\(hostName) · 检测到异常"
+            case .running: return "\(hostName) · 离席守护已开启"
+            case .idle: return "\(hostName) · 系统已锁屏"
+            }
         }
-    }
-
-    private func scopeToggleChip(_ title: String, isOn: Binding<Bool>) -> some View {
-        Button {
-            isOn.wrappedValue.toggle()
-        } label: {
-            Text(title)
-                .font(CicadaTypography.caption)
-                .padding(.horizontal, 10)
-                .frame(height: 24)
-                .background(isOn.wrappedValue ? CicadaPalette.jadeMid.opacity(isDark ? 0.22 : 0.13) : elevatedCard)
-                .foregroundStyle(isOn.wrappedValue ? CicadaPalette.jadeAccent(isDark: isDark) : inkSecondary)
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule().strokeBorder(
-                        isOn.wrappedValue ? CicadaPalette.jadeMid.opacity(0.32) : hairline,
-                        lineWidth: 0.8
-                    )
-                )
-        }
-        .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.94, hoverScale: 1.03))
     }
 
     private func makeQRCodeImage(from text: String) -> NSImage? {
@@ -2338,7 +2222,7 @@ private struct SystemLockSlideConfirmModal: View {
                         .font(CicadaTypography.sectionTitle)
                         .tracking(-0.3)
                         .foregroundStyle(CicadaPalette.inkPrimary(isDark: isDark))
-                    Text("锁定屏幕并开启离席守护，暂停桌面操作。")
+                    Text("锁定 Mac，验证身份后才能继续操作。")
                         .font(CicadaTypography.body)
                         .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
                 }

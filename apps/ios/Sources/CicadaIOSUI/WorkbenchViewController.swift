@@ -2,6 +2,13 @@
 import CicadaClientCore
 import UIKit
 
+extension ControlCommandResponse {
+    func lidGuardWarning(for device: MacDeviceRecord?) -> String? {
+        guard device?.formFactor == .macBookPro, data?["sleep_hold_state"] == "unavailable" else { return nil }
+        return "已保持唤醒，防合盖服务未就绪，请在 Mac 上开启防合盖"
+    }
+}
+
 /// 只有当前可见页面才刷新。手动切换时优先复核系统锁，慢速连接上的轮询不抢占用户操作。
 @MainActor
 final class DeviceStatusSync {
@@ -43,11 +50,8 @@ final class DeviceStatusSync {
         switch device.protectionMode {
         case .systemLock: interval = 3
         case .privacyShield: interval = 5
-        case .awake where device.sentryArmed || device.sentryAlarming: interval = 10
-        case .awake:
-            timer?.invalidate()
-            timer = nil
-            return
+        case .awake where device.sentryArmed || device.sentryAlarming || device.leaseMinutes > 0: interval = 10
+        case .awake: interval = 15
         }
         guard timer?.timeInterval != interval else { return }
         timer?.invalidate()
@@ -641,17 +645,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         protectionSegment.onSelectionChanged = { [weak self] index in
             self?.handleProtectionModeSelection(index)
         }
-        protectionSegment.onSegmentTapped = { [weak self] index in
-            guard let self else { return }
-            let modes = ProtectionVisualMode.allCases
-            if index < modes.count, modes[index] == .systemLock, !self.showingLockConfirmation {
-                self.showingLockConfirmation = true
-                UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4) {
-                    self.slideToLockView.isHidden = false
-                    self.contentStack.layoutIfNeeded()
-                }
-            }
-        }
+        protectionSegment.onSegmentTapped = protectionSegment.onSelectionChanged
 
         slideToLockView.onConfirmed = { [weak self] in
             guard let self, let device = self.client.directory.activeDevice else {
@@ -720,7 +714,11 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         let active = client.directory.activeDevice
         let activeForm = active?.formFactor ?? .macBookPro
         let guardWord = (activeForm == .macStudio || activeForm == .macMini) ? "熄屏保持运行" : "合盖保持运行"
-        if clampedNonNegative == 0 {
+        if clampedNonNegative == 0, active?.lidCloseGuardEnabled == true {
+            leaseValueLabel.text = "--:--"
+            leaseMinutesBadge.text = "已开启\(guardWord) · 未定时"
+            leaseMinutesBadge.textColor = GalleryPalette.jadeText
+        } else if clampedNonNegative == 0 {
             leaseMinutesBadge.text = "未定时 · 拖动滑块开启\(guardWord)"
             leaseMinutesBadge.textColor = GalleryPalette.inkSecondary
         } else if active?.lidCloseGuardEnabled == true {
@@ -728,7 +726,9 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             leaseMinutesBadge.text = "\(clampedNonNegative) 分钟\(extraHint) · 已开启\(guardWord)"
             leaseMinutesBadge.textColor = GalleryPalette.jadeText
         } else {
-            leaseMinutesBadge.text = "\(clampedNonNegative) 分钟 · 拖动即开启\(guardWord)"
+            leaseMinutesBadge.text = leaseSlider.isAdjusting
+                ? "\(clampedNonNegative) 分钟 · 松开后开始计时"
+                : (activeForm == .macBookPro ? "定时唤醒中 · 合盖仍会休眠" : "定时唤醒中")
             leaseMinutesBadge.textColor = GalleryPalette.inkSecondary
         }
     }
@@ -778,13 +778,12 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             }
             routeBadgeButton.configuration = config
 
-            // 滑块轨道范围 15m~240m，但倒计时数值真实反映电脑剩余租约（不把 <30m 虚报成 00:30，也不截断 >4h）。
-            leaseSlider.setMinutes(max(15, active.leaseMinutes), animated: false)
-            updateLeaseDisplay(minutes: active.leaseMinutes)
-
-            if active.protectionMode == .systemLock {
-                showingLockConfirmation = false
+            // 只有滑块限制在 30 分钟到 4 小时，倒计时始终显示电脑实际剩余时长。
+            if !leaseSlider.isAdjusting {
+                leaseSlider.setMinutes(active.leaseMinutes, animated: false)
+                updateLeaseDisplay(minutes: active.leaseMinutes)
             }
+            // 手动展开的锁屏确认条只在确认成功、切换模式或换设备时收起。
             let effectiveMode: ProtectionVisualMode = showingLockConfirmation ? .systemLock : active.protectionMode
             let modeIdx = ProtectionVisualMode.allCases.firstIndex(of: effectiveMode) ?? 0
             protectionSegment.setSelectedIndex(modeIdx, animated: false)
@@ -932,7 +931,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         meta.font = GalleryTypography.caption
 
         let progress = UIProgressView(progressViewStyle: .bar)
-        let isActivelyHolding = device.isOnline && device.lidCloseGuardEnabled && device.leaseMinutes > 0
+        let isActivelyHolding = device.isOnline && device.leaseMinutes > 0
         progress.progress = isActivelyHolding
             ? Float(min(max(Double(device.leaseMinutes) / 240.0, 0.08), 1.0))
             : 0.0
@@ -978,19 +977,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     private func commitLeaseMinutes(_ minutes: Int) {
-        guard let device = client.directory.activeDevice else { return }
-        let previousMinutes = device.leaseMinutes
-        let previousLidGuard = device.lidCloseGuardEnabled
-        client.directory.update(deviceId: device.deviceId) {
-            $0.leaseMinutes = minutes
-            $0.lidCloseGuardEnabled = true
-        }
-        dispatchCommand("work_session_start", params: ["lease_minutes": String(minutes)], domain: "lease") { [weak self] in
-            self?.client.directory.update(deviceId: device.deviceId) {
-                $0.leaseMinutes = previousMinutes
-                $0.lidCloseGuardEnabled = previousLidGuard
-            }
-        }
+        dispatchCommand("work_session_start", params: ["lease_minutes": String(minutes)], domain: "lease")
     }
 
     private func handleProtectionModeSelection(_ index: Int) {
@@ -1001,16 +988,17 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         let actualMode = device.protectionMode
         let selected = modes[index]
 
-        if actualMode == .systemLock, selected != .systemLock {
-            // 不用缓存的锁屏状态拒绝切换。确认刚刚在 Mac 解锁后，继续完成这一次点选。
+        if selected != .systemLock, actualMode == .systemLock || selected == actualMode {
+            // Mac 可能刚刚解锁或切换了模式。重选当前项也要按电脑此刻的状态处理。
+            showingLockConfirmation = false
             reloadFromDirectory()
             refreshControl.endRefreshing()
             statusSync.recheckLock(client, deviceId: device.deviceId) { [weak self] error in
-                guard let self, self.client.directory.activeDevice?.deviceId == device.deviceId else { return }
+                guard let self, let refreshed = self.client.directory.activeDevice, refreshed.deviceId == device.deviceId else { return }
                 self.reloadFromDirectory()
                 if let error {
                     self.showToast(error, isError: true)
-                } else if self.client.directory.activeDevice?.protectionMode != .systemLock {
+                } else if refreshed.protectionMode != selected {
                     self.handleProtectionModeSelection(index)
                 }
             }
@@ -1036,10 +1024,9 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 self.slideToLockView.isHidden = true
                 self.contentStack.layoutIfNeeded()
             }
-            if actualMode == .privacyShield { return }
             protectionSegment.setSelectedIndex(index, animated: true)
             client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .privacyShield }
-            dispatchCommand("privacy_shield_enable", params: ["theme": device.shieldTheme.rawValue], domain: "protection", rollback: { [weak self] in
+            dispatchCommand("privacy_shield_enable", domain: "protection", rollback: { [weak self] in
                 self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = actualMode }
             })
         case .systemLock:
@@ -1079,34 +1066,33 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             let result = await self.client.execute(request, isHighRisk: isHighRisk)
             await MainActor.run {
                 onComplete?()
+                guard self.domainEpochs[domainKey] == nextDomainEpoch else { return }
                 let isStillActive = (self.client.directory.activeDevice?.deviceId == targetDeviceId)
-                let isLatestInDomain = (self.domainEpochs[domainKey] == nextDomainEpoch)
                 switch result {
                 case let .success(output):
                     if output.response.ok {
-                        if isLatestInDomain {
-                            onSuccess?()
-                        }
-                        if isStillActive, let msg = output.response.message, !msg.isEmpty {
-                            self.showToast(msg, isError: false)
+                        onSuccess?()
+                        if isStillActive {
+                            if let warning = output.response.lidGuardWarning(for: device) {
+                                self.showToast(warning, isError: true)
+                            } else if let msg = output.response.message, !msg.isEmpty {
+                                self.showToast(msg, isError: false)
+                            }
                         }
                     } else {
-                        if isLatestInDomain {
-                            rollback?()
-                        }
+                        rollback?()
                         if isStillActive {
                             self.showToast(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
                         }
                     }
                 case let .failure(error):
-                    if isLatestInDomain {
-                        rollback?()
-                    }
+                    rollback?()
                     if isStillActive {
                         self.showToast(Self.describe(error), isError: true)
                     }
                 }
                 self.reloadFromDirectory()
+                if isStillActive { self.syncActiveDeviceStatusSilently() }
             }
         }
     }

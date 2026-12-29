@@ -78,6 +78,7 @@ public struct ClientGrantAuthorization {
     public let allowed: Bool
     public let code: String?
     public let error: String?
+    public internal(set) var allowedCommands: [String] = []
 }
 
 public final class ClientGrantStore {
@@ -217,7 +218,7 @@ public final class ClientGrantStore {
         if !grant.allowedCommands.contains(command) {
             return ClientGrantAuthorization(allowed: false, code: "command_not_allowed", error: "Client grant does not allow this command.")
         }
-        return ClientGrantAuthorization(allowed: true, code: nil, error: nil)
+        return ClientGrantAuthorization(allowed: true, code: nil, error: nil, allowedCommands: grant.allowedCommands)
     }
 
     /// LAN / VPN 直连令牌哈希鉴权。
@@ -256,7 +257,7 @@ public final class ClientGrantStore {
         if !grant.allowedCommands.contains(command) {
             return ClientGrantAuthorization(allowed: false, code: "command_not_allowed", error: "Client grant does not allow this command.")
         }
-        return ClientGrantAuthorization(allowed: true, code: nil, error: nil)
+        return ClientGrantAuthorization(allowed: true, code: nil, error: nil, allowedCommands: grant.allowedCommands)
     }
 
     /// LAN / VPN 签名鉴权（绝不在局域网传输明文 Bearer Token）：
@@ -294,7 +295,7 @@ public final class ClientGrantStore {
         if !grant.allowedCommands.contains(command) {
             return ClientGrantAuthorization(allowed: false, code: "command_not_allowed", error: "Client grant does not allow this command.")
         }
-        return ClientGrantAuthorization(allowed: true, code: nil, error: nil)
+        return ClientGrantAuthorization(allowed: true, code: nil, error: nil, allowedCommands: grant.allowedCommands)
     }
 
     public static func lanHMACSignature(tokenHash: String, message: String) -> Data {

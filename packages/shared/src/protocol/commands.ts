@@ -10,6 +10,7 @@ export const COMMANDS = [
   'sentry_status',
   'sentry_unlock',
   'wake',
+  // continuous=true 持续开启，否则按 lease_minutes 计时。停止时仅显式要求才撤帘。
   'work_session_start',
   'work_session_stop',
   'privacy_shield_enable',

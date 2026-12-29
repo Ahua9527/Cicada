@@ -88,12 +88,12 @@ private enum OnboardingStep: Int, CaseIterable, Identifiable {
 struct OnboardingPermissionsSheet: View {
     @ObservedObject var appModel: AppModel
     @ObservedObject private var localInstrument: LocalInstrumentModel
-    let onClose: (Bool) -> Void
+    let onClose: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.launchDaemonInstaller) private var launchDaemonInstaller
-    @Environment(\.launchSleepHoldInstaller) private var launchSleepHoldInstaller
+    @Environment(\.setSleepGuard) private var setSleepGuard
     @Environment(\.daemonInstallCommand) private var daemonInstallCommand
     @Environment(\.copyTextToPasteboard) private var copyTextToPasteboard
 
@@ -107,7 +107,7 @@ struct OnboardingPermissionsSheet: View {
     @State private var isDaemonPortReachable = false
     @State private var isSleepHoldSocketReady = false
     @State private var isInstallingAgent = false
-    @State private var isInstallingSleepHold = false
+    @State private var sleepGuardRequest: Bool?
     @State private var actionFeedback: String?
     @State private var copiedPairCode = false
     @State private var copiedFallbackCmd = false
@@ -115,7 +115,7 @@ struct OnboardingPermissionsSheet: View {
     @State private var sentryToggleEnabled = false
     @StateObject private var locationPermission = OnboardingLocationPermissionController()
 
-    init(appModel: AppModel, onClose: @escaping (Bool) -> Void) {
+    init(appModel: AppModel, onClose: @escaping () -> Void) {
         self.appModel = appModel
         self._localInstrument = ObservedObject(wrappedValue: appModel.localInstrument)
         self.onClose = onClose
@@ -137,14 +137,10 @@ struct OnboardingPermissionsSheet: View {
         isSleepHoldSocketReady
     }
 
-    private var hasCompletedCoreSetup: Bool {
-        OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
-            isDaemonReady: isAgentReady,
-            isDesktop: hardware.isDesktop,
-            isSleepHoldReady: isSleepHoldReady,
-            isLocationAuthorized: locationPermission.isAuthorized,
-            isCameraAuthorized: cameraAuthStatus == .authorized
-        ) || (isAgentReady && (hardware.isDesktop || isSleepHoldReady))
+    private func finishSetup() {
+        // 「稍后设置」也结束首次引导，用户仍可从设置中手动打开。
+        OnboardingCompletionPolicy.markCompleted()
+        onClose()
     }
 
     var body: some View {
@@ -192,12 +188,12 @@ struct OnboardingPermissionsSheet: View {
                 }
             }
         }
-        .frame(width: 920, height: 600)
+        .frame(minWidth: 920, maxWidth: .infinity, minHeight: 600, maxHeight: .infinity)
         .onAppear {
             locationPermission.onAuthorized = { [weak appModel] in
                 appModel?.privacyShield.onRequestWeather?()
             }
-            sleepToggleEnabled = appModel.isSleepHoldActive || localInstrument.nativePowerAssertionActive
+            sleepToggleEnabled = appModel.isSleepGuardEnabled
             sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
         }
         .onChange(of: step) { _ in
@@ -207,10 +203,9 @@ struct OnboardingPermissionsSheet: View {
             controlAuthorized = PrivacyShieldInputFilter.isAuthorized
         }
         .task {
-            await refreshAllStatuses()
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
                 await refreshAllStatuses()
+                try? await Task.sleep(for: .seconds(2))
             }
         }
     }
@@ -253,7 +248,7 @@ struct OnboardingPermissionsSheet: View {
             HStack {
                 Spacer()
                 Button {
-                    onClose(step == .pair || hasCompletedCoreSetup)
+                    finishSetup()
                 } label: {
                     Text(step == .pair ? "完成" : "稍后设置")
                         .padding(.horizontal, DesignMetrics.Spacing.s3)
@@ -487,31 +482,29 @@ struct OnboardingPermissionsSheet: View {
                             width: 52,
                             height: 28
                         ) { enabled in
-                            Task {
-                                let outcome = await localInstrument.toggleLidSleepPreventionAsync(
-                                    enabled: enabled,
-                                    requireSleepHold: !hardware.isDesktop
-                                )
-                                switch outcome {
-                                case .activated, .deactivated:
-                                    actionFeedback = localInstrument.toastMessage
-                                case .sleepHoldUnavailable, .daemonUnavailable, .failed:
-                                    sleepToggleEnabled = !enabled
-                                    actionFeedback = localInstrument.toastMessage ?? "请先返回上一步开启后台服务后再试"
-                                }
-                            }
+                            sleepGuardRequest = enabled
                         }
                     } else {
                         Button {
-                            enableSleepHoldService()
+                            sleepGuardRequest = true
                         } label: {
-                            Text(isInstallingSleepHold ? "开启中…" : "一键开启")
+                            Text(sleepGuardRequest != nil ? "开启中…" : (sleepHoldSMStatus == .requiresApproval ? "前往允许" : "一键开启"))
                                 .padding(.horizontal, DesignMetrics.Spacing.s4)
                         }
                         .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
-                        .disabled(isInstallingSleepHold)
                     }
                 }
+                .disabled(sleepGuardRequest != nil)
+                .task(id: sleepGuardRequest) {
+                    guard let enabled = sleepGuardRequest else { return }
+                    let toggle = setSleepGuard ?? MaintenanceHostInjections.setSleepGuard
+                    await toggle(appModel, enabled)
+                    guard !Task.isCancelled else { return }
+                    actionFeedback = localInstrument.toastMessage
+                    await refreshAllStatuses()
+                    sleepGuardRequest = nil
+                }
+                .onDisappear { sleepGuardRequest = nil }
                 .padding(.vertical, DesignMetrics.Spacing.s4)
 
             Rectangle().fill(hairline).frame(height: 1)
@@ -581,14 +574,14 @@ struct OnboardingPermissionsSheet: View {
                     Text("异常抓拍")
                         .font(CicadaTypography.cardTitle)
                         .foregroundStyle(inkPrimary)
-                    Text("锁屏后有人乱动电脑时自动录制现场视频")
+                    Text("允许使用相机后，可在设置中开启异常抓拍")
                         .font(CicadaTypography.caption)
                         .foregroundStyle(inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: DesignMetrics.Spacing.s4)
                 if cameraAuthStatus == .authorized {
-                    readyBadge("已开启")
+                    readyBadge("已授权")
                 } else if cameraAuthStatus == .notDetermined {
                     Button {
                         requestCameraAccess()
@@ -631,11 +624,7 @@ struct OnboardingPermissionsSheet: View {
                     width: 52,
                     height: 28
                 ) { enabled in
-                    if !hardware.isDesktop {
-                        appModel.config.sentry.sentryTriggersLidEnabled = enabled
-                    }
-                    appModel.config.sentry.sentryTriggersPowerEnabled = enabled
-                    appModel.config.sentry.sentryTriggersInternetEnabled = enabled
+                    appModel.config.sentry.setDefaultTriggers(enabled: enabled)
                     if enabled && !appModel.config.sentry.hasNotificationEnabled {
                         appModel.config.sentry.sentryAlarmsSoundsEnabled = true
                     }
@@ -677,7 +666,7 @@ struct OnboardingPermissionsSheet: View {
                                 color: (localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark).opacity(0.6),
                                 radius: 4
                             )
-                        Text(localInstrument.hasActiveDaemonChallenge ? "扫码连接" : "等待服务")
+                        Text(localInstrument.hasActiveDaemonChallenge ? "扫码连接" : (isAgentReady ? "等待配对" : "等待服务"))
                             .font(CicadaTypography.caption)
                             .foregroundStyle(Color.white.opacity(0.72))
                     }
@@ -697,7 +686,7 @@ struct OnboardingPermissionsSheet: View {
                                     .font(CicadaTypography.caption)
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
-                                Text("请求访问本机")
+                                Text("请求控制这台 Mac")
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(Color.white.opacity(0.60))
                             }
@@ -710,12 +699,9 @@ struct OnboardingPermissionsSheet: View {
                             .buttonStyle(CicadaSoftPillButtonStyle(isDark: true, height: 28))
 
                             Button {
-                                localInstrument.approvePendingPairing(
-                                    requestId: pending.requestId,
-                                    scopes: ControlScope.iosDefaultScopes
-                                )
+                                localInstrument.approvePendingPairing(requestId: pending.requestId)
                             } label: {
-                                Text("允许连接").padding(.horizontal, DesignMetrics.Spacing.s3)
+                                Text("允许控制").padding(.horizontal, DesignMetrics.Spacing.s3)
                             }
                             .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 28))
                         }
@@ -767,17 +753,23 @@ struct OnboardingPermissionsSheet: View {
                 .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
             } else if isAgentReady {
                 VStack(spacing: DesignMetrics.Spacing.s3) {
-                    Image(systemName: "qrcode")
+                    Image(systemName: localInstrument.bonjourEnabled ? "qrcode" : "wifi.slash")
                         .font(.system(size: 38, weight: .ultraLight))
                         .foregroundStyle(CicadaPalette.jadeDarkBright)
-                    Text("等待配对")
+                    Text(localInstrument.bonjourEnabled ? "等待配对" : "同网直连已关闭")
                         .font(CicadaTypography.body)
                         .foregroundStyle(Color.white.opacity(0.82))
                     Button {
-                        copiedPairCode = false
-                        localInstrument.rotatePairingCode()
+                        if localInstrument.isLocalNetworkReady {
+                            copiedPairCode = false
+                            localInstrument.rotatePairingCode()
+                        } else {
+                            localInstrument.bonjourEnabled = true
+                            localInstrument.persistLocalPolicy()
+                        }
                     } label: {
-                        Text("重试").padding(.horizontal, DesignMetrics.Spacing.s5)
+                        Text(localInstrument.bonjourEnabled ? "重试" : "开启同网直连")
+                            .padding(.horizontal, DesignMetrics.Spacing.s5)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 36))
                 }
@@ -879,7 +871,7 @@ struct OnboardingPermissionsSheet: View {
                         }
                     } else {
                         CicadaHaptics.confirm()
-                        onClose(true)
+                        finishSetup()
                     }
                 } label: {
                     HStack(spacing: 7) {
@@ -936,29 +928,6 @@ struct OnboardingPermissionsSheet: View {
         }
     }
 
-    private func enableSleepHoldService() {
-        isInstallingSleepHold = true
-        actionFeedback = "正在开启\(hardware.onboardingSleepTitle)…"
-        let installer = launchSleepHoldInstaller ?? MaintenanceHostInjections.launchSleepHoldInstaller
-        Task {
-            let outcome = await Task.detached(priority: .userInitiated) {
-                installer()
-            }.value
-            switch outcome {
-            case .enabled:
-                actionFeedback = "已开启\(hardware.onboardingSleepTitle)"
-                _ = await localInstrument.setLidSleepPreventionAsync(enabled: true)
-            case .requiresApproval:
-                actionFeedback = "请在系统设置「登录项与扩展」中允许后台运行"
-            case .failed:
-                actionFeedback = "开启未成功，请稍后重试"
-            }
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            await refreshAllStatuses()
-            isInstallingSleepHold = false
-        }
-    }
-
     private func requestCameraAccess() {
         Task {
             _ = await AVCaptureDevice.requestAccess(for: .video)
@@ -976,25 +945,16 @@ struct OnboardingPermissionsSheet: View {
         if step == .welcome {
             appModel.config.load()
         }
+        await localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
         if !localInstrument.isTogglingLidSleepPrevention {
-            sleepToggleEnabled = appModel.isSleepHoldActive || localInstrument.nativePowerAssertionActive
+            sleepToggleEnabled = appModel.isSleepGuardEnabled
         }
         sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
-        await localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
         isDaemonPortReachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 18787))
         let candidateSockets = [RuntimePaths.systemSleepHoldSocketPath, RuntimePaths.sleepHoldSocketPath]
         isSleepHoldSocketReady = await Task.detached(priority: .utility) {
             candidateSockets.contains { Self.probeSleepHoldPing(path: $0) }
         }.value
-        if OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
-            isDaemonReady: isAgentReady,
-            isDesktop: hardware.isDesktop,
-            isSleepHoldReady: isSleepHoldReady,
-            isLocationAuthorized: locationPermission.isAuthorized,
-            isCameraAuthorized: cameraAuthStatus == .authorized
-        ) {
-            OnboardingCompletionPolicy.markCompleted()
-        }
     }
 
     private nonisolated static func probeSleepHoldPing(path: String) -> Bool {

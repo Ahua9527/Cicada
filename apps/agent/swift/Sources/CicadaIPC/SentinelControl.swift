@@ -9,6 +9,7 @@ public enum SentinelControlAction: String, Codable, CaseIterable {
     case unlock = "sentry_unlock"
     case privacyShieldEnable = "privacy_shield_enable"
     case privacyShieldDisable = "privacy_shield_disable"
+    case systemLockConfirmed = "system_lock_confirmed"
 }
 
 public struct SentinelControlRequest: Codable, Equatable {

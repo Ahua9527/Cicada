@@ -1,4 +1,6 @@
 import AppKit
+import Carbon.HIToolbox
+import CicadaSystem
 import CicadaUI
 import Combine
 import LocalAuthentication
@@ -33,8 +35,12 @@ final class PrivacyShieldWindowController: NSObject {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             workspace.addObserver(self, selector: #selector(resumeWorkspace), name: name, object: nil)
         }
+        workspace.addObserver(self, selector: #selector(displayDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(suspendInput), name: .init("com.apple.screenIsLocked"), object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(displayDidWake), name: .init("com.apple.screenIsUnlocked"), object: nil
         )
     }
 
@@ -62,31 +68,20 @@ final class PrivacyShieldWindowController: NSObject {
         model.onAuthenticateUnlock = { [weak self] in
             await self?.authenticateOwnerOutcome() == .authenticated
         }
-        model.onEscalateToSystemLock = { [weak self] in
-            if SentryConfigurationManager.shared.hasTriggerEnabled {
-                _ = SentinelController.shared.start()
-            }
-            // 先触发系统锁屏，待 loginwindow 锁屏帷幕真正覆盖后再撤除隐私幕帘，严禁闪现未保护桌面。
-            Self.triggerImmediateScreenLock()
-            Task { @MainActor [weak self] in
-                for _ in 0 ..< 12 {
-                    try? await Task.sleep(nanoseconds: 40_000_000)
-                    if DeviceCheck.isMacLocked() == true {
-                        break
-                    }
+        model.onEscalateToSystemLock = { [weak model] in
+            Task { @MainActor in
+                let result = await Task.detached(priority: .userInitiated) {
+                    MacOSCommandGateway.lockCurrentSession()
+                }.value
+                if result.success {
+                    SentinelController.shared.systemLockConfirmed()
+                } else if model?.isEngaged == true {
+                    model?.authErrorMessage = result.message
+                } else {
+                    AppModel.shared.localInstrument.toastMessage = result.message
                 }
-                self?.boundModel?.disengage()
             }
         }
-    }
-
-    private static func triggerImmediateScreenLock() {
-        typealias LockFn = @convention(c) () -> Void
-        let path = "/System/Library/PrivateFrameworks/login.framework/Versions/A/login"
-        guard let handle = dlopen(path, RTLD_LAZY) else { return }
-        defer { dlclose(handle) }
-        guard let sym = dlsym(handle, "SACLockScreenImmediate") else { return }
-        unsafeBitCast(sym, to: LockFn.self)()
     }
 
     // 新屏先补帘，待系统给出稳定的屏幕列表后再移除断开屏的窗口。
@@ -131,6 +126,14 @@ final class PrivacyShieldWindowController: NSObject {
     @objc private func resumeWorkspace() {
         workspacePaused = false
         checkSession()
+    }
+
+    @objc private func displayDidWake() {
+        checkSession()
+        // 亮屏后恢复原本等待指纹的窗口。远程键鼠已接管时不抢回焦点。
+        if let primaryWindow, primaryWindow.acceptsTouchIDFocus, !primaryWindow.isKeyWindow {
+            activatePrimaryWindow()
+        }
     }
 
     @objc private func suspendInput() {
@@ -196,8 +199,7 @@ final class PrivacyShieldWindowController: NSObject {
                     Task { await model.requestUnlock() }
                 }
             case .lockRequested:
-                // 保留系统锁屏快捷键。登录界面接管前不能先撤帘。
-                Self.triggerImmediateScreenLock()
+                model.onEscalateToSystemLock?()
             case .disabled:
                 self.fallBackToLocal()
             }
@@ -209,6 +211,8 @@ final class PrivacyShieldWindowController: NSObject {
         model.inputMode = .remote
         windows.values.forEach { $0.applyInputMode(.remote, filterActive: true) }
         restorePresentation()
+        // 本机、手机、命令行和唤醒都在窗口就绪后进入这里。切换材质不会重新抢焦点。
+        focusForTouchID()
     }
 
     // 系统仍会移动指针。用同一事件的绝对坐标定位手势，避免累计鼠标位移造成偏移。
@@ -248,6 +252,23 @@ final class PrivacyShieldWindowController: NSObject {
         takeLocalFocus(.localOnly(reason))
     }
 
+    // 有输入过滤权限时幕帘仍需穿透远程点击。只让主屏临时成为键盘焦点，
+    // 使系统内嵌指纹控件可见，不切走输入过滤器，也不禁止切换应用。
+    private func focusForTouchID() {
+        guard boundModel?.inputMode == .remote, let primaryWindow,
+              LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else { return }
+        primaryWindow.acceptsTouchIDFocus = true
+        inputFilter.onFirstRemoteInput = { [weak self] in self?.releaseTouchIDFocus() }
+        activatePrimaryWindow()
+    }
+
+    private func releaseTouchIDFocus() {
+        guard let primaryWindow, primaryWindow.acceptsTouchIDFocus else { return }
+        primaryWindow.acceptsTouchIDFocus = false
+        inputFilter.onFirstRemoteInput = nil
+        restorePresentation()
+    }
+
     private func takeLocalFocus(_ mode: PrivacyShieldInputMode) {
         if mode.allowsLocalControls && !PrivacyShieldInputFilter.isAuthorized {
             boundModel?.onOpenControlSettings = { PrivacyShieldInputFilter.openPermissionSettings() }
@@ -257,11 +278,6 @@ final class PrivacyShieldWindowController: NSObject {
         boundModel?.inputMode = mode
         resetLocalPointer()
         windows.values.forEach { $0.applyInputMode(mode) }
-        if !NSApp.isActive {
-            previousApp = NSWorkspace.shared.frontmostApplication
-        } else if let keyWindow = NSApp.keyWindow, !(keyWindow is PrivacyShieldOverlayWindow) {
-            previousKeyWindow = keyWindow
-        }
         // 菜单栏常驻模式默认使用 .accessory；临时切为 .regular 才能让 presentationOptions 生效并拦截 Cmd+Tab/Dock。
         if savedActivationPolicy == nil {
             let currentPolicy = NSApp.activationPolicy()
@@ -274,9 +290,18 @@ final class PrivacyShieldWindowController: NSObject {
             savedPresentationOptions = NSApp.presentationOptions
             NSApp.presentationOptions = [.hideDock, .hideMenuBar, .disableHideApplication, .disableProcessSwitching]
         }
+        activatePrimaryWindow()
+        inputFilter.stop()
+    }
+
+    private func activatePrimaryWindow() {
+        if !NSApp.isActive {
+            previousApp = NSWorkspace.shared.frontmostApplication
+        } else if let keyWindow = NSApp.keyWindow, !(keyWindow is PrivacyShieldOverlayWindow) {
+            previousKeyWindow = keyWindow
+        }
         NSApp.activate(ignoringOtherApps: true)
         primaryWindow?.makeKeyAndOrderFront(nil)
-        inputFilter.stop()
     }
 
     private func restorePresentation() {
@@ -290,7 +315,7 @@ final class PrivacyShieldWindowController: NSObject {
             NSApp.setActivationPolicy(savedPolicy)
             savedActivationPolicy = nil
         }
-        if NSApp.isActive && !workspacePaused && boundModel?.inputMode != .suspended {
+        if NSApp.isActive && !workspacePaused && boundModel?.inputMode != .suspended && DeviceCheck.isMacLocked() == false {
             if let previousApp, !previousApp.isTerminated {
                 previousApp.activate(options: [])
             } else if previousKeyWindow?.isVisible == true {
@@ -378,7 +403,8 @@ final class PrivacyShieldOverlayWindow: NSPanel {
 
     private(set) var isPrimary = false
     let pointer = PassthroughSubject<ShieldPointerEvent, Never>()
-    override var canBecomeKey: Bool { !ignoresMouseEvents }
+    var acceptsTouchIDFocus = false
+    override var canBecomeKey: Bool { !ignoresMouseEvents || (isPrimary && acceptsTouchIDFocus) }
 
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -404,6 +430,14 @@ final class PrivacyShieldOverlayWindow: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // 没有输入过滤权限时，幕帘窗口自己接收本机快捷键。
+        if !ignoresMouseEvents, event.type == .keyDown, event.keyCode == kVK_ANSI_Q,
+           event.modifierFlags.contains([.command, .control]),
+           event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) == 0,
+           let host = contentView as? PrivacyShieldHost {
+            if !event.isARepeat { host.rootView.model.onEscalateToSystemLock?() }
+            return true
+        }
         // 本机只操作幕帘，不能用 ⌘Q、⌘W 或 ⌘, 触发后台菜单。保留系统锁屏快捷键。
         if !ignoresMouseEvents, event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control) {
             return true
@@ -421,6 +455,7 @@ final class PrivacyShieldOverlayWindow: NSPanel {
 
     func applyInputMode(_ mode: PrivacyShieldInputMode, filterActive: Bool = false) {
         let remote = mode == .remote && filterActive
+        if !remote { acceptsTouchIDFocus = false }
         let interactive = mode == .localInteractive || remote
         // 本机的透视区域仍保留一层极淡的底色，避免窗口服务器将点击送给桌面。
         backgroundColor = interactive ? Self.backdrop.withAlphaComponent(0.04) : Self.backdrop

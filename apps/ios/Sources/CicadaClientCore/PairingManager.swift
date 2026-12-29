@@ -301,8 +301,8 @@ public final class PairingManager: @unchecked Sendable {
                 activeRoute: resolvedLan != nil ? .lan : (resolvedVpn != nil ? .vpn : .relay),
                 protectionMode: existing?.protectionMode ?? .awake,
                 shieldTheme: existing?.shieldTheme ?? .sheerSilk,
-                leaseMinutes: existing?.leaseMinutes ?? 120,
-                lidCloseGuardEnabled: existing?.lidCloseGuardEnabled ?? true,
+                leaseMinutes: existing?.leaseMinutes ?? 0,
+                lidCloseGuardEnabled: existing?.lidCloseGuardEnabled ?? false,
                 sentryArmed: existing?.sentryArmed ?? false,
                 lastSeenAt: Date()
             )

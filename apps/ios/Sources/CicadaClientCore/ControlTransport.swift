@@ -113,11 +113,8 @@ public enum ControlTransportError: Error, Equatable {
         switch self {
         case .unauthorizedDevice:
             return "连接已失效，请重新扫码配对"
-        case let .commandNotAllowed(detail):
-            if let detail, !detail.isEmpty {
-                return "当前授权未开放该操作（\(detail)），请在电脑端重新授权"
-            }
-            return "当前授权未开放该操作，请在电脑端重新授权"
+        case .commandNotAllowed:
+            return "当前配对无法执行这项操作，请重新配对"
         case .noAvailableRoute:
             return "无法连接，请确认电脑在线"
         case .agentUnavailable:
@@ -419,6 +416,19 @@ public final class CicadaControlClient: @unchecked Sendable {
                     record.activeRoute = route.channel
                     record.latencyMs = response.latencyMs ?? route.latencyMs
                     record.lastSeenAt = Date()
+                    if let data = response.data, command.command == "status" ||
+                        command.command == "work_session_start" || command.command == "work_session_stop" {
+                        if let remSecRaw = data["lease_remaining_sec"], let remSec = Int(remSecRaw) {
+                            record.leaseMinutes = remSec > 0 ? Int(ceil(Double(remSec) / 60.0)) : 0
+                        }
+                        if record.formFactor == .macBookPro, data["sleep_hold_state"] == "unavailable" {
+                            record.lidCloseGuardEnabled = false
+                        } else if let lidRaw = data["lid_guard_active"] {
+                            // 只有守护在保持唤醒时，用户的独立开关仍应显示为关。
+                            record.lidCloseGuardEnabled = lidRaw == "true" &&
+                                (data["continuous"] != "false" || record.leaseMinutes > 0)
+                        }
+                    }
                     if command.command == "status", let data = response.data {
                         if route.channel != .relay,
                            let update = RelayEndpointNormalizer.SignedUpdate(
@@ -434,15 +444,9 @@ public final class CicadaControlClient: @unchecked Sendable {
                         if let themeRaw = data["shield_theme"], let theme = ShieldMaterialTheme(rawValue: themeRaw) {
                             record.shieldTheme = theme
                         }
-                        if let lidRaw = data["lid_guard_active"] {
-                            record.lidCloseGuardEnabled = (lidRaw == "true")
-                        }
                         if let sentryRaw = data["sentry_state"] {
                             record.sentryArmed = (sentryRaw == "running" || sentryRaw == "warning")
                             record.sentryAlarming = (sentryRaw == "warning")
-                        }
-                        if let remSecRaw = data["lease_remaining_sec"], let remSec = Int(remSecRaw) {
-                            record.leaseMinutes = remSec > 0 ? max(1, Int(ceil(Double(remSec) / 60.0))) : 0
                         }
                     }
                 }

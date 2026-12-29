@@ -61,6 +61,7 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
            Date() < weather.expires
         {
             if refresh == nil || refresh?.isCancelled == true {
+                timeout?.cancel()
                 startWeatherRefreshLoop(for: location, initialDelay: Self.refreshDelay(for: weather))
             }
             return
@@ -136,12 +137,8 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         let latitude = (fix.coordinate.latitude * 20).rounded() / 20
         let longitude = (fix.coordinate.longitude * 20).rounded() / 20
         model.environment = ShieldEnvironment(latitude: latitude, longitude: longitude, status: "正在获取天气")
-        // 打开选项后没有启用幕帘，也不长期保留位置。
-        timeout = Task { [weak model] in
-            try? await Task.sleep(for: .seconds(300))
-            guard !Task.isCancelled, let model, !model.isEngaged else { return }
-            model.selectScene(.clock)
-        }
+        // 预热没有拿到实况时，最多保留五分钟粗略位置。
+        expireIfIdle(after: 300)
         guard model.supportsWeatherKit else {
             model.environment.status = "当前构建没有 WeatherKit 权限"
             return
@@ -150,6 +147,15 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
         let location = CLLocation(latitude: latitude, longitude: longitude)
         lastLocation = location
         startWeatherRefreshLoop(for: location, initialDelay: 0)
+    }
+
+    private func expireIfIdle(after delay: TimeInterval) {
+        timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, let model = self.model, !model.isEngaged else { return }
+            self.lastLocation = nil
+            model.selectScene(.clock)
+        }
     }
 
     private func startWeatherRefreshLoop(for location: CLLocation, initialDelay: TimeInterval) {
@@ -168,6 +174,12 @@ final class ShieldWeatherController: NSObject, @preconcurrency CLLocationManager
                         lastRain = sample.lastRain
                         model?.environment.weather = sample
                         model?.environment.status = ""
+                        if model?.isEngaged == false {
+                            // 预热成功后停止轮询，首次开帘仍可直接使用有效实况。
+                            self?.stop()
+                            self?.expireIfIdle(after: sample.expires.timeIntervalSinceNow)
+                            return
+                        }
                     } else {
                         model?.environment.status = "天气数据无效或已过期"
                     }

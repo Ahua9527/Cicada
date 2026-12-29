@@ -343,7 +343,7 @@ public final class PrivacyShieldModel: ObservableObject {
     public func recordFailedUnlockAttempt(reason: String? = nil) {
         failedUnlockAttempts += 1
         if failedUnlockAttempts >= maxFailedUnlocksBeforeEscalation, let escalate = onEscalateToSystemLock {
-            disengage()
+            // 只有宿主确认 macOS 已接管屏幕后才能撤帘。
             escalate()
         } else {
             let left = max(0, maxFailedUnlocksBeforeEscalation - failedUnlockAttempts)

@@ -96,7 +96,7 @@ final class DaemonRuntime {
                 source: "pairing",
                 level: .warning,
                 title: "收到新配对请求",
-                message: "\(pending.clientName) 请求访问本机，请在 Cicada 配对页确认",
+                message: "\(pending.clientName) 请求控制这台 Mac",
                 durationMs: 6000
             )
         }
@@ -106,7 +106,7 @@ final class DaemonRuntime {
             grantStore: grantStore,
             pairingCoordinator: coordinator,
             relayURLProvider: { [service] in service?.activeRelayURL },
-            modelTag: Self.detectPairingModelTag(),
+            modelTag: MacHardwareProfile.current.pairingModelTag,
             commandExecutor: { command, params in
                 gateway.execute(command: command, params: params)
             }
@@ -289,8 +289,10 @@ final class DaemonRuntime {
                             error: "pairingRequestId is required"
                         )
                     }
-                    let requestedScopes = request.pairingScopes ?? ControlScope.iosDefaultScopes
-                    let allowedCommands = ControlScope.commands(for: requestedScopes)
+                    let allowedCommands = request.approvedPairingCommands
+                    guard !allowedCommands.isEmpty else {
+                        return DaemonControlResponse(ok: false, code: "pairing_approve_failed", error: "请在 Mac 上确认允许控制")
+                    }
                     switch coordinator.approve(requestId: requestId, issueGrant: { pending in
                         try relayService.createClientGrant(
                             name: pending.clientName,
@@ -364,10 +366,9 @@ final class DaemonRuntime {
                     let remaining = snapshot?.remainingSeconds ?? 0
                     let cap = self.commandGateway?.nativeCapabilitySnapshot()
                     let noSleepActive = (cap?.noSleepAssertionActive == true) || (cap?.sleepHoldActive == true)
-                    var statusData: [String: String] = [
-                        "no_sleep_active": noSleepActive ? "true" : "false",
-                        "sleep_hold_active": (cap?.sleepHoldActive == true) ? "true" : "false",
-                    ]
+                    var statusData = self.commandGateway?.powerStatus ?? [:]
+                    statusData["no_sleep_active"] = String(noSleepActive)
+                    statusData["sleep_hold_active"] = String(cap?.sleepHoldActive == true)
                     if let snapshot {
                         statusData["work_session_id"] = snapshot.sessionId
                         statusData["lease_minutes"] = String(snapshot.leaseMinutes)
@@ -424,22 +425,6 @@ final class DaemonRuntime {
         termSource.resume()
 
         signalSources = [intSource, termSource]
-    }
-
-    private static func detectPairingModelTag() -> String {
-        var size = 0
-        sysctlbyname("hw.model", nil, &size, nil, 0)
-        guard size > 0 else { return "macbook_pro" }
-        var buf = [CChar](repeating: 0, count: size)
-        sysctlbyname("hw.model", &buf, &size, nil, 0)
-        let model = String(cString: buf).lowercased()
-        if model.contains("macstudio") || model.hasPrefix("mac13,1") || model.hasPrefix("mac13,2") || model.hasPrefix("mac14,13") || model.hasPrefix("mac14,14") {
-            return "mac_studio"
-        }
-        if model.contains("macmini") || model.hasPrefix("mac14,3") || model.hasPrefix("mac14,12") || model.hasPrefix("mac16,10") || model.hasPrefix("mac16,11") {
-            return "mac_mini"
-        }
-        return "macbook_pro"
     }
 
     private func shutdown() {

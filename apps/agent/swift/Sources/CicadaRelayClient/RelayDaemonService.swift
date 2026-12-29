@@ -494,15 +494,17 @@ public final class RelayDaemonService: NSObject {
             deviceId: deviceId,
             command: incoming.command
         )
-        guard authorization.allowed else {
+        guard let params = MacOSCommandGateway.authorizedParameters(
+            command: incoming.command, params: incoming.params, authorization: authorization
+        ) else {
             sendControlResult(
                 requestId: incoming.requestId,
                 command: incoming.command,
                 ok: false,
                 success: false,
-                message: authorization.error ?? "Client grant rejected.",
-                code: authorization.code,
-                error: authorization.error
+                message: authorization.error ?? "未获此操作的控制权",
+                code: authorization.code ?? "command_not_allowed",
+                error: authorization.error ?? "未获此操作的控制权"
             )
             return true
         }
@@ -510,7 +512,7 @@ public final class RelayDaemonService: NSObject {
         let result = handleCommand(
             incoming.command,
             commandId: incoming.requestId.isEmpty ? "control" : incoming.requestId,
-            params: incoming.params
+            params: params
         )
         sendControlResult(
             requestId: incoming.requestId,
@@ -534,7 +536,7 @@ public final class RelayDaemonService: NSObject {
         let result = params.isEmpty
             ? commandGateway.execute(command: command)
             : commandGateway.execute(command: command, params: params)
-        if currentConfig.showNotifications {
+        if currentConfig.showNotifications, command != RemoteCommand.status.rawValue {
             let level: NotificationLevel = result.success ? .success : .error
             let title = NotificationTitles.command(command)
             _ = notifier.notifyQuick(

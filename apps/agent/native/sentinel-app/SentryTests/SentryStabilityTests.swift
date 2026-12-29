@@ -1097,68 +1097,19 @@ final class SentryStabilityTests: XCTestCase {
         XCTAssertEqual(server.recordedActions(), ["power_assertion_start", "power_assertion_start"])
     }
 
-    func testOnboardingCompletionPolicyNeverAutoOpensOnceAuthorizedOrCompleted() throws {
+    func testOnboardingReturnsAfterReinstallClearsCompletionRecord() throws {
         let suiteName = "com.cicada.onboarding-tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        XCTAssertFalse(OnboardingCompletionPolicy.isCompleted(defaults: defaults))
+        XCTAssertTrue(OnboardingCompletionPolicy.shouldAutoPresent(defaults: defaults))
 
-        // 首次启动且后台服务未就绪：应当自动展示引导
-        XCTAssertTrue(
-            OnboardingCompletionPolicy.shouldAutoPresent(
-                hasCompletedOnboarding: false,
-                isDaemonReady: false,
-                isDesktop: false,
-                isSleepHoldReady: false,
-                isLocationAuthorized: false,
-                isCameraAuthorized: false
-            )
-        )
-
-        // 一旦后台服务已就绪或所有授权已给齐：永不再自动弹出
-        XCTAssertFalse(
-            OnboardingCompletionPolicy.shouldAutoPresent(
-                hasCompletedOnboarding: false,
-                isDaemonReady: true,
-                isDesktop: false,
-                isSleepHoldReady: true,
-                isLocationAuthorized: true,
-                isCameraAuthorized: true
-            )
-        )
-        XCTAssertTrue(
-            OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
-                isDaemonReady: true,
-                isDesktop: false,
-                isSleepHoldReady: true,
-                isLocationAuthorized: true,
-                isCameraAuthorized: true
-            )
-        )
-        XCTAssertTrue(
-            OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
-                isDaemonReady: true,
-                isDesktop: true,
-                isSleepHoldReady: false,
-                isLocationAuthorized: true,
-                isCameraAuthorized: true
-            )
-        )
-
-        // 持久化标记完成后，即使某次冷启动 daemon 尚未拉起，也绝不再自动弹出
         OnboardingCompletionPolicy.markCompleted(defaults: defaults)
-        XCTAssertTrue(OnboardingCompletionPolicy.isCompleted(defaults: defaults))
-        XCTAssertFalse(
-            OnboardingCompletionPolicy.shouldAutoPresent(
-                hasCompletedOnboarding: true,
-                isDaemonReady: false,
-                isDesktop: false,
-                isSleepHoldReady: false,
-                isLocationAuthorized: false,
-                isCameraAuthorized: false
-            )
-        )
+        XCTAssertFalse(OnboardingCompletionPolicy.shouldAutoPresent(defaults: defaults))
+
+        // 卸载会清空应用偏好，但 macOS 可能保留后台许可。
+        defaults.removePersistentDomain(forName: suiteName)
+        XCTAssertTrue(OnboardingCompletionPolicy.shouldAutoPresent(defaults: defaults))
     }
 }
 

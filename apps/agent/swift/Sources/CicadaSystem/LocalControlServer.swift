@@ -805,8 +805,15 @@ public final class LocalControlServer: @unchecked Sendable {
             }
         }
 
+        guard let authorizedParams = MacOSCommandGateway.authorizedParameters(
+            command: command, params: params, authorization: auth
+        ) else {
+            return LocalControlHTTPResponse.json(403, object: [
+                "ok": false, "command": command, "code": "command_not_allowed", "error": "未获此操作的控制权",
+            ])
+        }
         let started = Date()
-        let result = commandExecutor(command, params)
+        let result = commandExecutor(command, authorizedParams)
         let latencyMs = max(1, Int((Date().timeIntervalSince(started) * 1000.0).rounded()))
 
         var payload: [String: Any] = [

@@ -69,6 +69,13 @@ public final class AppModel: ObservableObject {
         sleepHold.isActive
     }
 
+    public var isSleepGuardEnabled: Bool {
+        if localInstrument.continuousProtection == false && localInstrument.activeLeaseRemainingSeconds == 0 {
+            return false
+        }
+        return isSleepHoldActive || (MacHardwareProfile.current.isDesktop && localInstrument.nativePowerAssertionActive)
+    }
+
     /// 供宿主权限引导中心主动刷新 SleepHold 状态。
     @discardableResult
     public func refreshSleepHold() async -> Bool {
@@ -82,6 +89,8 @@ public final class AppModel: ObservableObject {
     /// 主状态（Sentinel/告警）刷新——否则无 SleepHold 的机器状态 UI 长期停留在 30s 周期。
     public func startPolling() {
         pollTask?.cancel()
+        // 后台可能在引导中才开启，先让首轮身份读取和配对二维码使用同一份本机配置。
+        config.load()
         pollTask = Task { [weak self] in
             var consecutiveFailures = 0
             while !Task.isCancelled {

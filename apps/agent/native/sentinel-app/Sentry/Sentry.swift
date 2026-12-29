@@ -141,6 +141,7 @@ final class Sentry: NSObject, ObservableObject {
         guard status == .running else { return }
         status = .alarming
         isAlrming = true
+        showOverlayIfNeeded()
         notificationPosted = false
         onAlarmingActivaty(reason)
         executeAlarmActions(reason: reason)
@@ -298,10 +299,16 @@ final class Sentry: NSObject, ObservableObject {
     private func prepareForRun() {
         status = .running
         clearAlarmState()
-        windowController = makeWindowController(self)
+        // 熄屏后可能短暂进入锁屏会话。已有幕帘时继续监测，只在真正告警或明确锁屏时显示浮层。
+        if !AppModel.shared.privacyShield.isEngaged { showOverlayIfNeeded() }
         initialSpeakerVolume = readSystemVolume()
         initialSpeakerMuted = readSystemMuted()
         alarmVolumeModified = false
+    }
+
+    func showOverlayIfNeeded() {
+        guard windowController == nil, status == .running || status == .alarming else { return }
+        windowController = makeWindowController(self)
     }
 
     private func startMonitorRuntimeIfNeeded() {

@@ -122,8 +122,8 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         latencyMs: Int? = nil,
         protectionMode: ProtectionVisualMode = .awake,
         shieldTheme: ShieldMaterialTheme = .sheerSilk,
-        leaseMinutes: Int = 120,
-        lidCloseGuardEnabled: Bool = true,
+        leaseMinutes: Int = 0,
+        lidCloseGuardEnabled: Bool = false,
         sentryArmed: Bool = false,
         sentryAlarming: Bool = false,
         lastSeenAt: Date = Date()
@@ -174,8 +174,8 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs)
         self.protectionMode = try c.decodeIfPresent(ProtectionVisualMode.self, forKey: .protectionMode) ?? .awake
         self.shieldTheme = try c.decodeIfPresent(ShieldMaterialTheme.self, forKey: .shieldTheme) ?? .sheerSilk
-        self.leaseMinutes = try c.decodeIfPresent(Int.self, forKey: .leaseMinutes) ?? 120
-        self.lidCloseGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .lidCloseGuardEnabled) ?? true
+        self.leaseMinutes = try c.decodeIfPresent(Int.self, forKey: .leaseMinutes) ?? 0
+        self.lidCloseGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .lidCloseGuardEnabled) ?? false
         self.sentryArmed = try c.decodeIfPresent(Bool.self, forKey: .sentryArmed) ?? false
         self.sentryAlarming = try c.decodeIfPresent(Bool.self, forKey: .sentryAlarming) ?? false
         self.lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt) ?? Date()
