@@ -1,22 +1,17 @@
-import Darwin
+import CicadaCore
 import Foundation
 import IOKit
 import IOKit.pwr_mgt
 
 final class NativeDisplayController: NativeDisplayControlling {
-    private typealias SLSDisplayManagerRequestDisplaysIdleFn = @convention(c) () -> Int32
-
-    /// 熄灭显示器：在 Apple Silicon 上 `IODisplayWrangler/IORequestIdle` 已失效，
-    /// 优先调用与系统原生息屏同源的 `SkyLight.framework` `SLSDisplayManagerRequestDisplaysIdle()`（纯进程内调用），
-    /// 不可用时再回退旧版 `IODisplayWrangler/IORequestIdle`。
     func sleepDisplays() -> Result<Void, NativeCommandError> {
-        if let status = invokeSLSDisplayManagerRequestDisplaysIdle() {
-            if status == 0 {
-                return .success(())
-            }
-            return .failure(.message("显示器休眠调用失败: \(describeIOStatus(status))"))
+        // 由带显示控制权限的系统工具请求熄屏。请求失败时它可能只写入 stderr，仍以 0 退出。
+        let result = ProcessRunner().run("/usr/bin/pmset", args: ["displaysleepnow"])
+        guard result.code == 0, result.stderr.isEmpty else {
+            let reason = result.stderr.isEmpty ? "退出码 \(result.code)" : result.stderr
+            return .failure(.message("熄屏失败：\(reason)"))
         }
-        return setLegacyDisplayWranglerIdle(true)
+        return .success(())
     }
 
     /// 唤醒显示器：通过 `IOKit.pwr_mgt` 原生 `IOPMAssertionDeclareUserActivity` 声明本机用户活动
@@ -35,30 +30,16 @@ final class NativeDisplayController: NativeDisplayControlling {
             }
             return .success(())
         }
-        return setLegacyDisplayWranglerIdle(false)
-    }
 
-    private func invokeSLSDisplayManagerRequestDisplaysIdle() -> Int32? {
-        let path = "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight"
-        guard let handle = dlopen(path, RTLD_LAZY) else { return nil }
-        defer { dlclose(handle) }
-        guard let sym = dlsym(handle, "SLSDisplayManagerRequestDisplaysIdle") else { return nil }
-        let fn = unsafeBitCast(sym, to: SLSDisplayManagerRequestDisplaysIdleFn.self)
-        return fn()
-    }
-
-    private func setLegacyDisplayWranglerIdle(_ idle: Bool) -> Result<Void, NativeCommandError> {
         let service = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/IOResources/IODisplayWrangler")
         guard service != 0 else {
             return .failure(.message("无法连接显示器电源管理服务"))
         }
         defer { IOObjectRelease(service) }
 
-        let value: CFBoolean = idle ? kCFBooleanTrue : kCFBooleanFalse
-        let result = IORegistryEntrySetCFProperty(service, "IORequestIdle" as CFString, value)
+        let result = IORegistryEntrySetCFProperty(service, "IORequestIdle" as CFString, kCFBooleanFalse)
         guard result == kIOReturnSuccess else {
-            let verb = idle ? "显示器休眠调用失败" : "唤醒显示器失败"
-            return .failure(.message("\(verb): \(describeIOStatus(result))"))
+            return .failure(.message("唤醒显示器失败: \(describeIOStatus(result))"))
         }
         return .success(())
     }

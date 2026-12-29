@@ -783,6 +783,24 @@ final class SentryStabilityTests: XCTestCase {
     }
 
     @MainActor
+    func testSentryOverlayKeepsScreenFrameAcrossAlarmTransitions() throws {
+        let sentry = Sentry(configuration: .init(), onAlarmingActivaty: { _ in }, shouldStartRuntimeLoop: false)
+        let frame = NSRect(x: -1920, y: 0, width: 1920, height: 1080)
+        let window = SentryOverlayWindow(frame: frame, sentry: sentry)
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView as? NSHostingView<SentryView>)
+        XCTAssertTrue(host.sizingOptions.isEmpty)
+
+        for alarming in [false, true, false] {
+            sentry.isAlrming = alarming
+            window.updateConstraintsIfNeeded()
+            window.layoutIfNeeded()
+            XCTAssertEqual(window.frame, frame)
+            XCTAssertEqual(host.frame.size, frame.size)
+        }
+    }
+
+    @MainActor
     func testShieldWindowFollowsScreenSizeAcrossLockTransitions() throws {
         let model = PrivacyShieldModel()
         let window = PrivacyShieldOverlayWindow()

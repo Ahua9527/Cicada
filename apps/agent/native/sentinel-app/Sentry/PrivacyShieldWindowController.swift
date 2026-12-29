@@ -11,7 +11,6 @@ final class PrivacyShieldWindowController: NSObject {
 
     private var windows: [CGDirectDisplayID: PrivacyShieldOverlayWindow] = [:]
     private let inputFilter = PrivacyShieldInputFilter()
-    private var localPointer: CGPoint?
     private weak var pointerWindow: PrivacyShieldOverlayWindow?
     private weak var boundModel: PrivacyShieldModel?
     private var weatherController: ShieldWeatherController?
@@ -185,8 +184,8 @@ final class PrivacyShieldWindowController: NSObject {
 
     private func enableRemoteInput() {
         guard let model = boundModel, model.isEngaged else { return }
-        guard inputFilter.start(onLocalPointer: { [weak self] type, location, delta in
-            self?.moveLocalPointer(type, location: location, delta: delta)
+        guard inputFilter.start(onLocalPointer: { [weak self] type, location in
+            self?.moveLocalPointer(type, location: location)
         }, onInterruption: { [weak self, weak model] reason in
             guard let self, let model, model.inputMode == .remote else { return }
             switch reason {
@@ -212,25 +211,20 @@ final class PrivacyShieldWindowController: NSObject {
         restorePresentation()
     }
 
-    // 被拦截的鼠标不能移动远端的系统指针。单独累计物理位移，按屏幕路由到对应幕帘。
-    private func moveLocalPointer(_ type: CGEventType, location: CGPoint, delta: CGVector) {
+    // 系统仍会移动指针。用同一事件的绝对坐标定位手势，避免累计鼠标位移造成偏移。
+    private func moveLocalPointer(_ type: CGEventType, location: CGPoint) {
         guard boundModel?.inputMode == .remote else { return }
-        var point = localPointer ?? location
-        if localPointer != nil && (type == .mouseMoved || type == .leftMouseDragged) {
-            point.x += delta.dx
-            point.y += delta.dy
+        guard let window = windows.values.first(where: { NSMouseInRect(location, $0.frame, false) }) else {
+            resetLocalPointer()
+            return
         }
-        guard let window = windows.values.first(where: { $0.frame.contains(point) }) ?? pointerWindow ?? primaryWindow else { return }
         let frame = window.frame
-        let clamped = CGPoint(x: min(frame.maxX - 1, max(frame.minX, point.x)),
-                              y: min(frame.maxY - 1, max(frame.minY, point.y)))
         let crossedScreen = pointerWindow != nil && pointerWindow !== window
         if pointerWindow !== window {
             pointerWindow?.pointer.send(.exited)
             pointerWindow = window
         }
-        localPointer = clamped
-        let position = CGPoint(x: clamped.x - frame.minX, y: frame.maxY - clamped.y)
+        let position = CGPoint(x: location.x - frame.minX, y: frame.maxY - location.y)
         switch type {
         case .mouseMoved: window.pointer.send(.moved(position))
         case .leftMouseDown: window.pointer.send(.pressed(position))
@@ -245,7 +239,6 @@ final class PrivacyShieldWindowController: NSObject {
     private func resetLocalPointer() {
         pointerWindow?.pointer.send(.exited)
         pointerWindow = nil
-        localPointer = nil
     }
 
     private func fallBackToLocal() {

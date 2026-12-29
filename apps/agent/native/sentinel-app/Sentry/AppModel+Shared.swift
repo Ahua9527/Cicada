@@ -12,7 +12,7 @@ import CicadaUI
 
 extension AppModel {
     /// 宿主级单例。供 SentinelController / Sentry 等非-SwiftUI-Scene 代码访问
-    /// （警戒窗口由 SkyLightOperator 创建在 Scene 之外，@EnvironmentObject 不可达）。
+    /// （警戒窗口在 SwiftUI Scene 之外创建，无法继承其 @EnvironmentObject）。
     ///
     /// 放宿主侧扩展而非改 CicadaUI：CicadaUI 是纯 SwiftUI 库，不应假定「宿主唯一实例」
     /// 语义；单例是宿主编排决策，放宿主扩展更干净。

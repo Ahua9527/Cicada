@@ -69,7 +69,7 @@ private final class ShieldPointerRouter {
     }
 }
 
-/// 幕帘只接收本机手势，远程桌面保留自己的指针和键盘焦点。
+/// 幕帘只接收本机手势，指针由系统显示，远程桌面保留键盘焦点。
 public struct PrivacyShieldOverlayView: View {
     @ObservedObject public var model: PrivacyShieldModel
     public let enablePassiveTouchID: Bool
@@ -198,9 +198,6 @@ public struct PrivacyShieldOverlayView: View {
                 if model.inputMode.allowsLocalControls || model.inputMode == .remote || model.inputMode == .authenticating {
                     localControls(isDark: isDark)
                         .allowsHitTesting(model.inputMode.allowsLocalControls)
-                }
-                if model.inputMode == .remote {
-                    LocalCurtainCursor(pointer: pointer).allowsHitTesting(false)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -547,37 +544,6 @@ struct PrivacyShieldSurface: View {
         .onChange(of: model.allowsDesktopReveal) { allowed in
             if !allowed { isRevealing = false }
         }
-    }
-}
-
-/// 远程操作继续使用系统指针。本机只在动鼠标时短暂显示自己的位置。
-private struct LocalCurtainCursor: View {
-    let pointer: PassthroughSubject<ShieldPointerEvent, Never>
-    @State private var position: CGPoint?
-
-    var body: some View {
-        let arrow = NSCursor.arrow
-        Color.clear
-            .overlay(alignment: .topLeading) {
-                if let position {
-                    Image(nsImage: arrow.image)
-                        .offset(x: position.x - arrow.hotSpot.x, y: position.y - arrow.hotSpot.y)
-                        .shadow(radius: 2, y: 1)
-                }
-            }
-            .onReceive(pointer) { event in
-                switch event {
-                case let .moved(point), let .pressed(point), let .dragged(point): position = point
-                case .exited: position = nil
-                case .released: break
-                }
-            }
-            .task(id: position) {
-                guard position != nil else { return }
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                if !Task.isCancelled { position = nil }
-            }
-            .accessibilityHidden(true)
     }
 }
 
