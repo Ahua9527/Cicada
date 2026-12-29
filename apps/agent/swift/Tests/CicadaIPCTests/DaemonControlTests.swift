@@ -5,6 +5,18 @@ import XCTest
 @testable import CicadaIPC
 
 final class DaemonControlTests: XCTestCase {
+    func testPairingApprovalRespectsExplicitLegacyScopes() throws {
+        let limited = Data(#"{"action":"pairing_approve","pairingScopes":["read:status"]}"#.utf8)
+        let empty = Data(#"{"action":"pairing_approve","pairingScopes":[]}"#.utf8)
+        let decoder = JSONDecoder()
+        XCTAssertEqual(try decoder.decode(DaemonControlRequest.self, from: limited).approvedPairingCommands,
+                       ControlScope.commands(for: [.readStatus]))
+        XCTAssertTrue(try decoder.decode(DaemonControlRequest.self, from: empty).approvedPairingCommands.isEmpty)
+        let current = DaemonControlRequest(action: .pairingApprove, pairingRequestId: "phone")
+        let decoded = try decoder.decode(DaemonControlRequest.self, from: JSONEncoder().encode(current))
+        XCTAssertEqual(Set(decoded.approvedPairingCommands), Set(RemoteCommand.allCases.map(\.rawValue)))
+    }
+
     func testDaemonControlRequestAndResponseRoundTrip() throws {
         let request = DaemonControlRequest(action: .grantList)
         let decodedRequest = try JSONDecoder().decode(

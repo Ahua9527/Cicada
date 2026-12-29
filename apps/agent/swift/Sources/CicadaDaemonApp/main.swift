@@ -289,7 +289,10 @@ final class DaemonRuntime {
                             error: "pairingRequestId is required"
                         )
                     }
-                    let allowedCommands = ControlScope.commands(for: ControlScope.iosDefaultScopes)
+                    let allowedCommands = request.approvedPairingCommands
+                    guard !allowedCommands.isEmpty else {
+                        return DaemonControlResponse(ok: false, code: "pairing_approve_failed", error: "请在 Mac 上确认允许控制")
+                    }
                     switch coordinator.approve(requestId: requestId, issueGrant: { pending in
                         try relayService.createClientGrant(
                             name: pending.clientName,

@@ -728,7 +728,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         } else {
             leaseMinutesBadge.text = leaseSlider.isAdjusting
                 ? "\(clampedNonNegative) 分钟 · 松开后开始计时"
-                : "\(clampedNonNegative) 分钟 · \(guardWord)未开启"
+                : (activeForm == .macBookPro ? "定时唤醒中 · 合盖仍会休眠" : "定时唤醒中")
             leaseMinutesBadge.textColor = GalleryPalette.inkSecondary
         }
     }
@@ -931,7 +931,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         meta.font = GalleryTypography.caption
 
         let progress = UIProgressView(progressViewStyle: .bar)
-        let isActivelyHolding = device.isOnline && device.lidCloseGuardEnabled && device.leaseMinutes > 0
+        let isActivelyHolding = device.isOnline && device.leaseMinutes > 0
         progress.progress = isActivelyHolding
             ? Float(min(max(Double(device.leaseMinutes) / 240.0, 0.08), 1.0))
             : 0.0

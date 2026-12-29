@@ -32,6 +32,12 @@ public struct DaemonControlRequest: Codable {
     public let grantId: String?
     public let localPolicy: LocalPolicy?
     public let pairingRequestId: String?
+    // 旧版 Mac 界面可能显式限制本次批准的范围。新版只发送配对请求 ID。
+    private let pairingScopes: [ControlScope]?
+    public var approvedPairingCommands: [String] {
+        let scopes = pairingScopes ?? ControlScope.iosDefaultScopes
+        return scopes.isEmpty ? [] : ControlScope.commands(for: scopes)
+    }
     public let leaseMinutes: Int?
     public let enrollmentCode: String?
     public let existingToken: String?
@@ -59,6 +65,7 @@ public struct DaemonControlRequest: Codable {
         self.grantId = grantId
         self.localPolicy = localPolicy
         self.pairingRequestId = pairingRequestId
+        self.pairingScopes = nil
         self.leaseMinutes = leaseMinutes
         self.enrollmentCode = enrollmentCode
         self.existingToken = existingToken

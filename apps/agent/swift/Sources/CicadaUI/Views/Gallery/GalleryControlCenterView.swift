@@ -424,11 +424,11 @@ struct GalleryControlCenterView: View {
                 VStack(spacing: DesignMetrics.Spacing.s4) {
                     HStack(spacing: DesignMetrics.Spacing.s4) {
                         MicroBentoTile(
-                            title: hardware.sleepTileTitle,
+                            title: isTimedWakeOnly ? "定时唤醒" : hardware.sleepTileTitle,
                             value: sleepGuardSubtitle,
                             systemImage: hardware.isDesktop ? "bolt.shield" : "sunrise",
                             activeSystemImage: hardware.isDesktop ? "bolt.shield.fill" : "sunrise.fill",
-                            isOn: isSleepGuardActive,
+                            isOn: isSleepGuardActive || isTimedWakeOnly,
                             isDark: isDark,
                             isBusy: sleepGuardRequest != nil || appModel.localInstrument.isTogglingLidSleepPrevention
                         ) { newState in
@@ -1872,9 +1872,16 @@ struct GalleryControlCenterView: View {
         appModel.isSleepGuardEnabled
     }
 
+    private var isTimedWakeOnly: Bool {
+        localInstrument.activeLeaseRemainingSeconds > 0 && !isSleepGuardActive
+    }
+
     private var sleepGuardSubtitle: String {
         if sleepGuardRequest != nil || appModel.localInstrument.isTogglingLidSleepPrevention {
             return "切换中…"
+        }
+        if isTimedWakeOnly {
+            return hardware.isDesktop ? "定时运行中" : "合盖仍会休眠"
         }
         if isSleepGuardActive {
             return localInstrument.activeLeaseRemainingSeconds > 0 ? "定时运行中" : "持续开启"

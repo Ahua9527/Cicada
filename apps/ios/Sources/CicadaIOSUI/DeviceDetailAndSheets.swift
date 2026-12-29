@@ -10,6 +10,8 @@ public final class DeviceDetailViewController: UIViewController {
 
     private let stackView = UIStackView()
     private let lidGuardSwitch = CicadaFluidToggleView()
+    private let lidGuardTitle = UILabel()
+    private let lidGuardSubtitle = UILabel()
     private let sentrySwitch = CicadaFluidToggleView()
     private let unlockAlarmButton = UIButton(type: .system)
     private let shieldThemeSegment = GallerySegmentedControl(
@@ -162,16 +164,18 @@ public final class DeviceDetailViewController: UIViewController {
             stackView.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -GalleryMetrics.Spacing.s8),
         ])
 
-        let formFactor = client.directory.device(for: deviceId)?.formFactor ?? .macBookPro
-        let isDesktop = (formFactor == .macStudio || formFactor == .macMini)
         let lidRow = makeToggleRow(
-            title: isDesktop ? "防休眠" : "防合盖",
-            subtitle: "手动开启后持续生效，也可在首页定时",
+            title: lidGuardTitle,
+            subtitle: lidGuardSubtitle,
             control: lidGuardSwitch
         )
+        let sentryTitle = UILabel()
+        sentryTitle.text = "立即锁屏并守护"
+        let sentrySubtitle = UILabel()
+        sentrySubtitle.text = "本次守护持续到 Mac 解锁"
         let sentryRow = makeToggleRow(
-            title: "立即锁屏并守护",
-            subtitle: "本次守护持续到 Mac 解锁",
+            title: sentryTitle,
+            subtitle: sentrySubtitle,
             control: sentrySwitch
         )
         var unlockConfig = UIButton.Configuration.filled()
@@ -292,17 +296,13 @@ public final class DeviceDetailViewController: UIViewController {
         return label
     }
 
-    private func makeToggleRow(title: String, subtitle: String, control: CicadaFluidToggleView) -> UIView {
+    private func makeToggleRow(title titleLbl: UILabel, subtitle subLbl: UILabel, control: CicadaFluidToggleView) -> UIView {
         let card = UIView()
         GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.lg)
 
-        let titleLbl = UILabel()
-        titleLbl.text = title
         titleLbl.font = GalleryTypography.cardTitle
         titleLbl.textColor = GalleryPalette.inkPrimary
 
-        let subLbl = UILabel()
-        subLbl.text = subtitle
         subLbl.font = GalleryTypography.caption
         subLbl.textColor = GalleryPalette.inkSecondary
         subLbl.numberOfLines = 0
@@ -311,7 +311,7 @@ public final class DeviceDetailViewController: UIViewController {
         textCol.axis = .vertical
         textCol.spacing = 3
 
-        control.accessibilityLabel = title
+        control.accessibilityLabel = titleLbl.text
         let row = UIStackView(arrangedSubviews: [textCol, control])
         row.axis = .horizontal
         row.alignment = .center
@@ -354,7 +354,20 @@ public final class DeviceDetailViewController: UIViewController {
     private func syncState() {
         guard let device = client.directory.device(for: deviceId) else { return }
         statusSync.updatePolling(for: device) { [weak self] in self?.syncLiveStatusSilently() }
-        lidGuardSwitch.setOn(device.lidCloseGuardEnabled, animated: false)
+        let isDesktop = device.formFactor == .macStudio || device.formFactor == .macMini
+        let timed = device.leaseMinutes > 0
+        let timedWakeOnly = timed && !device.lidCloseGuardEnabled
+        lidGuardTitle.text = timedWakeOnly ? "定时唤醒" : (isDesktop ? "防休眠" : "防合盖")
+        if timed {
+            lidGuardSubtitle.text = timedWakeOnly && !isDesktop
+                ? "合盖仍会休眠，关闭可结束计时"
+                : "剩余 \(device.leaseMinutes) 分钟，关闭可结束计时"
+        } else {
+            lidGuardSubtitle.text = "手动开启后持续生效，也可在首页定时"
+        }
+        lidGuardSwitch.accessibilityLabel = lidGuardTitle.text
+        lidGuardSwitch.accessibilityHint = lidGuardSubtitle.text
+        lidGuardSwitch.setOn(timed || device.lidCloseGuardEnabled, animated: false)
         sentrySwitch.setOn(device.sentryArmed, animated: false)
         unlockAlarmButton.isHidden = !device.sentryAlarming
         if device.sentryAlarming {
