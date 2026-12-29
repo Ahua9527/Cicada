@@ -77,6 +77,8 @@ export interface Env {
   USE_DDD_ARCHITECTURE?: string;
   /** 运维管理端点令牌（/v1/admin/*）。未配置时管理端点关闭（404）。 */
   CICADA_ADMIN_TOKEN?: string;
+  /** 允许 Mac 凭本机确认的配对声明登记新身份。 */
+  CICADA_PAIRED_ENROLLMENT?: string;
 }
 
 /**

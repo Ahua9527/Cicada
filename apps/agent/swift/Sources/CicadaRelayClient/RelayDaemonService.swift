@@ -28,6 +28,7 @@ extension UdsNotifier: NotifierSending {}
 
 public enum RelayConnectionState: String, Codable {
     case idle
+    case waitingForPairing = "waiting_for_pairing"
     case connecting
     case connected
     case reconnectWait = "reconnect_wait"
@@ -121,9 +122,10 @@ public final class RelayDaemonService: NSObject {
     }
 
     public var mode: String {
-        let cfg = currentConfig
-        return (cfg.autoConnect && !cfg.isPlaceholderRelayURL) ? "connected" : "idle"
+        activeRelayURL == nil ? "idle" : "connected"
     }
+
+    public var activeRelayURL: String? { currentConfig.activeRelayURL }
 
     public func start() {
         let cfg: CicadaConfig = stateLock.withLock {
@@ -131,7 +133,7 @@ public final class RelayDaemonService: NSObject {
             return config
         }
         startNetworkMonitorIfNeeded()
-        if cfg.autoConnect && !cfg.isPlaceholderRelayURL {
+        if cfg.activeRelayURL != nil {
             connect()
             return
         }
@@ -142,7 +144,7 @@ public final class RelayDaemonService: NSObject {
         )
     }
 
-    /// 热重载 Relay 配置并按需携带一次性注册码立即重连（注册码仅驻留内存，绝不写盘）。
+    /// 重载地址后按已保存的配对重新连接。旧版 CLI 传入的凭据仅驻留内存。
     public func reloadConfiguration(_ newConfig: CicadaConfig, enrollmentCode: String? = nil) {
         let (oldTask, oldSession): (URLSessionWebSocketTask?, URLSession?) = stateLock.withLock {
             reconnectWorkItem?.cancel()
@@ -175,7 +177,7 @@ public final class RelayDaemonService: NSObject {
         oldSession?.invalidateAndCancel()
 
         startNetworkMonitorIfNeeded()
-        if newConfig.autoConnect && !newConfig.isPlaceholderRelayURL {
+        if newConfig.activeRelayURL != nil {
             connect()
         } else {
             stateLock.withLock { lastRttMs = nil }
@@ -280,10 +282,24 @@ public final class RelayDaemonService: NSObject {
             replaceExistingMatchingClient: replaceExistingMatchingClient,
             existingToken: existingToken
         )
-        for superseded in result.supersededGrants {
-            sendGrantUpdate(state: "revoked", grant: superseded)
+        // 授权已落盘。首次配对唤醒后台，连接成功后统一同步授权。
+        let resume = stateLock.withLock {
+            guard connectionState == .waitingForPairing || connectionState == .reconnectWait else { return false }
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            reconnectAttempts = 0
+            lastHttpStatus = nil
+            lastError = nil
+            return true
         }
-        sendGrantUpdate(state: "active", grant: result.grant)
+        if resume {
+            connect()
+        } else {
+            for superseded in result.supersededGrants {
+                sendGrantUpdate(state: "revoked", grant: superseded)
+            }
+            sendGrantUpdate(state: "active", grant: result.grant)
+        }
         return result
     }
 
@@ -302,41 +318,48 @@ public final class RelayDaemonService: NSObject {
     }
 
     private func connect() {
-        let snapshotConfig: CicadaConfig? = stateLock.withLock {
-            guard !isStopping, task == nil else { return nil }
-            return config
+        let snapshot: (CicadaConfig, String?)? = stateLock.withLock {
+            guard !isStopping, task == nil, config.activeRelayURL != nil else { return nil }
+            return (config, pendingEnrollmentCode)
         }
-        guard let currentConfig = snapshotConfig else { return }
+        guard let (currentConfig, code) = snapshot else { return }
 
         let identity: RelayIdentity
+        let pairedClient: ClientGrant?
         do {
+            let grants = try clientGrantStore.activeGrants().filter { $0.deviceId == currentConfig.deviceId }
+            guard !grants.isEmpty || code != nil else {
+                stateLock.withLock {
+                    lastError = nil
+                    lastHttpStatus = nil
+                    lastRttMs = nil
+                }
+                transition(to: .waitingForPairing, reason: "no_active_clients")
+                return
+            }
+            // 只有本机确认的配对才带 clientId。单独创建的 CLI 授权不能用于自助登记。
+            pairedClient = grants.last { $0.clientId != nil }
             identity = try identityStore.loadOrCreate(identityId: currentConfig.deviceId)
             stateLock.withLock { self.identity = identity }
         } catch {
-            Logger.error("RelayDaemon", "identity load failed", data: ["error": String(describing: error)])
-            scheduleReconnect(reason: "identity_load_failed")
+            Logger.error("RelayDaemon", "identity or grant load failed", data: ["error": String(describing: error)])
+            scheduleReconnect(reason: "registration_load_failed")
             return
         }
 
         let liveSessionId = "live-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
-        let code = stateLock.withLock { () -> String? in
-            self.liveSessionId = liveSessionId
-            return self.pendingEnrollmentCode
-        }
-
         guard let request = RelayURLBuilder.buildAgentWebSocketRequest(
             config: currentConfig,
             liveSessionId: liveSessionId,
             identity: identity,
             enrollmentCode: code,
+            pairedClient: pairedClient,
             displayName: Host.current().localizedName
         ) else {
             Logger.error("RelayDaemon", "invalid relayURL", data: ["relayURL": currentConfig.relayURL])
             scheduleReconnect(reason: "invalid_relay_url")
             return
         }
-
-        transition(to: .connecting, reason: "connect")
 
         let timeoutSeconds = max(5.0, Double(currentConfig.connectionTimeout) / 1000.0)
         let sessionConfig = URLSessionConfiguration.default
@@ -348,7 +371,9 @@ public final class RelayDaemonService: NSObject {
         let newSession = URLSession(configuration: sessionConfig, delegate: self, delegateQueue: nil)
         let newTask = newSession.webSocketTask(with: request)
         let installed: Bool = stateLock.withLock {
-            guard !isStopping, self.task == nil else { return false }
+            guard !isStopping, self.task == nil, config.activeRelayURL == currentConfig.activeRelayURL,
+                  config.deviceId == currentConfig.deviceId else { return false }
+            self.liveSessionId = liveSessionId
             self.session = newSession
             self.task = newTask
             return true
@@ -358,6 +383,7 @@ public final class RelayDaemonService: NSObject {
             newSession.invalidateAndCancel()
             return
         }
+        transition(to: .connecting, reason: "connect")
 
         // 仅在 didOpenWithProtocol 握手成功后再挂起 receive 循环，避免 HTTP 401/403/409 拒绝握手时
         // receive(.failure) 抢先触发 handleDisconnected 并吞掉 didCompleteWithError 中的状态码与清理逻辑。
@@ -372,11 +398,11 @@ public final class RelayDaemonService: NSObject {
         let message: String
         switch status {
         case 401:
-            message = "远程服务未授权，请使用管理员提供的邀请链接连接"
+            message = "远程服务未接受自动登记，请检查服务地址和版本"
         case 403:
             message = "远程服务拒绝连接，请联系管理员核对设备授权"
         case 409:
-            message = "远程服务未接受本次连接，请向管理员获取新邀请链接"
+            message = "远程连接发生冲突，正在重试"
         default:
             message = "Relay 握手被拒绝（HTTP \(status)）"
         }
@@ -776,7 +802,7 @@ public final class RelayDaemonService: NSObject {
     private func persistRuntimeSnapshot() {
         let snapshot: DaemonRuntimeSnapshot = stateLock.withLock {
             DaemonRuntimeSnapshot(
-                mode: (config.autoConnect && !config.isPlaceholderRelayURL) ? "connected" : "idle",
+                mode: config.activeRelayURL == nil ? "idle" : "connected",
                 connectionState: connectionState.rawValue,
                 updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
                 lastRttMs: lastRttMs,

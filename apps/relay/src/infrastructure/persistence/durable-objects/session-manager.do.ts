@@ -67,7 +67,7 @@ type EnrollmentCodeRecord = {
 const ENROLLMENT_CODE_FAILURES = {
   agent_enrollment_code_required: {
     status: 401,
-    error: 'Agent enrollment code is required for an unbound device.',
+    error: 'A new device needs an accepted pairing statement or managed enrollment code.',
   },
   agent_enrollment_code_invalid: { status: 403, error: 'Agent enrollment code is invalid.' },
   agent_enrollment_code_expired: { status: 401, error: 'Agent enrollment code has expired.' },
@@ -459,6 +459,7 @@ export class SessionManagerDO {
       displayName?: string;
       agentIdentityPublicKey?: string;
       enrollmentCode?: string;
+      pairingApproval?: string;
       registrationTimestamp?: number;
       registrationNonce?: string;
       registrationSignature?: string;
@@ -475,6 +476,7 @@ export class SessionManagerDO {
         sessionId,
         agentIdentityPublicKey: metadata.agentIdentityPublicKey,
         enrollmentCode: metadata.enrollmentCode,
+        pairingApproval: metadata.pairingApproval,
         registrationTimestamp: metadata.registrationTimestamp,
         registrationNonce: metadata.registrationNonce,
         registrationSignature: metadata.registrationSignature,
@@ -777,6 +779,7 @@ export class SessionManagerDO {
     sessionId: string;
     agentIdentityPublicKey: string;
     enrollmentCode?: string;
+    pairingApproval?: string;
     registrationTimestamp?: number;
     registrationNonce?: string;
     registrationSignature?: string;
@@ -1065,6 +1068,7 @@ export class SessionManagerDO {
       sessionId?: string;
       agentIdentityPublicKey?: string;
       enrollmentCode?: string;
+      pairingApproval?: string;
       registrationTimestamp?: number;
       registrationNonce?: string;
       registrationSignature?: string;
@@ -1091,8 +1095,11 @@ export class SessionManagerDO {
     if (existing?.agentIdentityPublicKey && existing.agentIdentityPublicKey !== payload.agentIdentityPublicKey) {
       return this.agentIdentityMismatchResponse();
     }
-    // 未绑定的 deviceId 只能凭有效的一次性注册码首次登记，不再“首次见到即信任”。
-    if (!existing?.agentIdentityPublicKey && !payload.enrollmentCode) {
+    // 已绑定设备仍只认原公钥。受管部署可关闭自助登记，继续使用原有的 CLI 登记流程。
+    const pairing = this.env.CICADA_PAIRED_ENROLLMENT === 'true' && !payload.enrollmentCode
+      ? payload.pairingApproval
+      : undefined;
+    if (!existing?.agentIdentityPublicKey && !payload.enrollmentCode && !pairing) {
       return this.rejectEnrollment('agent_enrollment_code_required', requestId);
     }
 
@@ -1127,20 +1134,7 @@ export class SessionManagerDO {
     this.pruneUsedRegistrationNonces(now);
     const nonceKey = `${payload.deviceId}|agent|${payload.registrationNonce}`;
     if (this.usedRegistrationNonces.has(nonceKey)) {
-      this.logStructured('warn', 'Agent registration replay rejected', {
-        request_id: requestId,
-        security_event: 'agent_registration_replayed',
-        status: 409,
-        do_operation: 'registry_agent_online',
-      });
-      return this.jsonResponse(
-        {
-          ok: false,
-          error: 'Agent registration request was already used.',
-          code: 'agent_registration_replayed',
-        },
-        { status: 409 }
-      );
+      return this.registrationReplayResponse(requestId);
     }
     // 带注册码时签名内容是 v2（含注册码），否则是 v1；已绑定设备不带码时与原流程一致。
     const transcript = this.buildAgentRegistrationTranscript({
@@ -1167,16 +1161,35 @@ export class SessionManagerDO {
         { status: 403 }
       );
     }
+    // Mac 对本次握手和配对有效期签名。声明只允许登记，控制权限仍由 grant_update 单独同步。
+    const selfEnrolling = !existing?.agentIdentityPublicKey && !!pairing;
+    if (
+      selfEnrolling &&
+      !(await this.verifyPairingApproval(
+        payload.agentIdentityPublicKey,
+        payload.registrationSignature,
+        pairing,
+        now
+      ))
+    ) {
+      return this.jsonResponse(
+        { ok: false, error: 'Invalid or expired pairing approval.', code: 'invalid_pairing_approval' },
+        { status: 403 }
+      );
+    }
+    const codeHash = payload.enrollmentCode
+      ? await this.sha256Base64Url(payload.enrollmentCode)
+      : undefined;
+
+    // 验签期间可能有同一请求并发到达，登记前再核对一次。
+    if (this.usedRegistrationNonces.has(nonceKey)) {
+      return this.registrationReplayResponse(requestId);
+    }
     // 过期锚定到所声明时间戳的最晚可接受时间，防止未来时间戳在条目过期后重放。
     this.usedRegistrationNonces.set(
       nonceKey,
       Number(payload.registrationTimestamp) + SESSION_CONSTANTS.AGENT_REGISTRATION_SKEW
     );
-    const codeHash = payload.enrollmentCode
-      ? await this.sha256Base64Url(payload.enrollmentCode)
-      : undefined;
-
-    // 上面的 await 期间可能有并发登记改了绑定，按最新状态决定是否核销注册码。
     const current = this.registryDevices.get(payload.deviceId);
     if (
       current?.agentIdentityPublicKey &&
@@ -1186,7 +1199,7 @@ export class SessionManagerDO {
     }
     // 已绑定到同一把公钥的设备带码重试（比如没收到上次成功的响应）时不再核销注册码。
     const enrolling = !current?.agentIdentityPublicKey;
-    if (enrolling) {
+    if (enrolling && !selfEnrolling) {
       const failure = codeHash
         ? this.claimEnrollmentCode(codeHash, now)
         : 'agent_enrollment_code_required';
@@ -1217,19 +1230,22 @@ export class SessionManagerDO {
     };
 
     this.registryDevices.set(payload.deviceId, record);
-    if (enrolling) {
+    if (enrolling && !selfEnrolling) {
       // 绑定和注册码作废放在同一次 put 里写入，不会只落一半。
       await this.state.storage.put({
         [SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY]: Array.from(this.registryDevices.values()),
         [SESSION_CONSTANTS.STORAGE_KEYS.ENROLLMENT_CODES]: this.enrollmentCodes,
       });
-      this.logStructured('info', 'Agent enrolled with a one-time code', {
-        request_id: requestId,
-        security_event: 'agent_enrolled',
-        do_operation: 'registry_agent_online',
-      });
     } else {
       await this.saveRegistryDevices();
+    }
+    if (enrolling) {
+      this.logStructured('info', 'Agent enrolled', {
+        request_id: requestId,
+        security_event: 'agent_enrolled',
+        enrollment_method: selfEnrolling ? 'pairing' : 'code',
+        do_operation: 'registry_agent_online',
+      });
     }
 
     return this.jsonResponse({
@@ -1237,6 +1253,23 @@ export class SessionManagerDO {
       success: true,
       device: record,
     });
+  }
+
+  private registrationReplayResponse(requestId: string): Response {
+    this.logStructured('warn', 'Agent registration replay rejected', {
+      request_id: requestId,
+      security_event: 'agent_registration_replayed',
+      status: 409,
+      do_operation: 'registry_agent_online',
+    });
+    return this.jsonResponse(
+      {
+        ok: false,
+        error: 'Agent registration request was already used.',
+        code: 'agent_registration_replayed',
+      },
+      { status: 409 }
+    );
   }
 
   private agentIdentityMismatchResponse(): Response {
@@ -1271,8 +1304,7 @@ export class SessionManagerDO {
 
   private rejectEnrollment(failure: EnrollmentCodeFailure, requestId: string): Response {
     const { status, error } = ENROLLMENT_CODE_FAILURES[failure];
-    // 没登记的 Mac 会按退避一直重连，缺码是预期状态，不记安全事件；
-    // 码无效、过期或已用才记，便于发现猜码。日志里不放注册码和 deviceId。
+    // 只记录无效、过期或已用的注册码尝试，日志里不放注册码和 deviceId。
     if (failure !== 'agent_enrollment_code_required') {
       this.logStructured('warn', 'Agent enrollment rejected', {
         request_id: requestId,
@@ -1635,6 +1667,28 @@ export class SessionManagerDO {
     );
   }
 
+  private async verifyPairingApproval(
+    publicKey: string,
+    registrationSignature: string,
+    approval: string,
+    now: number
+  ): Promise<boolean> {
+    const parts = /^(grant-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.(\d{13})\.([A-Za-z0-9+/]{86}==)$/.exec(approval);
+    if (!parts) {
+      return false;
+    }
+    const [, grantId, expiry, signature] = parts;
+    // 与 Mac 的 ClientGrantStore.maxTtlMs 一致。
+    if (Number(expiry) <= now || Number(expiry) > now + 180 * 24 * 60 * 60 * 1000) {
+      return false;
+    }
+    return this.verifyEd25519Signature(
+      publicKey,
+      this.buildLengthPrefixedTranscript(['cicada-agent-pairing-v1', registrationSignature, grantId, expiry]),
+      signature
+    );
+  }
+
   private buildLengthPrefixedTranscript(fields: string[]): Uint8Array {
     const encoder = new TextEncoder();
     const chunks: Uint8Array[] = [];
@@ -1694,7 +1748,7 @@ export class SessionManagerDO {
     return copy;
   }
 
-  /// 运维解绑：删除设备的身份绑定，之后设备可以用新注册码、以新密钥重新登记。
+  /// 运维解绑：删除设备的身份绑定，之后设备可以用新密钥重新登记。
   /// worker 侧已校验管理员令牌；DO 不对公网暴露，无需二次鉴权。
   private async handleRegistryAdminResetDevice(request: Request, requestId?: string): Promise<Response> {
     if (request.method !== 'POST') {
@@ -1986,6 +2040,7 @@ export class SessionManagerDO {
         displayName,
         agentIdentityPublicKey: request.headers.get('X-Agent-Identity-Public-Key') ?? undefined,
         enrollmentCode: request.headers.get('X-Agent-Enrollment-Code') ?? undefined,
+        pairingApproval: request.headers.get('X-Agent-Pairing') ?? undefined,
         registrationTimestamp: this.parseOptionalNumber(
           request.headers.get('X-Agent-Registration-Timestamp')
         ),

@@ -58,15 +58,12 @@ public final class ConfigModel: ObservableObject {
         }
     }
 
-    /// 保存连接层配置。
-    ///
-    /// 写盘前重载盘上最新配置，合并用户编辑的 `relayURL` 与 `autoConnect`（填入真实地址自动开启，
-    /// 留空或占位地址自动关闭），落盘后通知 daemon 热重载并按需携带一次性注册码立即连接。
-    public func saveConnection(enrollmentCode: String? = nil) async {
+    /// 只更新远程地址与开关，保留后台生成的设备身份。
+    public func saveConnection(relayURL: String? = nil) async {
         connectionSaveState = .saving
         do {
-            var latest = (try? store.load()) ?? draft
-            let (trimmedURL, invitationCode) = CicadaConfig.parseRelayAddress(draft.relayURL)
+            var latest = store.exists() ? try store.load() : draft
+            let trimmedURL = (relayURL ?? draft.relayURL).trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedURL.isEmpty {
                 latest.relayURL = "https://example.com"
                 latest.autoConnect = false
@@ -78,10 +75,9 @@ public final class ConfigModel: ObservableObject {
             draft = latest
 
             if let daemonClient {
-                let code = invitationCode ?? enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let reloadResult: Result<DaemonControlResponse, Error> = await Task.detached(priority: .userInitiated) {
                     do {
-                        return .success(try daemonClient.relayConfigReload(enrollmentCode: code))
+                        return .success(try daemonClient.relayConfigReload())
                     } catch {
                         return .failure(error)
                     }
@@ -97,6 +93,8 @@ public final class ConfigModel: ObservableObject {
             } else {
                 connectionSaveState = .ok
             }
+        } catch let error as CicadaError {
+            connectionSaveState = .err(error.description)
         } catch {
             connectionSaveState = .err(error.localizedDescription)
         }

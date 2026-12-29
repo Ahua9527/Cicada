@@ -13,7 +13,7 @@ import { createPublicServerErrorResponse } from '../public-error-response';
 
 /**
  * POST /v1/admin/device-reset { device_id }
- * 解除设备的身份绑定——换机、重装或密钥丢失后，解绑再用新注册码登记的唯一通道。
+ * 释放设备 ID。下一次登记按当前部署的策略绑定公钥。
  */
 export async function handleAdminDeviceResetRoute(context: MiddlewareContext): Promise<Response> {
   const { request, env, logger, requestId } = context;
@@ -140,21 +140,6 @@ export async function handleAdminEnrollmentCodeRoute(
         requestId,
         context: { status: response.status },
         tags: ['admin', 'enrollment-code', 'warning'],
-      });
-    }
-    // 管理员可直接分享一个邀请地址。片段不随 HTTP 请求发送，Mac 在保存地址前将其取出。
-    if (
-      response.ok &&
-      typeof payload.enrollmentCode === 'string' &&
-      context.request.headers.get('Accept') === 'text/uri-list'
-    ) {
-      const invitation = new URL(context.request.url);
-      invitation.pathname = '/';
-      invitation.search = '';
-      invitation.hash = payload.enrollmentCode;
-      return new Response(invitation.href, {
-        status: response.status,
-        headers: { 'Cache-Control': 'no-store', 'Content-Type': 'text/uri-list' },
       });
     }
     return Response.json(payload, {

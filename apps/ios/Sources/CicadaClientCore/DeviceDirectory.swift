@@ -94,6 +94,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
     public var lanEndpoint: URL?
     public var vpnEndpoint: URL?
     public var relayEndpoint: URL?
+    public internal(set) var relayManagedByMac: Bool
     public var isOnline: Bool
     public var authorizationExpired: Bool
     public var activeRoute: RouteChannel
@@ -114,6 +115,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         lanEndpoint: URL? = nil,
         vpnEndpoint: URL? = nil,
         relayEndpoint: URL? = nil,
+        relayManagedByMac: Bool = false,
         isOnline: Bool = false,
         authorizationExpired: Bool = false,
         activeRoute: RouteChannel = .relay,
@@ -133,6 +135,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.lanEndpoint = lanEndpoint
         self.vpnEndpoint = vpnEndpoint
         self.relayEndpoint = relayEndpoint
+        self.relayManagedByMac = relayManagedByMac
         self.isOnline = isOnline
         self.authorizationExpired = authorizationExpired
         self.activeRoute = activeRoute
@@ -148,7 +151,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case deviceId, displayName, formFactor, publicKeyFingerprint
-        case lanEndpoint, vpnEndpoint, relayEndpoint
+        case lanEndpoint, vpnEndpoint, relayEndpoint, relayManagedByMac
         case isOnline, authorizationExpired, activeRoute, latencyMs
         case protectionMode, shieldTheme, leaseMinutes
         case lidCloseGuardEnabled, sentryArmed, sentryAlarming
@@ -164,6 +167,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.lanEndpoint = try c.decodeIfPresent(URL.self, forKey: .lanEndpoint)
         self.vpnEndpoint = try c.decodeIfPresent(URL.self, forKey: .vpnEndpoint)
         self.relayEndpoint = try c.decodeIfPresent(URL.self, forKey: .relayEndpoint)
+        self.relayManagedByMac = try c.decodeIfPresent(Bool.self, forKey: .relayManagedByMac) ?? false
         self.isOnline = try c.decodeIfPresent(Bool.self, forKey: .isOnline) ?? false
         self.authorizationExpired = try c.decodeIfPresent(Bool.self, forKey: .authorizationExpired) ?? false
         self.activeRoute = try c.decodeIfPresent(RouteChannel.self, forKey: .activeRoute) ?? .relay

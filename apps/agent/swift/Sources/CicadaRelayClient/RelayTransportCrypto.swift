@@ -46,6 +46,11 @@ public enum RelayTranscript {
         ])
     }
 
+    /// 将本机确认过的配对绑定到这一次握手，不能挪到另一台 Mac 或下次重连使用。
+    static func pairingApproval(registrationSignature: String, grantId: String, expiresAt: Int64) -> Data {
+        lengthPrefixed(["cicada-agent-pairing-v1", registrationSignature, grantId, String(expiresAt)])
+    }
+
     private static func lengthPrefixed(_ fields: [String]) -> Data {
         var output = Data()
         for field in fields {

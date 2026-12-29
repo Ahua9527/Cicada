@@ -34,6 +34,7 @@ Optional:
 
 | Name | Default | Purpose |
 |---|---|---|
+| `CICADA_PAIRED_ENROLLMENT` | `"true"` in this repo | Accept a signed pairing statement for a new Mac. Set to `"false"` or omit the binding to require managed enrollment. |
 | `RATE_LIMIT_ENABLED` | enabled | Best-effort limit of 100 requests per minute per client IP, counted independently by each Worker instance (isolate), not globally. Set to `false` only for local tests. |
 | `ENABLE_CORS` | `false` | Enables configured CORS headers (required for browser-based MCP Inspector clients). |
 | `ALLOWED_ORIGINS` | local dev origins | Comma-separated allow list when CORS is enabled. |
@@ -48,19 +49,28 @@ variables file.
 Do not commit `.env`, `.dev.vars`, secrets, Wrangler state, coverage output,
 build output, or local `.cicada` state.
 
+### Pair a Mac
+
+Approve the iPhone on the Mac using the QR or numeric pairing flow. The Mac stays on the local
+network until you save an HTTPS Relay address in **设置 → 连接**. Either step can come first.
+On startup the agent also picks up an existing active pairing. A paired iPhone learns address
+changes, including removal, during its next direct status refresh.
+
+This deployment accepts new devices from other people as well. Relay verifies a statement signed
+by the registering Mac. It cannot independently verify the phone. Each device ID is pinned to
+its first key, and commands still require a separate grant. Plan capacity accordingly.
+
 ### Administrator secret
 
 `CICADA_ADMIN_TOKEN` is an optional **secret**, not an ordinary variable. Requests send it as
 `Authorization: Bearer <token>`. It is required by:
 
-- `POST /v1/admin/enrollment-codes`: issue a one-time enrollment code. A device ID that has no
-  bound identity key can only register for the first time with such a code.
-- `POST /v1/admin/device-reset`: clear a device's identity binding, so a replaced or reinstalled
-  Mac can enroll again with a new code.
-- `GET /devices` and `GET /status?device_id=...`: read device state.
+- `POST /v1/admin/enrollment-codes` issues a one-time code for managed or CLI-only setup.
+- `POST /v1/admin/device-reset` clears a device's identity binding.
+- `GET /devices` and `GET /status?device_id=...` read device state.
 
-Without the secret these endpoints return 404 as if they did not exist, so no new device can
-enroll. `GET /status` without `device_id` and `GET /health` stay public.
+Without this secret the administrator endpoints return 404. Paired enrollment, public
+`GET /status` without `device_id`, and `GET /health` work independently of it.
 
 From the monorepo root, set it interactively (enter the value at Wrangler's prompt):
 
@@ -78,8 +88,8 @@ bun run --cwd apps/relay wrangler secret delete CICADA_ADMIN_TOKEN
 
 #### Enrollment codes
 
-Issue a code right before setting up a Mac that has never registered (placeholder token; replace
-it before use):
+For a CLI-only Mac with no paired iPhone, issue a code before the first connection. The
+normal app flow skips this step.
 
 ```bash
 curl -X POST 'https://relay.example.com/v1/admin/enrollment-codes' \
@@ -109,8 +119,8 @@ used codes are logged as `security_event=agent_enrollment_rejected` (without the
 
 #### Device reset
 
-After a reset the device ID is unbound: its old key no longer connects, and the Mac must enroll
-again with a new enrollment code. Without a valid code no other agent can claim the device ID.
+A reset releases the ID for first registration. In an open deployment, any client with the ID
+can race to claim it, including the old Mac. Prefer a fresh device ID after reinstalling.
 
 Example with placeholder credentials and device ID (replace both before use):
 
@@ -148,8 +158,8 @@ wscat -c "wss://relay.example.com/relay/live-random-session" \
   -H "x-agent-registration-signature: <ed25519-signature-base64>"
 ```
 
-A device ID that is not bound yet also sends `x-agent-enrollment-code` and signs the v2
-transcript; see [Agent Registration](../../packages/shared/COMMANDS.md#agent-registration).
+The example shows a reconnect. First registration also requires a signed `x-agent-pairing`
+statement or a managed v2 enrollment code. See [Agent Registration](../../packages/shared/COMMANDS.md#agent-registration).
 
 Visible control messages:
 
@@ -173,32 +183,23 @@ Relay close codes:
 
 ## Client Grant Setup
 
-1. Set up and start the Mac agent (for a brand-new Mac, start the daemon first, then pass the
-   one-time enrollment code via `--enrollment-code` or **Cicada.app → 设置 → 连接**):
+Pairing creates the iPhone grant automatically. For a separate CLI or MCP client:
+
+1. Start the Mac agent. On an unbound CLI-only Mac, supply the [one-time code](#enrollment-codes)
+   after starting the daemon. Skip the code step on an already enrolled Mac.
 
 ```bash
-cicada setup --relay-url https://relay.example.com
+cicada setup --relay-url https://relay.example.org
 cicada start
-cicada setup --enrollment-code 'cicada_enroll_...'
+cicada setup --enrollment-code '<ONE_TIME_CODE>'
 cicada status
 ```
 
-A Mac whose device ID is not bound yet needs a one-time enrollment code for its first connection
-(see [Enrollment codes](#enrollment-codes)). Confirm the Mac is online (administrator token
-required):
+2. Create a scoped grant and store its one-time token in the client.
 
 ```bash
-curl 'https://relay.example.com/devices' -H 'Authorization: Bearer <ADMIN_TOKEN>'
+cicada grant create --name CLI --commands ping,status --ttl 30d
 ```
-
-2. On the Mac, create a client grant:
-
-```bash
-cicada grant create --name iPhone --commands ping,status --ttl 30d
-```
-
-The full `cicada_tk_...` token is printed once. Store it in the iOS or MCP client.
-Daemon state and logs only expose the token preview.
 
 3. Send a control command over HTTPS (supports unified `ControlRequest` fields `action`,
    `arguments`/`params`, `scope`, `client_id`, and `deadline`):

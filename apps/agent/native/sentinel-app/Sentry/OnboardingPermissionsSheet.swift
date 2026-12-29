@@ -730,7 +730,7 @@ struct OnboardingPermissionsSheet: View {
                let qrImage = makeQRCodeImage(
                    from: localInstrument.pairingQRPayload(
                        deviceId: appModel.config.draft.deviceId,
-                       relayURL: appModel.config.draft.relayURL
+                       relayURL: appModel.config.draft.activeRelayURL ?? ""
                    )
                )
             {

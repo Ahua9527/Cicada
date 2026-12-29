@@ -59,6 +59,25 @@ public enum RelayEndpointNormalizer {
         origin.port = parsed.port
         return origin.url
     }
+
+    /// 未签名或验签失败时维持现状，只有签过名的空地址才能关闭远程连接。
+    struct SignedUpdate {
+        let endpoint: URL?
+
+        init?(_ fields: [String: Any], deviceId: String, requestId: String, fingerprint: String) {
+            guard let address = fields["relay_url"] as? String,
+                  let key = fields["relay_public_key"] as? String,
+                  let signature = fields["relay_signature"] as? String,
+                  fingerprint.count == 64,
+                  HTTPHealthRouteProber.verifyMacSignature(
+                      message: "cicada-relay-url-v1|\(deviceId)|\(requestId)|\(address)",
+                      publicKeyBase64: key, expectedFingerprint: fingerprint, signatureBase64: signature
+                  )
+            else { return nil }
+            endpoint = RelayEndpointNormalizer.normalize(address)
+            guard address.isEmpty || endpoint != nil else { return nil }
+        }
+    }
 }
 
 /// 扫描 Mac 本机展示的二维码 / 粘贴短码得到的配对凭证载荷。
@@ -172,15 +191,18 @@ public enum PairingError: Error, Equatable {
 public struct PairingConfirmationOutcome: Equatable, Sendable {
     public let grant: DeviceAuthorizationGrant
     public let relayEndpoint: URL?
+    public let relayManagedByMac: Bool
     public let formFactor: MacFormFactor?
 
     public init(
         grant: DeviceAuthorizationGrant,
         relayEndpoint: URL? = nil,
+        relayManagedByMac: Bool = false,
         formFactor: MacFormFactor? = nil
     ) {
         self.grant = grant
         self.relayEndpoint = relayEndpoint
+        self.relayManagedByMac = relayManagedByMac
         self.formFactor = formFactor
     }
 }
@@ -260,7 +282,9 @@ public final class PairingManager: @unchecked Sendable {
             let discoveredLan = lock.withLock { discovered[pass.deviceId]?.lanEndpoint }
             let resolvedLan = pass.lanEndpoint ?? discoveredLan ?? existing?.lanEndpoint
             let resolvedVpn = pass.vpnEndpoint ?? existing?.vpnEndpoint
-            let resolvedRelay = pass.relayEndpoint ?? outcome.relayEndpoint ?? existing?.relayEndpoint
+            let resolvedRelay = outcome.relayManagedByMac
+                ? outcome.relayEndpoint
+                : pass.relayEndpoint ?? outcome.relayEndpoint ?? existing?.relayEndpoint
             let resolvedFormFactor = outcome.formFactor ?? existing?.formFactor ?? pass.formFactor
 
             let record = MacDeviceRecord(
@@ -271,6 +295,7 @@ public final class PairingManager: @unchecked Sendable {
                 lanEndpoint: resolvedLan,
                 vpnEndpoint: resolvedVpn,
                 relayEndpoint: resolvedRelay,
+                relayManagedByMac: outcome.relayManagedByMac,
                 isOnline: true,
                 authorizationExpired: false,
                 activeRoute: resolvedLan != nil ? .lan : (resolvedVpn != nil ? .vpn : .relay),
@@ -444,11 +469,15 @@ public struct LocalHTTPPairingClient: Sendable {
                         scopes: ClientScope.allCases,
                         expiresAt: Date(timeIntervalSince1970: expiresMs / 1000.0)
                     )
-                    let serverRelay = RelayEndpointNormalizer.normalize(obj["relay_url"] as? String)
+                    // Bonjour 只广播前缀。上面已核对前缀，此处用配对响应里的完整指纹验签。
+                    let update = RelayEndpointNormalizer.SignedUpdate(
+                        obj, deviceId: pass.deviceId, requestId: requestId, fingerprint: observedFp
+                    )
                     let serverModel = (obj["model"] as? String).flatMap(MacFormFactor.init(rawValue:))
                     return .success(PairingConfirmationOutcome(
                         grant: grant,
-                        relayEndpoint: serverRelay,
+                        relayEndpoint: update?.endpoint,
+                        relayManagedByMac: update != nil,
                         formFactor: serverModel
                     ))
                 }

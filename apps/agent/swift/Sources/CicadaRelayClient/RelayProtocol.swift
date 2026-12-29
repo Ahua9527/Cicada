@@ -11,6 +11,7 @@ public enum RelayURLBuilder {
         liveSessionId: String,
         identity: RelayIdentity,
         enrollmentCode: String? = nil,
+        pairedClient: ClientGrant? = nil,
         displayName: String? = nil
     ) -> URLRequest? {
         buildAgentWebSocketRequest(
@@ -18,6 +19,7 @@ public enum RelayURLBuilder {
             liveSessionId: liveSessionId,
             identity: identity,
             enrollmentCode: enrollmentCode,
+            pairedClient: pairedClient,
             displayName: displayName,
             signer: { try identity.signBase64($0) }
         )
@@ -28,6 +30,7 @@ public enum RelayURLBuilder {
         liveSessionId: String,
         identity: RelayIdentity,
         enrollmentCode: String? = nil,
+        pairedClient: ClientGrant? = nil,
         displayName: String? = nil,
         signer: (Data) throws -> String
     ) -> URLRequest? {
@@ -67,6 +70,14 @@ public enum RelayURLBuilder {
         request.setValue(identity.signingPublicKeyBase64, forHTTPHeaderField: "x-agent-identity-public-key")
         if let activeEnrollmentCode {
             request.setValue(activeEnrollmentCode, forHTTPHeaderField: "x-agent-enrollment-code")
+        } else if let grant = pairedClient, grant.deviceId == config.deviceId, grant.active,
+                  grant.clientId != nil, !containsForbiddenHeaderControlBytes(grant.grantId) {
+            let approval = RelayTranscript.pairingApproval(
+                registrationSignature: signature, grantId: grant.grantId, expiresAt: grant.expiresAt
+            )
+            guard let proof = try? signer(approval), !proof.isEmpty,
+                  !containsForbiddenHeaderControlBytes(proof) else { return nil }
+            request.setValue("\(grant.grantId).\(grant.expiresAt).\(proof)", forHTTPHeaderField: "x-agent-pairing")
         }
         request.setValue(String(timestamp), forHTTPHeaderField: "x-agent-registration-timestamp")
         request.setValue(nonce, forHTTPHeaderField: "x-agent-registration-nonce")

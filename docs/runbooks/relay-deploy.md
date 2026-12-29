@@ -52,30 +52,21 @@ the validation commands in this runbook do not authorize one.
 
 ## Enrolling a new Mac
 
-A device ID that has no bound identity key can only register for the first time with a one-time
-enrollment code. Issuing codes needs `CICADA_ADMIN_TOKEN` (set it as described below); without the
-secret no new device can enroll. Issue a code right before setting up the Mac, using placeholder
-values only in saved examples:
+Deploy the Relay before upgrading the Mac agent. The checked-in Wrangler configuration sets
+`CICADA_PAIRED_ENROLLMENT = "true"`. This opens registration of new IDs to anyone who can sign
+a pairing statement with their own Mac key. Relay cannot verify a phone independently. For a
+private deployment, turn this off before deployment and use the [managed CLI flow](../../apps/relay/README.md#enrollment-codes).
 
-```bash
-curl -X POST 'https://relay.example.com/v1/admin/enrollment-codes' \
-  -H 'Authorization: Bearer <ADMIN_TOKEN>'
-```
+1. Confirm a QR or numeric pairing on the Mac. With no address saved, the Mac stays local.
+2. Save the HTTPS address in **Cicada.app → 设置 → 连接**. The Mac connects when it has both
+   the address and an active pairing, even if the address was saved first or the daemon restarted.
+3. Refresh an already paired iPhone on the same network once. Check that the address appears
+   automatically, then verify a remote status request. Clearing the address on the Mac disables
+   Relay and clears the iPhone's saved endpoint at the next direct refresh.
 
-The response `{"ok":true,"enrollmentCode":"cicada_enroll_...","expiresAt":...}` is the only place
-the code appears. It is valid for 10 minutes, works once, and Relay stores only its hash. Give it to
-the Mac agent for its first connection; afterwards the device ID stays bound to that agent's key and
-later connections need no code. Devices bound before this release are not affected. Failure codes
-and the wire format are in [Agent Registration](../../packages/shared/COMMANDS.md#agent-registration).
-
-For the Mac app, add `-H 'Accept: text/uri-list'` to the same HTTPS request to receive a
-single invitation link instead of JSON. Give this private, single-use link to the Mac owner
-for **Cicada.app → 设置 → 连接**. The app strips the invitation fragment before saving the
-address and passes the credential directly to the daemon. Local phone pairing needs no Relay
-configuration.
-
-CLI setup also accepts the single invitation link as `--relay-url`. With the default JSON
-response, pass the service address and `--enrollment-code` separately.
+The administrator secret only controls management endpoints. A new registration binds the key
+without creating any command grants. The agent synchronizes those separately after connecting.
+See [Agent Registration](../../packages/shared/COMMANDS.md#agent-registration) for the wire format.
 
 For MCP clients (e.g. Claude Code / Cursor), create an MCP capability grant on each Mac (pass
 `--token <same_cicada_tk>` on additional Macs to manage multiple Macs from one MCP config):
@@ -89,8 +80,7 @@ cicada grant create --mcp --name "Claude MCP"
 `CICADA_ADMIN_TOKEN` is an optional administrator **secret**. It is required by
 `POST /v1/admin/enrollment-codes`, `POST /v1/admin/device-reset`, `GET /devices`, and
 `GET /status?device_id=...`; without it these endpoints return 404. `POST /v1/admin/device-reset`
-clears a device's identity binding and is the only recovery path when a Mac is replaced or
-reinstalled, or its identity key is lost or rotated.
+clears a device's identity binding. A new installation with a fresh ID needs no reset.
 
 Run from the monorepo root and enter the secret at Wrangler's interactive prompt;
 never put it in `wrangler.toml` or `.dev.vars.example`:
@@ -106,9 +96,8 @@ administrator's Bearer credential. To delete the secret and disable these endpoi
 bun run --cwd apps/relay wrangler secret delete CICADA_ADMIN_TOKEN
 ```
 
-After a reset the device ID is unbound: its old key no longer connects, and the
-Mac must enroll again with a new enrollment code. Without a valid code no other
-agent can claim the device ID.
+Reset only if you must reuse a device ID with a different key. In open enrollment anyone who
+knows the released ID can claim it, including the old agent. Use a new ID when possible.
 
 Use placeholder values only in saved examples; replace the token and device ID
 for the actual request:
@@ -129,15 +118,15 @@ Expected success response:
 `existed` indicates whether a registry entry was removed (false means none
 existed). With the secret configured, a missing or incorrect Bearer token returns
 401; malformed JSON or an invalid `device_id` returns 400. A valid device ID is
-`MAC_` followed by 32 hexadecimal characters. After success, issue a new
-enrollment code, enroll the Mac again, and confirm `/status?device_id=...` for that
-device with the administrator token.
+`MAC_` followed by 32 hexadecimal characters. Re-enroll the Mac, then verify its status with
+the administrator token.
 
 ## Smoke
 
 1. Start `wrangler dev` or a preview deployment.
-2. Start a Swift agent; it should connect to `GET /relay/:liveSession`. On a fresh registry the
-   agent first needs an enrollment code (see [Enrolling a new Mac](#enrolling-a-new-mac)).
+2. Start a Swift agent with an address. Check that it waits for pairing, then approve the phone
+   and verify the WebSocket upgrade on `GET /relay/:liveSession`. With an existing pairing,
+   restarting the agent should reconnect without user input.
 3. Confirm `/devices` shows one online device and `/status?device_id=MAC_...` matches it. Both
    need the administrator token:
 
@@ -147,10 +136,10 @@ curl 'https://relay.example.com/status?device_id=MAC_...' -H 'Authorization: Bea
 ```
 
    Without the header they return 401; when `CICADA_ADMIN_TOKEN` is not set they return 404.
-4. On the agent machine, create a client grant:
+4. For a separate HTTP smoke client, create a dedicated grant on the Mac:
 
 ```bash
-cicada grant create --name iPhone --commands ping,status --ttl 30d
+cicada grant create --name Smoke --commands ping,status --ttl 30d
 ```
 
 5. Send a smoke command to the unified control endpoint:
@@ -206,9 +195,8 @@ class name, binding, storage keys, and serialized schema, so they require no rev
 If a future release changes Durable Object storage, stop here and follow its dedicated migration
 and dual-read rollback plan instead of using an unconditional Worker rollback.
 
-The enrollment-code release only adds the registry key `enrollment_codes`; earlier versions ignore
-it and keep every existing binding, so rolling back needs no migration. A rolled-back Relay accepts
-first registration without a code again, so roll forward as soon as possible.
+Paired enrollment uses the existing device registry. Rolling back to a code-only Worker keeps
+existing bindings and v1 reconnects, but new self-registrations will receive HTTP 401.
 
 ## Agent and DMG rollback
 
@@ -225,6 +213,6 @@ written command is not evidence that a production rollback exercise occurred.
 
 ## Protocol Checks
 
-- Agent registrations fail closed when the registry rejects the enrollment code, identity binding, signature, timestamp, or nonce.
+- Agent registrations fail closed when the registry rejects the pairing statement, enrollment code, identity binding, signature, timestamp, or nonce.
 - `grant_update` publishes only token hash/preview, never the full token.
 - Logs must not contain Authorization, `cicada_tk_` tokens, enrollment codes, token hashes, nonces, signatures, or command payloads.

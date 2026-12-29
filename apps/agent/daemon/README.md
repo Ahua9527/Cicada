@@ -31,6 +31,10 @@
 
 ## 用户流程
 
+在 Mac 上确认 iPhone 的扫码或验证码配对即可同网直连。需要异地控制时，在 Mac 的「设置 → 连接」保存 HTTPS 远程地址。地址和有效配对齐备后，后台自动登记。先配对再填地址也可以，iPhone 下次同网刷新时会同步。清空地址并保存即可关闭远程转发。
+
+以下命令用于配置后台和创建额外的客户端授权。没有手机的受管 CLI 首次登记见 [Relay 说明](../../relay/README.md#enrollment-codes)。
+
 ```bash
 cicada setup --relay-url https://your-cicada-relay.workers.dev
 cicada start
@@ -44,7 +48,7 @@ cicada run ping
 | 命令 | 能力边界 |
 |---|---|
 | `cicada setup [--relay-url <url>]` | 创建或更新 `~/.cicada/config.json`，生成 `deviceId`，写入 Relay URL；不启动 daemon。 |
-| `cicada start` | 安装缺失的 daemon/Sentinel 并启动本机 agent 服务；daemon 自动连接 Relay。 |
+| `cicada start` | 安装缺失的 daemon/Sentinel 并启动本机 agent 服务；远程地址和配对均已就绪时自动连接 Relay。 |
 | `cicada stop` / `cicada restart` | 停止或重启 daemon/Sentinel（`stop` 会卸载当前会话的 LaunchAgent 任务，保留 plist，下次登录仍会自启）。 |
 | `cicada status [--json]` | 合并 config、daemon、Sentinel、runtime snapshot 和原生权限/能力摘要；不是完整端到端网络 smoke。 |
 | `cicada grant create [--name <name>] [--commands <csv|all>] [--ttl <duration>]` | 创建客户端能力 token（`cicada_tk_...`），默认授权 `ping,status`、30 天；`all` 不含高风险命令；完整 token 只显示一次。 |
