@@ -22,6 +22,8 @@ const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const deviceId = 'MAC_1234567890ABCDEF1234567890ABCDEF';
 const otherDeviceId = 'MAC_FEDCBA0987654321FEDCBA0987654321';
 const registryKey = SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY;
+const registryPrefix = SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY_PREFIX;
+const deviceStorageKey = (id: string) => `${registryPrefix}${id}`;
 const enrollmentCodesKey = SESSION_CONSTANTS.STORAGE_KEYS.ENROLLMENT_CODES;
 
 type Identity = { publicKey: string; privateKey: KeyObject };
@@ -57,8 +59,21 @@ const createMockState = (
         }
         return Promise.resolve();
       }),
-      delete: jest.fn().mockResolvedValue(undefined),
-      list: jest.fn().mockResolvedValue(new Map()),
+      delete: jest.fn((key: string) => {
+        const existed = Object.prototype.hasOwnProperty.call(storedValues, key);
+        delete storedValues[key];
+        return Promise.resolve(existed);
+      }),
+      list: jest.fn((options?: { prefix?: string }) => {
+        const prefix = options?.prefix ?? '';
+        const entries = new Map<string, unknown>();
+        for (const [k, v] of Object.entries(storedValues)) {
+          if (!prefix || k.startsWith(prefix)) {
+            entries.set(k, v);
+          }
+        }
+        return Promise.resolve(entries);
+      }),
       transaction: jest.fn(),
       getAlarm: jest.fn(),
       setAlarm: jest.fn(),
@@ -270,6 +285,7 @@ describe('SessionManagerDO real entry points', () => {
       ['/registry/admin-reset-device', 'GET', 'POST'],
       ['/registry/admin-enrollment-code', 'GET', 'POST'],
       ['/v1/control/command', 'GET', 'POST'],
+      ['/registry/device', 'POST', 'GET'],
       ['/registry/devices', 'POST', 'GET'],
     ])('rejects %s with %s', async (path, method, allowed) => {
       const response = await createRegistry().fetch(
@@ -306,10 +322,11 @@ describe('SessionManagerDO real entry points', () => {
         expect(rejected.status).toBe(403);
         expect(await rejected.json()).toMatchObject({ code: 'invalid_pairing_approval' });
       }
-      expect(stored[registryKey]).toBeUndefined();
+      expect(stored[deviceStorageKey(deviceId)]).toBeUndefined();
       expect((await registerOnline(registry, paired)).status).toBe(200);
-      expect(stored[registryKey][0].agentIdentityPublicKey).toBe(publicKey);
-      expect(stored[registryKey][0].clientGrants).toBeUndefined();
+      expect(stored[deviceStorageKey(deviceId)].agentIdentityPublicKey).toBe(publicKey);
+      expect(stored[deviceStorageKey(deviceId)].clientGrants).toBeUndefined();
+      expect(stored[registryKey]).toBeUndefined();
       expect((await registerOnline(registry, paired)).status).toBe(409);
       const reconnect = await signedRegistration('reconnect', randomUUID());
       expect((await registerOnline(registry, reconnect)).status).toBe(200);
@@ -334,9 +351,10 @@ describe('SessionManagerDO real entry points', () => {
           agentIdentityPublicKey: publicKey,
         },
       });
-      expect(storedValues[registryKey]).toEqual([
-        expect.objectContaining({ deviceId, connected: true, agentIdentityPublicKey: publicKey }),
-      ]);
+      expect(storedValues[deviceStorageKey(deviceId)]).toEqual(
+        expect.objectContaining({ deviceId, connected: true, agentIdentityPublicKey: publicKey })
+      );
+      expect(storedValues[registryKey]).toBeUndefined();
       expect(storedValues[enrollmentCodesKey]).toEqual([
         expect.objectContaining({ usedAt: Date.now() }),
       ]);
@@ -373,7 +391,7 @@ describe('SessionManagerDO real entry points', () => {
       expect(await codeOnly.json()).toMatchObject({
         code: 'agent_registration_signature_required',
       });
-      expect(storedValues[registryKey]).toBeUndefined();
+      expect(storedValues[deviceStorageKey(deviceId)]).toBeUndefined();
     });
 
     it('rejects unknown and expired enrollment codes', async () => {
@@ -432,7 +450,7 @@ describe('SessionManagerDO real entry points', () => {
       );
 
       expect(retry.status).toBe(200);
-      expect(storedValues[registryKey][0]).toMatchObject({ liveSessionId: 'session-2' });
+      expect(storedValues[deviceStorageKey(deviceId)]).toMatchObject({ liveSessionId: 'session-2' });
     });
 
     it('logs rejected enrollment codes without the code or the device id', async () => {
@@ -520,7 +538,7 @@ describe('SessionManagerDO real entry points', () => {
 
       const accepted = await registerOnline(registry, signed);
       expect(accepted.status).toBe(200);
-      expect(storedValues[registryKey][0]).toMatchObject({ liveSessionId: 'session-2' });
+      expect(storedValues[deviceStorageKey(deviceId)]).toMatchObject({ liveSessionId: 'session-2' });
 
       const replayed = await registerOnline(registry, signed);
       expect(replayed.status).toBe(409);
@@ -531,7 +549,7 @@ describe('SessionManagerDO real entry points', () => {
         await signedRegistration('session-3', 'nonce-2')
       );
       expect(fresh.status).toBe(200);
-      expect(storedValues[registryKey][0]).toMatchObject({ liveSessionId: 'session-3' });
+      expect(storedValues[deviceStorageKey(deviceId)]).toMatchObject({ liveSessionId: 'session-3' });
     });
   });
 
@@ -576,14 +594,14 @@ describe('SessionManagerDO real entry points', () => {
       expect(missing.status).toBe(400);
 
       await post(registry, '/registry/agent-offline', { deviceId, sessionId: 'session-old' });
-      expect(storedValues[registryKey][0]).toMatchObject({ connected: true });
+      expect(storedValues[deviceStorageKey(deviceId)]).toMatchObject({ connected: true });
 
       const offline = await post(registry, '/registry/agent-offline', {
         deviceId,
         sessionId: 'session-1',
       });
       expect(await offline.json()).toEqual({ ok: true, success: true });
-      expect(storedValues[registryKey][0]).toMatchObject({ connected: false });
+      expect(storedValues[deviceStorageKey(deviceId)]).toMatchObject({ connected: false });
     });
   });
 
@@ -629,7 +647,7 @@ describe('SessionManagerDO real entry points', () => {
         state: 'active',
       });
       await update(registry, { grant: activeGrant({ name: 'Renamed' }) });
-      expect(storedValues[registryKey][0].clientGrants).toEqual([
+      expect(storedValues[deviceStorageKey(deviceId)].clientGrants).toEqual([
         expect.objectContaining({ grantId: 'grant-1', name: 'Renamed' }),
       ]);
 
@@ -639,7 +657,7 @@ describe('SessionManagerDO real entry points', () => {
         grantId: 'grant-1',
         state: 'revoked',
       });
-      expect(storedValues[registryKey][0].clientGrants).toEqual([
+      expect(storedValues[deviceStorageKey(deviceId)].clientGrants).toEqual([
         expect.objectContaining({ grantId: 'grant-1', revokedAt: Date.now() }),
       ]);
     });
@@ -661,7 +679,7 @@ describe('SessionManagerDO real entry points', () => {
 
       const reset = await post(registry, '/registry/admin-reset-device', { deviceId });
       expect(await reset.json()).toEqual({ ok: true, deviceId, existed: true });
-      expect(storedValues[registryKey]).toEqual([]);
+      expect(storedValues[deviceStorageKey(deviceId)]).toBeUndefined();
 
       // 解绑后可以换一把新密钥、用新注册码重新登记。
       const rebound = await registerOnline(
@@ -1000,7 +1018,7 @@ describe('SessionManagerDO real entry points', () => {
       });
 
       expect(response.status).toBe(101);
-      expect(storedValues[registryKey][0]).toMatchObject({
+      expect(storedValues[deviceStorageKey(deviceId)]).toMatchObject({
         connected: true,
         liveSessionId: 'session-2',
       });
@@ -1066,7 +1084,7 @@ describe('SessionManagerDO real entry points', () => {
       await room.addRelaySocket('session-1', createMockSocket() as unknown as WebSocket);
       await tick(15);
 
-      expect(storedValues[registryKey][0]).toMatchObject({ connected: true });
+      expect(storedValues[deviceStorageKey(deviceId)]).toMatchObject({ connected: true });
     });
 
     it('enrolls a new Mac with a code issued through the worker admin API', async () => {
@@ -1126,14 +1144,14 @@ describe('SessionManagerDO real entry points', () => {
         enrollmentRegistration(enrollmentCode, { sessionId: 'live-enroll-1' })
       );
       expect(enrolled.status).toBe(101);
-      expect(storedValues[registryKey]).toEqual([
+      expect(storedValues[deviceStorageKey(deviceId)]).toEqual(
         expect.objectContaining({
           deviceId,
           connected: true,
           liveSessionId: 'live-enroll-1',
           agentIdentityPublicKey: publicKey,
-        }),
-      ]);
+        })
+      );
 
       // 同一个码不能再给别的设备用；失败的升级响应里带着具体错误码与语义状态码。
       const reused = await upgradeThroughWorker(
@@ -1290,20 +1308,22 @@ describe('SessionManagerDO real entry points', () => {
         { Authorization: `Bearer ${token}` }
       );
       expect(res.status).toBe(503);
-      expect(storedValues[registryKey][0].connected).toBe(false);
+      expect(storedValues[deviceStorageKey(deviceId)].connected).toBe(false);
+      expect(storedValues[registryKey]).toBeUndefined();
 
       // Alarm flushes persisted pending offline state after DO eviction.
       const roomStorage: Record<string, any> = {
         pending_agent_offline: { deviceId, sessionId: 'session-alarm' },
       };
-      storedValues[registryKey][0].connected = true;
-      storedValues[registryKey][0].liveSessionId = 'session-alarm';
+      storedValues[deviceStorageKey(deviceId)].connected = true;
+      storedValues[deviceStorageKey(deviceId)].liveSessionId = 'session-alarm';
+      const freshRegistry = createRegistry(storedValues, createNamespaceEnv(() => emptyRoom));
       const alarmRoom = new SessionManagerDO(
         createMockState(deviceId, roomStorage),
-        createNamespaceEnv(() => registry)
+        createNamespaceEnv(() => freshRegistry)
       );
       await alarmRoom.alarm();
-      expect(storedValues[registryKey][0].connected).toBe(false);
+      expect(storedValues[deviceStorageKey(deviceId)].connected).toBe(false);
     });
 
     describe('grant_update', () => {
@@ -1438,13 +1458,468 @@ describe('SessionManagerDO real entry points', () => {
       );
 
       expect(response.status).toBe(101);
-      expect(storedValues[registryKey]).toEqual([
+      expect(storedValues[deviceStorageKey(headers['x-device-id'])]).toEqual(
         expect.objectContaining({
           deviceId: headers['x-device-id'],
           agentIdentityPublicKey: headers['x-agent-identity-public-key'],
+        })
+      );
+      expect(storedValues[enrollmentCodesKey][0].usedAt).toBe(timestamp);
+    });
+  });
+
+  describe('per-device sharding, lazy migration, indexes, O(1) lookup, and bounded nonces', () => {
+    it('shards mutations per device without rewriting other devices or legacy key', async () => {
+      const storedValues: Record<string, any> = {};
+      const state = createMockState(SESSION_CONSTANTS.REGISTRY_DO_NAME, storedValues);
+      const registry = new SessionManagerDO(state, {} as Env);
+      await tick();
+
+      const codeA = await issueEnrollmentCode(registry);
+      expect((await registerOnline(registry, enrollmentRegistration(codeA))).status).toBe(200);
+      const codeB = await issueEnrollmentCode(registry);
+      expect(
+        (
+          await post(registry, '/registry/agent-online', {
+            deviceId: otherDeviceId,
+            ...enrollmentRegistration(codeB, {
+              sessionId: 'session-other',
+              signedDeviceId: otherDeviceId,
+            }),
+          })
+        ).status
+      ).toBe(200);
+
+      (state.storage.put as jest.Mock).mockClear();
+      const grantRes = await post(registry, '/registry/grant-update', {
+        deviceId,
+        sessionId: 'session-1',
+        state: 'active',
+        grant: activeGrant(),
+      });
+      expect(grantRes.status).toBe(200);
+      expect(state.storage.put).toHaveBeenCalledTimes(1);
+      expect((state.storage.put as jest.Mock).mock.calls[0]?.[0]).toBe(deviceStorageKey(deviceId));
+      expect(storedValues[registryKey]).toBeUndefined();
+      expect(storedValues[deviceStorageKey(otherDeviceId)]).toMatchObject({
+        deviceId: otherDeviceId,
+        connected: true,
+      });
+
+      (state.storage.delete as jest.Mock).mockClear();
+      const resetRes = await post(registry, '/registry/admin-reset-device', { deviceId });
+      expect(resetRes.status).toBe(200);
+      expect(state.storage.delete).toHaveBeenCalledWith(deviceStorageKey(deviceId));
+      expect(storedValues[deviceStorageKey(deviceId)]).toBeUndefined();
+      expect(storedValues[deviceStorageKey(otherDeviceId)]).toBeDefined();
+    });
+
+    it('lazily migrates legacy device_registry in 128-key chunks, preserves newer sharded entries, and stays idempotent', async () => {
+      const now = Date.now();
+      const legacyDevices = Array.from({ length: 260 }, (_, idx) => {
+        const id = `MAC_${idx.toString(16).toUpperCase().padStart(32, '0')}`;
+        return {
+          deviceId: id,
+          displayName: `Legacy Mac ${idx}`,
+          connected: idx % 2 === 0,
+          liveSessionId: `legacy-${idx}`,
+          lastSeen: now - idx,
+          clientGrants: [
+            activeGrant({
+              grantId: `grant-${idx}`,
+              deviceId: id,
+              tokenHash: `hash-${idx}`,
+            }),
+          ],
+        };
+      });
+      const firstId = legacyDevices[0]!.deviceId;
+      // Simulate partial prior migration where device 0 already has a newer sharded record.
+      const storedValues: Record<string, any> = {
+        [registryKey]: legacyDevices,
+        [deviceStorageKey(firstId)]: {
+          ...legacyDevices[0],
+          displayName: 'Newer Sharded Mac 0',
+          connected: false,
+        },
+      };
+
+      const state = createMockState(SESSION_CONSTANTS.REGISTRY_DO_NAME, storedValues);
+      const registry = new SessionManagerDO(state, {} as Env);
+      await tick();
+
+      const statusRes = await registry.fetch(new Request('http://session/registry/status'));
+      expect(statusRes.status).toBe(200);
+      expect(await statusRes.json()).toEqual({
+        success: true,
+        totalDevices: 260,
+        activeDevices: 129,
+        totalSessions: 260,
+        activeConnections: 129,
+      });
+
+      // Legacy key deleted; 259 missing devices migrated in 3 chunks (128 + 128 + 3).
+      expect(storedValues[registryKey]).toBeUndefined();
+      expect(state.storage.delete).toHaveBeenCalledWith(registryKey);
+      const putCalls = (state.storage.put as jest.Mock).mock.calls;
+      expect(putCalls).toHaveLength(3);
+      for (const [arg] of putCalls) {
+        expect(Object.keys(arg).length).toBeLessThanOrEqual(
+          SESSION_CONSTANTS.STORAGE_PUT_BATCH_SIZE
+        );
+      }
+      // Newer sharded entry was NOT overwritten by stale legacy entry.
+      expect(storedValues[deviceStorageKey(firstId)].displayName).toBe('Newer Sharded Mac 0');
+      expect(storedValues[deviceStorageKey(legacyDevices[259]!.deviceId)].displayName).toBe(
+        'Legacy Mac 259'
+      );
+
+      // Re-instantiating DO after migration performs zero migration writes or deletes.
+      const reloadState = createMockState(SESSION_CONSTANTS.REGISTRY_DO_NAME, storedValues);
+      const reloaded = new SessionManagerDO(reloadState, {} as Env);
+      await tick();
+      const reloadedDevice = await reloaded.fetch(
+        new Request(`http://session/registry/device?device_id=${firstId}`)
+      );
+      expect(reloadedDevice.status).toBe(200);
+      expect(await reloadedDevice.json()).toMatchObject({
+        success: true,
+        found: true,
+        device: {
+          deviceId: firstId,
+          displayName: 'Newer Sharded Mac 0',
+          connected: false,
+        },
+      });
+      expect(reloadState.storage.put).not.toHaveBeenCalled();
+      expect(reloadState.storage.delete).not.toHaveBeenCalled();
+    });
+
+    it('keeps MCP and control command secondary indexes consistent across grant issue, revoke, expiry, re-issue, and reset', async () => {
+      const now = Date.now();
+      const sharedToken = 'cicada_tk_indexed_shared_token';
+      const sharedHash = createHash('sha256').update(sharedToken).digest('base64url');
+      const expiredToken = 'cicada_tk_indexed_expired_token';
+      const expiredHash = createHash('sha256').update(expiredToken).digest('base64url');
+
+      const storedValues: Record<string, any> = {
+        [deviceStorageKey(deviceId)]: {
+          deviceId,
+          displayName: 'Alpha Mac',
+          connected: true,
+          liveSessionId: 'sess-a',
+          agentIdentityPublicKey: publicKey,
+          lastSeen: now - 1000,
+          clientGrants: [
+            activeGrant({
+              grantId: 'g-a-expired',
+              deviceId,
+              tokenHash: expiredHash,
+              expiresAt: now - 10,
+              allowedCommands: ['ping'],
+            }),
+          ],
+        },
+        [deviceStorageKey(otherDeviceId)]: {
+          deviceId: otherDeviceId,
+          displayName: 'Beta Mac',
+          connected: true,
+          liveSessionId: 'sess-b',
+          agentIdentityPublicKey: publicKey,
+          lastSeen: now,
+          clientGrants: [],
+        },
+      };
+      const registry = createRegistry(storedValues);
+      await tick();
+
+      // Expired grant indexed on load returns 403 grant_expired on both MCP and control command.
+      const mcpExpired = await post(
+        registry,
+        '/registry/mcp/authorized-devices',
+        {},
+        { Authorization: `Bearer ${expiredToken}` }
+      );
+      expect(mcpExpired.status).toBe(403);
+      expect(await mcpExpired.json()).toMatchObject({ code: 'grant_expired' });
+
+      const cmdExpired = await post(
+        registry,
+        '/v1/control/command',
+        { device_id: deviceId, command: 'ping', request_id: 'req-exp' },
+        { Authorization: `Bearer ${expiredToken}` }
+      );
+      expect(cmdExpired.status).toBe(403);
+      expect(await cmdExpired.json()).toMatchObject({ code: 'grant_expired' });
+
+      // Grant shared token on both devices (with two active grants on device A to verify command merging).
+      expect(
+        (
+          await post(registry, '/registry/grant-update', {
+            deviceId,
+            sessionId: 'sess-a',
+            state: 'active',
+            grant: activeGrant({
+              grantId: 'g-a-1',
+              deviceId,
+              tokenHash: sharedHash,
+              allowedCommands: ['ping'],
+              expiresAt: now + 60_000,
+            }),
+          })
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await post(registry, '/registry/grant-update', {
+            deviceId,
+            sessionId: 'sess-a',
+            state: 'active',
+            grant: activeGrant({
+              grantId: 'g-a-2',
+              deviceId,
+              tokenHash: sharedHash,
+              allowedCommands: ['status'],
+              expiresAt: now + 120_000,
+            }),
+          })
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await post(registry, '/registry/grant-update', {
+            deviceId: otherDeviceId,
+            sessionId: 'sess-b',
+            state: 'active',
+            grant: activeGrant({
+              grantId: 'g-b-1',
+              deviceId: otherDeviceId,
+              tokenHash: sharedHash,
+              allowedCommands: ['ping'],
+              expiresAt: now + 60_000,
+            }),
+          })
+        ).status
+      ).toBe(200);
+
+      // MCP returns both devices sorted by lastSeen descending, with merged commands and max expiresAt.
+      const mcpList = await post(
+        registry,
+        '/registry/mcp/authorized-devices',
+        {},
+        { Authorization: `Bearer ${sharedToken}` }
+      );
+      expect(mcpList.status).toBe(200);
+      const mcpListBody = (await mcpList.json()) as { ok: boolean; total: number; devices: any[] };
+      expect(mcpListBody.total).toBe(2);
+      expect(mcpListBody.devices.map(d => d.device_id)).toEqual([deviceId, otherDeviceId]);
+      expect(mcpListBody.devices[0]).toMatchObject({
+        device_id: deviceId,
+        allowed_commands: ['ping', 'status'],
+        expires_at: now + 120_000,
+      });
+
+      // Revoke all grants for sharedToken on device A -> MCP returns only device B.
+      await post(registry, '/registry/grant-update', {
+        deviceId,
+        sessionId: 'sess-a',
+        state: 'revoked',
+        grant: { grantId: 'g-a-1' },
+      });
+      await post(registry, '/registry/grant-update', {
+        deviceId,
+        sessionId: 'sess-a',
+        state: 'revoked',
+        grant: { grantId: 'g-a-2' },
+      });
+      const mcpAfterRevokeA = await post(
+        registry,
+        '/registry/mcp/authorized-devices',
+        {},
+        { Authorization: `Bearer ${sharedToken}` }
+      );
+      expect(mcpAfterRevokeA.status).toBe(200);
+      expect(((await mcpAfterRevokeA.json()) as any).devices.map((d: any) => d.device_id)).toEqual([
+        otherDeviceId,
+      ]);
+
+      // Control command against device A sees grant_revoked (403).
+      const cmdRevokedA = await post(
+        registry,
+        '/v1/control/command',
+        { device_id: deviceId, command: 'ping', request_id: 'req-rev-a' },
+        { Authorization: `Bearer ${sharedToken}` }
+      );
+      expect(cmdRevokedA.status).toBe(403);
+      expect(await cmdRevokedA.json()).toMatchObject({ code: 'grant_revoked' });
+
+      // Reset device B -> secondary index removes device B; MCP now sees only revoked device A -> 403 grant_revoked.
+      await post(registry, '/registry/admin-reset-device', { deviceId: otherDeviceId });
+      const mcpAfterResetB = await post(
+        registry,
+        '/registry/mcp/authorized-devices',
+        {},
+        { Authorization: `Bearer ${sharedToken}` }
+      );
+      expect(mcpAfterResetB.status).toBe(403);
+      expect(await mcpAfterResetB.json()).toMatchObject({ code: 'grant_revoked' });
+
+      // Re-issuing a new active grant for the same sharedToken on device A immediately restores access.
+      await post(registry, '/registry/grant-update', {
+        deviceId,
+        sessionId: 'sess-a',
+        state: 'active',
+        grant: activeGrant({
+          grantId: 'g-a-reissued',
+          deviceId,
+          tokenHash: sharedHash,
+          allowedCommands: ['ping'],
+          expiresAt: now + 180_000,
+        }),
+      });
+      const mcpReissued = await post(
+        registry,
+        '/registry/mcp/authorized-devices',
+        {},
+        { Authorization: `Bearer ${sharedToken}` }
+      );
+      expect(mcpReissued.status).toBe(200);
+      expect(((await mcpReissued.json()) as any).devices).toEqual([
+        expect.objectContaining({
+          device_id: deviceId,
+          grant_id: 'g-a-reissued',
         }),
       ]);
-      expect(storedValues[enrollmentCodesKey][0].usedAt).toBe(timestamp);
+
+      // Resetting device A clears its token index entries completely -> 401 invalid_token.
+      await post(registry, '/registry/admin-reset-device', { deviceId });
+      const mcpAfterResetAll = await post(
+        registry,
+        '/registry/mcp/authorized-devices',
+        {},
+        { Authorization: `Bearer ${sharedToken}` }
+      );
+      expect(mcpAfterResetAll.status).toBe(401);
+      expect(await mcpAfterResetAll.json()).toMatchObject({ code: 'invalid_token' });
+    });
+
+    it('serves GET /registry/device?device_id=X directly without leaking sensitive fields', async () => {
+      const now = Date.now();
+      const registry = createRegistry({
+        [deviceStorageKey(deviceId)]: {
+          deviceId,
+          displayName: 'Studio Mac',
+          connected: true,
+          connectedAt: now - 5_000,
+          lastPing: now - 100,
+          lastSeen: now - 100,
+          agentIdentityPublicKey: publicKey,
+          clientGrants: [activeGrant()],
+          ipAddress: '203.0.113.10',
+          userAgent: 'SecretAgent/1.0',
+        },
+      });
+      await tick();
+
+      const missing = await registry.fetch(new Request('http://session/registry/device'));
+      expect(missing.status).toBe(400);
+
+      // Normalizes lowercase device_id and strips sensitive fields.
+      const hit = await registry.fetch(
+        new Request(`http://session/registry/device?device_id=${deviceId.toLowerCase()}`)
+      );
+      expect(hit.status).toBe(200);
+      const hitBody = (await hit.json()) as any;
+      expect(hitBody).toEqual({
+        success: true,
+        found: true,
+        device: {
+          deviceId,
+          displayName: 'Studio Mac',
+          connected: true,
+          connectedAt: now - 5_000,
+          lastPing: now - 100,
+          uptime: 5_000,
+        },
+      });
+      expect(hitBody.device).not.toHaveProperty('clientGrants');
+      expect(hitBody.device).not.toHaveProperty('agentIdentityPublicKey');
+      expect(hitBody.device).not.toHaveProperty('ipAddress');
+      expect(hitBody.device).not.toHaveProperty('userAgent');
+
+      const miss = await registry.fetch(
+        new Request(`http://session/registry/device?device_id=${otherDeviceId}`)
+      );
+      expect(miss.status).toBe(200);
+      expect(await miss.json()).toEqual({
+        success: true,
+        found: false,
+        device: { deviceId: otherDeviceId, connected: false },
+      });
+    });
+
+    it('caps usedRegistrationNonces with oldest-first eviction and throttles full sweeps while honoring lazy expiry', async () => {
+      const baseNow = Date.now();
+      const registry = new SessionManagerDO(
+        createMockState(SESSION_CONSTANTS.REGISTRY_DO_NAME, {
+          [deviceStorageKey(deviceId)]: {
+            deviceId,
+            connected: false,
+            agentIdentityPublicKey: publicKey,
+            lastSeen: baseNow,
+          },
+        }),
+        {} as Env,
+        {
+          maxUsedRegistrationNonces: 3,
+          noncePruneIntervalMs: 5_000,
+        }
+      );
+      await tick();
+
+      const nonceMap = (registry as unknown as { usedRegistrationNonces: Map<string, number> })
+        .usedRegistrationNonces;
+
+      // Register 4 distinct nonces at baseNow: cap=3 must evict nonce-1 (oldest) and retain 2, 3, 4.
+      for (const n of ['nonce-1', 'nonce-2', 'nonce-3', 'nonce-4']) {
+        const res = await registerOnline(registry, await signedRegistration(`s-${n}`, n, baseNow));
+        expect(res.status).toBe(200);
+      }
+      expect(nonceMap.size).toBe(3);
+      expect(nonceMap.has(`${deviceId}|agent|nonce-1`)).toBe(false);
+      expect(nonceMap.has(`${deviceId}|agent|nonce-2`)).toBe(true);
+      expect(nonceMap.has(`${deviceId}|agent|nonce-3`)).toBe(true);
+      expect(nonceMap.has(`${deviceId}|agent|nonce-4`)).toBe(true);
+
+      // Replaying retained nonce-4 is rejected with 409.
+      const replay = await registerOnline(
+        registry,
+        await signedRegistration('s-nonce-4', 'nonce-4', baseNow)
+      );
+      expect(replay.status).toBe(409);
+
+      // Seed an already-expired nonce and check within the 5s throttle window:
+      // full sweep is throttled, yet lazy per-key expiry allows reusing the expired nonce key cleanly.
+      const nearNow = baseNow + 1_000;
+      (Date.now as unknown as jest.Mock).mockReturnValue(nearNow);
+      nonceMap.delete(`${deviceId}|agent|nonce-2`);
+      nonceMap.set(`${deviceId}|agent|expired-lazy`, nearNow - 1);
+      const lazyReuse = await registerOnline(
+        registry,
+        await signedRegistration('s-lazy', 'expired-lazy', nearNow)
+      );
+      expect(lazyReuse.status).toBe(200);
+
+      // Advance past nonce expiry AND past 5s prune interval -> full sweep drops expired nonces.
+      const farNow = baseNow + SESSION_CONSTANTS.AGENT_REGISTRATION_SKEW + 10_000;
+      (Date.now as unknown as jest.Mock).mockReturnValue(farNow);
+      const afterSweep = await registerOnline(
+        registry,
+        await signedRegistration('s-fresh', 'nonce-fresh', farNow)
+      );
+      expect(afterSweep.status).toBe(200);
+      expect(nonceMap.size).toBe(1);
+      expect(nonceMap.has(`${deviceId}|agent|nonce-fresh`)).toBe(true);
     });
   });
 });

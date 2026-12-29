@@ -7,8 +7,8 @@ import { ErrorCode, normalizeDeviceId } from '@cicada/shared';
 import type { MiddlewareContext } from '../../types';
 import { SESSION_CONSTANTS } from '../../config/constants';
 import {
-  copyDurableObjectResponse,
   toDurableObjectRequest,
+  toWorkerResponse,
 } from '../../infrastructure/cloudflare/worker-fetch-adapter';
 import { extractControlBearerTokenFromHeader } from '../../infrastructure/persistence/durable-objects/session-manager.logic';
 import { dispatchControlCommand } from './control.route';
@@ -67,7 +67,7 @@ function createRegistryMcpBridge(context: MiddlewareContext): McpDispatchBridge 
             })
           )
         );
-        const response = await copyDurableObjectResponse(rawResponse);
+        const response = toWorkerResponse(rawResponse);
         const body = (await response.json()) as {
           ok?: boolean;
           devices?: AuthorizedDeviceEntry[];
@@ -168,7 +168,8 @@ export async function handleMcpRoute(context: MiddlewareContext): Promise<Respon
   return handleMcpJsonRpcRequest(
     context.request,
     context.requestId,
-    createRegistryMcpBridge(context)
+    createRegistryMcpBridge(context),
+    context.rawBodyText ?? context.rawBodyBytes
   );
 }
 

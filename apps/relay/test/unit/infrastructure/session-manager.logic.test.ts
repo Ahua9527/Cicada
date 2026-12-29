@@ -119,12 +119,22 @@ describe('SessionManager pure logic', () => {
   });
 
   it('normalizes control command fields and preserves request-id fallback semantics', () => {
+    const lazyFallback = jest.fn(() => 'generated-id');
     expect(
       parseControlCommandPayload(
         { device_id: ' device-1 ', command: ' ping ', request_id: ' req-1 ' },
-        'fallback'
+        lazyFallback
       )
     ).toEqual({ deviceId: 'device-1', command: 'ping', requestId: 'req-1' });
+    expect(lazyFallback).not.toHaveBeenCalled();
+
+    expect(parseControlCommandPayload({ request_id: '   ' }, lazyFallback)).toEqual({
+      deviceId: '',
+      command: '',
+      requestId: 'generated-id',
+    });
+    expect(lazyFallback).toHaveBeenCalledTimes(1);
+
     expect(parseControlCommandPayload({}, 'fallback')).toEqual({
       deviceId: '',
       command: '',

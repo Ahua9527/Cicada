@@ -170,6 +170,7 @@ public final class SlideToLockView: UIView, UIGestureRecognizerDelegate {
 
         let barH = fillRect.height * 0.40
         grabberBar.frame = CGRect(x: fillRect.width - 13, y: (fillRect.height - barH) / 2, width: 3, height: barH)
+        grabberBar.layer.shadowPath = UIBezierPath(roundedRect: grabberBar.bounds, cornerRadius: 1.5).cgPath
 
         lockIconView.frame = CGRect(x: 18, y: (h - 20) / 2, width: 20, height: 20)
 

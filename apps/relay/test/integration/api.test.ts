@@ -59,6 +59,14 @@ describe('API Integration Tests', () => {
           activeConnections: 0,
         });
       }
+      if (url.pathname === '/registry/device') {
+        const deviceId = url.searchParams.get('device_id') ?? '';
+        return Response.json({
+          success: true,
+          found: false,
+          device: { deviceId, connected: false },
+        });
+      }
       if (url.pathname === '/registry/devices') {
         return Response.json({ success: true, devices: [], total: 0, active: 0 });
       }
@@ -294,6 +302,50 @@ describe('API Integration Tests', () => {
       expect(await response.json()).toEqual({
         ok: true,
         data: { deviceId, connected: false },
+      });
+    });
+
+    it('queries /registry/device directly for single-device status instead of listing all devices', async () => {
+      const deviceId = 'MAC_1234567890ABCDEF1234567890ABCDEF';
+      const hitUrls: string[] = [];
+      mockEnv = withRegistry(url => {
+        hitUrls.push(`${url.pathname}${url.search}`);
+        if (url.pathname === '/registry/device') {
+          return Response.json({
+            success: true,
+            found: true,
+            device: {
+              deviceId,
+              displayName: 'Studio Mac',
+              connected: true,
+              connectedAt: 1704067100000,
+              lastPing: 1704067200000,
+              uptime: 100000,
+            },
+          });
+        }
+        return Response.json({ success: false }, { status: 404 });
+      });
+      app = new CicadaRelayApp(mockEnv);
+
+      const response = await app.handle(
+        authorizedRequest(`/status?device_id=${deviceId}`),
+        withAdminToken(mockEnv),
+        mockCtx
+      );
+
+      expect(response.status).toBe(200);
+      expect(hitUrls).toEqual([`/registry/device?device_id=${deviceId}`]);
+      expect(await response.json()).toEqual({
+        ok: true,
+        data: {
+          deviceId,
+          displayName: 'Studio Mac',
+          connected: true,
+          connectedAt: 1704067100000,
+          lastPing: 1704067200000,
+          uptime: 100000,
+        },
       });
     });
   });

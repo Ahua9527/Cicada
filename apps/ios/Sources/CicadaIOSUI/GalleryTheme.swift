@@ -1,5 +1,6 @@
 #if canImport(UIKit)
 import CicadaClientCore
+import ImageIO
 import UIKit
 
 public enum GalleryMetrics {
@@ -28,157 +29,121 @@ public enum GalleryMetrics {
 }
 
 public enum GalleryTypography {
-    public static var brand: UIFont {
-        UIFontMetrics(forTextStyle: .title2).scaledFont(for: .systemFont(ofSize: 25, weight: .bold), maximumPointSize: 32)
-    }
-    public static var displayMetric: UIFont {
-        UIFontMetrics(forTextStyle: .title1).scaledFont(for: .monospacedDigitSystemFont(ofSize: 28, weight: .bold), maximumPointSize: 38)
-    }
-    public static var heroTitle: UIFont {
-        UIFontMetrics(forTextStyle: .title2).scaledFont(for: .systemFont(ofSize: 22, weight: .bold), maximumPointSize: 32)
-    }
-    public static var cardTitle: UIFont {
-        UIFontMetrics(forTextStyle: .headline).scaledFont(for: .systemFont(ofSize: 15, weight: .semibold), maximumPointSize: 22)
-    }
-    public static var body: UIFont {
-        UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 13.5, weight: .regular), maximumPointSize: 21)
-    }
-    public static var bodyStrong: UIFont {
-        UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 13.5, weight: .semibold), maximumPointSize: 21)
-    }
-    public static var sectionHeader: UIFont {
-        UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .systemFont(ofSize: 13, weight: .semibold), maximumPointSize: 19)
-    }
-    public static var caption: UIFont {
-        UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: 12, weight: .medium), maximumPointSize: 18)
-    }
+    public static let brand: UIFont = UIFontMetrics(forTextStyle: .title2)
+        .scaledFont(for: .systemFont(ofSize: 25, weight: .bold), maximumPointSize: 32)
+    public static let displayMetric: UIFont = UIFontMetrics(forTextStyle: .title1)
+        .scaledFont(for: .monospacedDigitSystemFont(ofSize: 28, weight: .bold), maximumPointSize: 38)
+    public static let heroTitle: UIFont = UIFontMetrics(forTextStyle: .title2)
+        .scaledFont(for: .systemFont(ofSize: 22, weight: .bold), maximumPointSize: 32)
+    public static let cardTitle: UIFont = UIFontMetrics(forTextStyle: .headline)
+        .scaledFont(for: .systemFont(ofSize: 15, weight: .semibold), maximumPointSize: 22)
+    public static let body: UIFont = UIFontMetrics(forTextStyle: .subheadline)
+        .scaledFont(for: .systemFont(ofSize: 13.5, weight: .regular), maximumPointSize: 21)
+    public static let bodyStrong: UIFont = UIFontMetrics(forTextStyle: .subheadline)
+        .scaledFont(for: .systemFont(ofSize: 13.5, weight: .semibold), maximumPointSize: 21)
+    public static let sectionHeader: UIFont = UIFontMetrics(forTextStyle: .footnote)
+        .scaledFont(for: .systemFont(ofSize: 13, weight: .semibold), maximumPointSize: 19)
+    public static let caption: UIFont = UIFontMetrics(forTextStyle: .caption1)
+        .scaledFont(for: .systemFont(ofSize: 12, weight: .medium), maximumPointSize: 18)
     /// 中英混排 + 数字场景使用等宽数字系统字体，避免中文回退到僵硬等宽字形。
-    public static var tabularCaption: UIFont {
-        UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .monospacedDigitSystemFont(ofSize: 12, weight: .semibold), maximumPointSize: 17)
-    }
+    public static let tabularCaption: UIFont = UIFontMetrics(forTextStyle: .caption1)
+        .scaledFont(for: .monospacedDigitSystemFont(ofSize: 12, weight: .semibold), maximumPointSize: 17)
     /// 纯 URL / 终端日志专用等宽字体。
-    public static var code: UIFont {
-        UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .monospacedSystemFont(ofSize: 12.5, weight: .regular), maximumPointSize: 18)
-    }
+    public static let code: UIFont = UIFontMetrics(forTextStyle: .footnote)
+        .scaledFont(for: .monospacedSystemFont(ofSize: 12.5, weight: .regular), maximumPointSize: 18)
 }
 
 public enum GalleryPalette {
     /// 建筑感画廊底布：微冷瓷灰（Light `#F4F5F7`）/ 黑曜石（Dark `#0B0C10`），与 macOS 完全同源。
-    public static var canvas: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.043, green: 0.047, blue: 0.063, alpha: 1) // #0B0C10
-                : UIColor(red: 0.957, green: 0.961, blue: 0.969, alpha: 1) // #F4F5F7
-        }
+    public static let canvas = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.043, green: 0.047, blue: 0.063, alpha: 1) // #0B0C10
+            : UIColor(red: 0.957, green: 0.961, blue: 0.969, alpha: 1) // #F4F5F7
     }
 
     /// 抬升态纯白瓷质卡片表面（Light `#FFFFFF` / Dark `#15171E`）。
-    public static var elevatedCard: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.082, green: 0.090, blue: 0.118, alpha: 1) // #15171E
-                : UIColor.white                                           // #FFFFFF
-        }
+    public static let elevatedCard = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.082, green: 0.090, blue: 0.118, alpha: 1) // #15171E
+            : UIColor.white                                           // #FFFFFF
     }
 
-    public static var ceramicTile: UIColor { elevatedCard }
+    public static let ceramicTile = elevatedCard
 
     /// 凹槽轨道色（瓷白石英分段底槽、滑块底槽、次级输入槽）。
-    public static var recessedTrack: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.110, green: 0.118, blue: 0.149, alpha: 1) // #1C1E26
-                : UIColor(red: 0.925, green: 0.933, blue: 0.949, alpha: 1) // #ECEEF2
-        }
+    public static let recessedTrack = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.110, green: 0.118, blue: 0.149, alpha: 1) // #1C1E26
+            : UIColor(red: 0.925, green: 0.933, blue: 0.949, alpha: 1) // #ECEEF2
     }
 
     /// 分段器抬升瓷白石英滑块面。
-    public static var segmentThumb: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.145, green: 0.157, blue: 0.204, alpha: 1) // #252834
-                : UIColor.white
-        }
+    public static let segmentThumb = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.145, green: 0.157, blue: 0.204, alpha: 1) // #252834
+            : UIColor.white
     }
 
     /// 极细轮廓线。
-    public static var hairline: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.09)
-                : UIColor.black.withAlphaComponent(0.07)
-        }
+    public static let hairline = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.09)
+            : UIColor.black.withAlphaComponent(0.07)
     }
 
     /// 悬停/交互强化边线。
-    public static var hairlineStrong: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.16)
-                : UIColor.black.withAlphaComponent(0.12)
-        }
+    public static let hairlineStrong = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.16)
+            : UIColor.black.withAlphaComponent(0.12)
     }
 
     /// 主文字墨色（Light `#111318` / Dark `#F5F7FA`，对比度 > 16:1）。
-    public static var inkPrimary: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.961, green: 0.969, blue: 0.980, alpha: 1) // #F5F7FA
-                : UIColor(red: 0.067, green: 0.075, blue: 0.094, alpha: 1) // #111318
-        }
+    public static let inkPrimary = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.961, green: 0.969, blue: 0.980, alpha: 1) // #F5F7FA
+            : UIColor(red: 0.067, green: 0.075, blue: 0.094, alpha: 1) // #111318
     }
 
     /// 次级正文墨色（Light `#525866` / Dark `#9CA3B2`，对比度 > 6.3:1）。
-    public static var inkSecondary: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.612, green: 0.639, blue: 0.698, alpha: 1) // #9CA3B2
-                : UIColor(red: 0.322, green: 0.345, blue: 0.400, alpha: 1) // #525866
-        }
+    public static let inkSecondary = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.612, green: 0.639, blue: 0.698, alpha: 1) // #9CA3B2
+            : UIColor(red: 0.322, green: 0.345, blue: 0.400, alpha: 1) // #525866
     }
 
     /// 辅助元数据墨色（Light `#666D7C` / Dark `#7E8696`，满足 WCAG AA ≥ 4.6:1）。
-    public static var inkTertiary: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.494, green: 0.525, blue: 0.588, alpha: 1) // #7E8696
-                : UIColor(red: 0.400, green: 0.427, blue: 0.486, alpha: 1) // #666D7C
-        }
+    public static let inkTertiary = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.494, green: 0.525, blue: 0.588, alpha: 1) // #7E8696
+            : UIColor(red: 0.400, green: 0.427, blue: 0.486, alpha: 1) // #666D7C
     }
 
     // MARK: - 蝉翼翡翠青品牌色系（Forest Jade）
 
-    public static var jadeDeep: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.047, green: 0.463, blue: 0.329, alpha: 1) // #0C7654
-                : UIColor(red: 0.039, green: 0.447, blue: 0.314, alpha: 1) // #0A7250
-        }
+    public static let jadeDeep = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.047, green: 0.463, blue: 0.329, alpha: 1) // #0C7654
+            : UIColor(red: 0.039, green: 0.447, blue: 0.314, alpha: 1) // #0A7250
     }
 
-    public static var jadeMid: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.082, green: 0.639, blue: 0.455, alpha: 1) // #15A374
-                : UIColor(red: 0.071, green: 0.604, blue: 0.427, alpha: 1) // #129A6D
-        }
+    public static let jadeMid = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.082, green: 0.639, blue: 0.455, alpha: 1) // #15A374
+            : UIColor(red: 0.071, green: 0.604, blue: 0.427, alpha: 1) // #129A6D
     }
 
-    public static var jadeBright: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.239, green: 0.863, blue: 0.655, alpha: 1) // #3DDCA7
-                : UIColor(red: 0.204, green: 0.788, blue: 0.592, alpha: 1) // #34C997
-        }
+    public static let jadeBright = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.239, green: 0.863, blue: 0.655, alpha: 1) // #3DDCA7
+            : UIColor(red: 0.204, green: 0.788, blue: 0.592, alpha: 1) // #34C997
     }
 
     /// 专供文字与小图标的高对比翡翠前景色（Light `#0B7A55` ≥ 4.7:1 / Dark `#3DDCA7`）。
-    public static var jadeText: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.239, green: 0.863, blue: 0.655, alpha: 1) // #3DDCA7
-                : UIColor(red: 0.043, green: 0.478, blue: 0.333, alpha: 1) // #0B7A55
-        }
+    public static let jadeText = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.239, green: 0.863, blue: 0.655, alpha: 1) // #3DDCA7
+            : UIColor(red: 0.043, green: 0.478, blue: 0.333, alpha: 1) // #0B7A55
     }
 
     // MARK: - 哨兵熔岩琥珀（Sentry Amber-Ember）
@@ -187,28 +152,158 @@ public enum GalleryPalette {
     public static let emberMid = UIColor(red: 0.918, green: 0.345, blue: 0.047, alpha: 1)    // #EA580C
     public static let emberBright = UIColor(red: 0.984, green: 0.573, blue: 0.235, alpha: 1) // #FB923C
 
-    public static var obsidianPill: UIColor { jadeMid }
-    public static var obsidianPillText: UIColor { .white }
+    public static let obsidianPill = jadeMid
+    public static let obsidianPillText: UIColor = .white
 
     public static let emerald = UIColor(red: 0.071, green: 0.604, blue: 0.427, alpha: 1)
-    public static var amber: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.961, green: 0.620, blue: 0.043, alpha: 1) // #F59E0B
-                : UIColor(red: 0.706, green: 0.325, blue: 0.035, alpha: 1) // #B45309
+    public static let amber = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.961, green: 0.620, blue: 0.043, alpha: 1) // #F59E0B
+            : UIColor(red: 0.706, green: 0.325, blue: 0.035, alpha: 1) // #B45309
+    }
+    public static let crimson = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.973, green: 0.443, blue: 0.443, alpha: 1) // #F87171
+            : UIColor(red: 0.784, green: 0.118, blue: 0.118, alpha: 1) // #C81E1E
+    }
+}
+
+/// 带显式 `shadowPath` 的瓷质卡片容器：在 `layoutSubviews()` 中按圆角维护阴影路径，
+/// 避免 Core Animation 离屏阴影光栅化，并支持深浅色与选中态动态切换。
+public final class GalleryCardView: UIView {
+    public var cardCornerRadius: CGFloat {
+        didSet {
+            guard oldValue != cardCornerRadius else { return }
+            layer.cornerRadius = cardCornerRadius
+            lastShadowBounds = .zero
+            updateShadowPathIfNeeded()
         }
     }
-    public static var crimson: UIColor {
-        UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.973, green: 0.443, blue: 0.443, alpha: 1) // #F87171
-                : UIColor(red: 0.784, green: 0.118, blue: 0.118, alpha: 1) // #C81E1E
+
+    public var isEmphasized: Bool {
+        didSet {
+            guard oldValue != isEmphasized else { return }
+            GalleryStyle.updateCardElevationLayers(self, emphasized: isEmphasized)
         }
+    }
+
+    private var lastShadowBounds: CGRect = .zero
+
+    public init(cornerRadius: CGFloat = GalleryMetrics.Radius.lg, emphasized: Bool = false) {
+        self.cardCornerRadius = cornerRadius
+        self.isEmphasized = emphasized
+        super.init(frame: .zero)
+        backgroundColor = GalleryPalette.elevatedCard
+        layer.cornerRadius = cornerRadius
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = false
+        GalleryStyle.updateCardElevationLayers(self, emphasized: emphasized)
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (target: GalleryCardView, _) in
+            GalleryStyle.updateCardElevationLayers(target, emphasized: target.isEmphasized)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        updateShadowPathIfNeeded()
+    }
+
+    private func updateShadowPathIfNeeded() {
+        guard bounds.width > 0, bounds.height > 0, bounds != lastShadowBounds else { return }
+        lastShadowBounds = bounds
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: cardCornerRadius).cgPath
+    }
+}
+
+/// 带显式 `shadowPath` 的可点击瓷质卡片控件。
+public final class GalleryCardControl: UIControl {
+    public var cardCornerRadius: CGFloat {
+        didSet {
+            guard oldValue != cardCornerRadius else { return }
+            layer.cornerRadius = cardCornerRadius
+            lastShadowBounds = .zero
+            updateShadowPathIfNeeded()
+        }
+    }
+
+    public var isEmphasized: Bool {
+        didSet {
+            guard oldValue != isEmphasized else { return }
+            GalleryStyle.updateCardElevationLayers(self, emphasized: isEmphasized)
+        }
+    }
+
+    private var lastShadowBounds: CGRect = .zero
+
+    public init(cornerRadius: CGFloat = GalleryMetrics.Radius.lg, emphasized: Bool = false) {
+        self.cardCornerRadius = cornerRadius
+        self.isEmphasized = emphasized
+        super.init(frame: .zero)
+        backgroundColor = GalleryPalette.elevatedCard
+        layer.cornerRadius = cornerRadius
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = false
+        GalleryStyle.updateCardElevationLayers(self, emphasized: emphasized)
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (target: GalleryCardControl, _) in
+            GalleryStyle.updateCardElevationLayers(target, emphasized: target.isEmphasized)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        updateShadowPathIfNeeded()
+    }
+
+    private func updateShadowPathIfNeeded() {
+        guard bounds.width > 0, bounds.height > 0, bounds != lastShadowBounds else { return }
+        lastShadowBounds = bounds
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: cardCornerRadius).cgPath
+    }
+}
+
+/// 带显式 `shadowPath` 的按钮基类，避免阴影触发离屏光栅化。
+final class ShadowPathButton: UIButton {
+    var shadowCornerRadius: CGFloat?
+    private var lastShadowBounds: CGRect = .zero
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard layer.shadowOpacity > 0, bounds.width > 0, bounds.height > 0, bounds != lastShadowBounds else { return }
+        lastShadowBounds = bounds
+        let radius = shadowCornerRadius ?? (layer.cornerRadius > 0 ? layer.cornerRadius : bounds.height * 0.5)
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: radius).cgPath
     }
 }
 
 @MainActor
 public enum GalleryStyle {
+    internal static func updateCardElevationLayers(_ target: UIView, emphasized: Bool) {
+        let traits = target.traitCollection
+        let isDark = traits.userInterfaceStyle == .dark
+        target.layer.borderWidth = emphasized ? 1.35 : (1 / max(1, traits.displayScale))
+        target.layer.borderColor = emphasized
+            ? GalleryPalette.jadeMid.resolvedColor(with: traits).withAlphaComponent(isDark ? 0.52 : 0.44).cgColor
+            : GalleryPalette.hairline.resolvedColor(with: traits).cgColor
+        target.layer.shadowColor = (emphasized
+            ? GalleryPalette.jadeDeep.resolvedColor(with: traits)
+            : UIColor.black).cgColor
+        target.layer.shadowOpacity = isDark
+            ? (emphasized ? 0.36 : 0.30)
+            : (emphasized ? 0.13 : 0.06)
+        target.layer.shadowRadius = emphasized ? 18 : 14
+        target.layer.shadowOffset = CGSize(width: 0, height: emphasized ? 7 : 5)
+    }
+
     /// 为瓷质卡片施加柔和漫散射阴影与细腻边缘高光，并自动响应系统深浅色切换重新解析 `CGColor`。
     public static func applyCardElevation(
         _ view: UIView,
@@ -220,26 +315,9 @@ public enum GalleryStyle {
         view.layer.cornerCurve = .continuous
         view.layer.masksToBounds = false
 
-        let updateLayers: (UIView) -> Void = { target in
-            let traits = target.traitCollection
-            let isDark = traits.userInterfaceStyle == .dark
-            target.layer.borderWidth = emphasized ? 1.35 : (1 / max(1, target.traitCollection.displayScale))
-            target.layer.borderColor = emphasized
-                ? GalleryPalette.jadeMid.resolvedColor(with: traits).withAlphaComponent(isDark ? 0.52 : 0.44).cgColor
-                : GalleryPalette.hairline.resolvedColor(with: traits).cgColor
-            target.layer.shadowColor = (emphasized
-                ? GalleryPalette.jadeDeep.resolvedColor(with: traits)
-                : UIColor.black).cgColor
-            target.layer.shadowOpacity = isDark
-                ? (emphasized ? 0.36 : 0.30)
-                : (emphasized ? 0.13 : 0.06)
-            target.layer.shadowRadius = emphasized ? 18 : 14
-            target.layer.shadowOffset = CGSize(width: 0, height: emphasized ? 7 : 5)
-        }
-
-        updateLayers(view)
+        updateCardElevationLayers(view, emphasized: emphasized)
         view.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (target: UIView, _) in
-            updateLayers(target)
+            updateCardElevationLayers(target, emphasized: emphasized)
         }
     }
 
@@ -356,7 +434,8 @@ public enum GalleryStyle {
         config.baseBackgroundColor = GalleryPalette.jadeMid
         config.baseForegroundColor = .white
 
-        let button = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
+        let button = ShadowPathButton(configuration: config, primaryAction: UIAction { _ in action() })
+        button.shadowCornerRadius = GalleryMetrics.Radius.md
         button.heightAnchor.constraint(equalToConstant: height).isActive = true
         button.layer.cornerCurve = .continuous
         let applyShadow: (UIButton) -> Void = { target in
@@ -966,6 +1045,7 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
 
             let barH = fillRect.height * 0.40
             self.grabberBar.frame = CGRect(x: fillRect.width - 13, y: (fillRect.height - barH) / 2, width: 3, height: barH)
+            self.grabberBar.layer.shadowPath = UIBezierPath(roundedRect: self.grabberBar.bounds, cornerRadius: 1.5).cgPath
 
             self.clockContainer.frame = CGRect(x: 15, y: (h - 18) / 2, width: 18, height: 18)
             self.updateClockHands(progress: frac)
@@ -1294,6 +1374,7 @@ public final class CicadaFluidToggleView: UIControl, UIGestureRecognizerDelegate
         thumbView.bounds = CGRect(x: 0, y: 0, width: w, height: h)
         thumbView.center = CGPoint(x: centerX, y: toggleHeight * 0.5)
         thumbView.layer.cornerRadius = h * 0.5
+        thumbView.layer.shadowPath = UIBezierPath(roundedRect: thumbView.bounds, cornerRadius: h * 0.5).cgPath
         thumbGlassGradient.frame = thumbView.bounds
         thumbGlassGradient.cornerRadius = h * 0.5
         thumbDomeHighlight.frame = thumbView.bounds
@@ -1381,19 +1462,94 @@ private final class AccessibleSegmentButton: UIButton {
 }
 
 public enum HardwareCutoutLoader {
-    public static func image(for formFactor: MacFormFactor) -> UIImage? {
+    private struct CacheKey: Hashable {
+        let formFactor: MacFormFactor
+        let maxPixelSize: Int
+    }
+
+    /// Hero 展示区固定高度（pt），用于按屏幕倍率计算默认降采样像素上限。
+    public static let defaultHeroDisplayHeight: CGFloat = 148
+
+    private static let lock = NSLock()
+    private static var cache: [CacheKey: UIImage] = [:]
+
+    public static func image(for formFactor: MacFormFactor, maxPixelSize: Int? = nil) -> UIImage? {
+        let scale = currentDisplayScale()
+        let resolvedMaxPixelSize = max(1, maxPixelSize ?? Int(ceil(defaultHeroDisplayHeight * scale)))
+        let key = CacheKey(formFactor: formFactor, maxPixelSize: resolvedMaxPixelSize)
+        if let cached = lock.withLock({ cache[key] }) {
+            return cached
+        }
+
+        guard let url = resourceURL(for: formFactor) else {
+            return UIImage(systemName: formFactor.symbolName)
+        }
+
+        let decoded = loadDownsampledImage(from: url, maxPixelSize: resolvedMaxPixelSize, scale: scale)
+            ?? UIImage(contentsOfFile: url.path)
+
+        if let decoded {
+            lock.withLock {
+                cache[key] = decoded
+            }
+            return decoded
+        }
+        return UIImage(systemName: formFactor.symbolName)
+    }
+
+    public static func clearCache() {
+        lock.withLock {
+            cache.removeAll()
+        }
+    }
+
+    private static func currentDisplayScale() -> CGFloat {
+        let traitScale = UITraitCollection.current.displayScale
+        if traitScale > 0 {
+            return traitScale
+        }
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                for scene in UIApplication.shared.connectedScenes {
+                    if let windowScene = scene as? UIWindowScene, windowScene.screen.scale > 0 {
+                        return windowScene.screen.scale
+                    }
+                }
+                return 3.0
+            }
+        }
+        return 3.0
+    }
+
+    private static func resourceURL(for formFactor: MacFormFactor) -> URL? {
         if let url = Bundle.module.url(
             forResource: formFactor.cutoutResourceName,
             withExtension: "png",
             subdirectory: "HardwareCutouts"
-        ), let image = UIImage(contentsOfFile: url.path) {
-            return image
+        ) {
+            return url
         }
-        if let url = Bundle.module.url(forResource: formFactor.cutoutResourceName, withExtension: "png"),
-           let image = UIImage(contentsOfFile: url.path) {
-            return image
+        return Bundle.module.url(forResource: formFactor.cutoutResourceName, withExtension: "png")
+    }
+
+    private static func loadDownsampledImage(from url: URL, maxPixelSize: Int, scale: CGFloat) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return nil
         }
-        return UIImage(systemName: formFactor.symbolName)
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            return nil
+        }
+        let image = UIImage(cgImage: cgImage, scale: scale, orientation: .up)
+        return image.preparingForDisplay() ?? image
     }
 }
 #endif
