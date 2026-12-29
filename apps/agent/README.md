@@ -1,32 +1,26 @@
 # CicadaAgent
 
-Native macOS agent components for Cicada. The SwiftPM package under `swift/`
-builds the CLI, daemon, and shared IPC/system modules. Notification rendering is
-served by the Sentinel app over the existing Unix socket contract.
+Native macOS components for Cicada. The SwiftPM package under `swift/` builds the CLI (`cicada`), reusable control runtime (`CicadaDaemonRuntime` in `CicadaRelayClient` and standalone `cicada-agent`), SleepHold privilege helper (`cicada-sleephold`), SwiftUI gallery views (`CicadaUI`), and shared IPC/system modules.
 
-## Sentinel App
+## Cicada.app Host (`native/sentinel-app`)
 
-The vendored Sentinel UI lives in `native/sentinel-app` and is built from the
-Sentry macOS project. Agent scripts include it in local validation:
+The AppKit/SwiftUI host lives in `native/sentinel-app` and builds `/Applications/Cicada.app`. On launch, `Cicada.app` automatically starts:
 
-The Sentry source baseline is `Ahua9527/Sentry` at
-`7961a0365f39d1e72ba4e587c79f6ef147fd613e`; local Cicada adaptations are
-recorded in `native/sentinel-app/ThirdParty/Sentry/VENDOR.md`.
+- In-process `CicadaDaemonRuntime` (`EmbeddedDaemonHost`) for Relay outbound WebSocket, Bonjour/LAN/VPN local control (`_cicada._tcp`), and `~/.cicada/run/daemon.sock` — requiring zero manual `SMAppService.agent` background approval.
+- Sentinel control socket (`~/.cicada/run/sentinel.sock`) for Away Sentry, SkyLight lock-screen overlay, and full-screen optical Privacy Shield windows.
+- Notch notification socket (`~/.cicada/run/notifier.sock`) for dynamic-island style status banners.
 
-Run `bun run vendor:audit` from the repository root to validate the Sentry
-provenance, license, source mapping, and pinned upstream revision.
-The quarterly update workflow is documented in
-`docs/maintenance/dependency-and-vendor-updates.md`.
+Bundled helper binaries (`cicada`, `cicada-agent`, `cicada-sleephold`) are embedded under `Contents/Helpers`, and `Contents/Library/LaunchDaemons/com.cicada.sleephold.plist` supports one-click `SMAppService.daemon` registration for MacBook lid-close sleep prevention. `~/.cicada` is reserved strictly for user config, logs, sockets, and runtime state.
+
+## Upstream Provenance & Validation
+
+The Sentry source baseline originates from `Lakr233/Sentry` (pinned mirror commit `7961a0365f39d1e72ba4e587c79f6ef147fd613e`); local Cicada adaptations are recorded in `native/sentinel-app/ThirdParty/Sentry/VENDOR.md`. The quarterly update workflow is documented in `../../docs/maintenance/dependency-and-vendor-updates.md`.
+
+From the repository root:
 
 ```bash
-bun run lint:agent
-bun run test:agent
+bun run vendor:audit
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bun run lint:agent
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bun run test:agent
+bun run build:agent
 ```
-
-`scripts/build.sh` builds release artifacts without installing them into the
-local runtime. The delivered app root is `/Applications/Cicada.app`; its CLI,
-daemon, and SleepHold helper live under `Contents/Helpers`. Runtime control is
-exposed through the daemon/CLI commands `sentry_start`, `sentry_stop`,
-`sentry_status`, and `sentry_unlock`. The app also hosts the
-notifier socket at `~/.cicada/run/notifier.sock` for notch notification
-rendering; `~/.cicada` is reserved for user data, logs, sockets, and cache.
