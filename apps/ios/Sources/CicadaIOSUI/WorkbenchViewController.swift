@@ -7,6 +7,39 @@ extension ControlCommandResponse {
         guard device?.formFactor == .macBookPro, data?["sleep_hold_state"] == "unavailable" else { return nil }
         return "已保持唤醒，防合盖服务未就绪，请在 Mac 上开启防合盖"
     }
+
+    /// 成功响应已包含最新状态字段或已由确定性乐观更新覆盖时，跳过多余的紧随 `status` 轮询往返。
+    func requiresFollowUpStatusSync(for command: String) -> Bool {
+        guard ok else { return true }
+        switch command {
+        case "work_session_start", "work_session_stop":
+            return data?["lease_remaining_sec"] == nil && data?["lid_guard_active"] == nil
+        case "sleep_displays":
+            return data?["away_mode"] == nil && data?["sentry_state"] == nil
+        case "lock", "privacy_shield_enable", "privacy_shield_disable",
+             "sentry_start", "sentry_stop", "sentry_unlock":
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// 从哨兵控制响应的 `data["state"]` 同步本地守护与告警状态，避免额外拉取 `status`。
+    func applySentinelStateIfPresent(to record: inout MacDeviceRecord) {
+        guard let raw = data?["state"]?.lowercased() else { return }
+        if raw.contains("alarm") || raw.contains("warning") || raw.contains("activity detected")
+            || raw.contains("告警") || raw.contains("异常")
+        {
+            record.sentryArmed = true
+            record.sentryAlarming = true
+        } else if raw.contains("running") || raw.contains("monitor") || raw.contains("守护") || raw.contains("布防") {
+            record.sentryArmed = true
+            record.sentryAlarming = false
+        } else {
+            record.sentryArmed = false
+            record.sentryAlarming = false
+        }
+    }
 }
 
 /// 只有当前可见页面才刷新。手动切换时优先复核系统锁，慢速连接上的轮询不抢占用户操作。
@@ -99,17 +132,81 @@ final class DeviceStatusSync {
 }
 
 /// Cicada iOS 画廊空间硬件工作台主界面（原生 UIKit · 蝉翼翡翠青品牌色系 · 无底部调试 Dock 干扰）。
-public final class WorkbenchViewController: UIViewController, UIAdaptivePresentationControllerDelegate {
+public final class WorkbenchViewController: UIViewController, UIAdaptivePresentationControllerDelegate, UICollectionViewDelegate {
+    private enum WorkbenchSection: Int, Hashable {
+        case header
+        case fleet
+    }
+
+    private enum WorkbenchItem: Hashable {
+        case controls
+        case emptyFleet
+        case device(String)
+    }
+
+    fileprivate struct FleetTileViewModel: Equatable {
+        let deviceId: String
+        let displayName: String
+        let formFactor: MacFormFactor
+        let isSelected: Bool
+        let isOnline: Bool
+        let authorizationExpired: Bool
+        let sentryArmed: Bool
+        let sentryAlarming: Bool
+        let activeRoute: RouteChannel
+        let protectionMode: ProtectionVisualMode
+        let leaseProgress: Float
+        let isActivelyHolding: Bool
+
+        init(device: MacDeviceRecord, isSelected: Bool) {
+            self.deviceId = device.deviceId
+            self.displayName = device.displayName
+            self.formFactor = device.formFactor
+            self.isSelected = isSelected
+            self.isOnline = device.isOnline
+            self.authorizationExpired = device.authorizationExpired
+            self.sentryArmed = device.sentryArmed
+            self.sentryAlarming = device.sentryAlarming
+            self.activeRoute = device.activeRoute
+            self.protectionMode = device.protectionMode
+            let holding = device.isOnline && device.leaseMinutes > 0
+            self.isActivelyHolding = holding
+            self.leaseProgress = holding
+                ? Float(min(max(Double(device.leaseMinutes) / 240.0, 0.08), 1.0))
+                : 0.0
+        }
+    }
+
+    private enum RouteBadgeStyle: Equatable {
+        case expired
+        case alarming
+        case online
+        case offline
+        case disconnected
+    }
+
     private let client: CicadaControlClient
     private let pairingManager: PairingManager
 
-    private let scrollView = UIScrollView()
+    private lazy var collectionView: UICollectionView = {
+        let view = UICollectionView(frame: .zero, collectionViewLayout: makeCollectionLayout())
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.backgroundColor = .clear
+        view.alwaysBounceVertical = true
+        view.delaysContentTouches = false
+        view.showsVerticalScrollIndicator = false
+        view.contentInset = UIEdgeInsets(top: 12, left: 0, bottom: 36, right: 0)
+        view.selfSizingInvalidation = .enabledIncludingConstraints
+        view.delegate = self
+        return view
+    }()
+    private var dataSource: UICollectionViewDiffableDataSource<WorkbenchSection, WorkbenchItem>!
     private let contentStack = UIStackView()
 
     // Header
     private let titleLabel = UILabel()
-    private let routeBadgeButton = UIButton(type: .system)
-    private let addDeviceButton = UIButton(type: .system)
+    private let routeBadgeButton = ShadowPathButton(type: .system)
+    private let addDeviceButton = ShadowPathButton(type: .system)
 
     // Frameless Hardware Hero Stage
     private let heroContainer = UIControl()
@@ -138,7 +235,6 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
 
     // 2x2 Fleet Ceramic Bento Grid
     private let fleetTitleLabel = UILabel()
-    private let fleetGridStack = UIStackView()
 
     // Toast Feedback
     private let toastContainer = UIView()
@@ -146,6 +242,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private let toastLabel = UILabel()
     private let refreshControl = UIRefreshControl()
     private var toastHideWorkItem: DispatchWorkItem?
+    private var lastToastShadowBounds: CGRect = .zero
 
     private let haptic = UIImpactFeedbackGenerator(style: .medium)
     private var bonjourBrowser: BonjourDeviceBrowser?
@@ -154,6 +251,18 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private var showingLockConfirmation = false
     private let statusSync = DeviceStatusSync()
     private var domainEpochs: [String: UInt64] = [:]
+
+    // Incremental render & lifecycle deduplication caches
+    private var displayedFormFactor: MacFormFactor?
+    private var isShowingEmptyHero = false
+    private var lastRouteBadgeTitle: String?
+    private var lastRouteBadgeStyle: RouteBadgeStyle?
+    private var hasAppliedInitialSnapshot = false
+    private var isShowingEmptyFleet = true
+    private var currentFleetOrder: [String] = []
+    private var currentFleetViewModels: [String: FleetTileViewModel] = [:]
+    private var needsReloadOnAppear = false
+    private var didActivateOnce = false
 
     public init(client: CicadaControlClient, pairingManager: PairingManager) {
         self.client = client
@@ -181,6 +290,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         view.backgroundColor = GalleryPalette.canvas
         navigationController?.setNavigationBarHidden(true, animated: false)
         buildHierarchy()
+        configureDataSource()
         bindActions()
         startBonjourEndpointRefresher()
         foregroundObserver = NotificationCenter.default.addObserver(
@@ -188,9 +298,15 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.client.routeSelector.invalidateAllRoutes()
-            self?.startBonjourEndpointRefresher()
-            self?.syncActiveDeviceStatusSilently()
+            guard let self else { return }
+            if !self.didActivateOnce {
+                self.didActivateOnce = true
+                self.startBonjourEndpointRefresher()
+                return
+            }
+            self.client.routeSelector.invalidateAllRoutes()
+            self.startBonjourEndpointRefresher()
+            self.syncActiveDeviceStatusSilently()
         }
         backgroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
@@ -203,13 +319,31 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             self?.bonjourBrowser = nil
         }
         reloadFromDirectory()
+        needsReloadOnAppear = false
+    }
+
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if toastContainer.bounds.width > 0,
+           toastContainer.bounds.height > 0,
+           toastContainer.bounds != lastToastShadowBounds
+        {
+            lastToastShadowBounds = toastContainer.bounds
+            toastContainer.layer.shadowPath = UIBezierPath(
+                roundedRect: toastContainer.bounds,
+                cornerRadius: toastContainer.layer.cornerRadius
+            ).cgPath
+        }
     }
 
     /// 仅对已配对且公钥指纹一致的 Mac 自动刷新 Bonjour 广播的最新局域网端口（绝不自动信任未知设备）。
-    private func startBonjourEndpointRefresher() {
+    private func startBonjourEndpointRefresher(forceRestart: Bool = false) {
+        if !forceRestart, let existing = bonjourBrowser, existing.isScanning, existing.currentState == .scanning {
+            return
+        }
         bonjourBrowser?.stop()
         bonjourBrowser = nil
-        let browser = BonjourDeviceBrowser(pairingManager: pairingManager) { [weak self] discovered in
+        let browser = BonjourDeviceBrowser(pairingManager: pairingManager, onDevicesChanged: { [weak self] discovered in
             DispatchQueue.main.async {
                 guard let self else { return }
                 var didUpdateActive = false
@@ -235,7 +369,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                     self.syncActiveDeviceStatusSilently()
                 }
             }
-        }
+        })
         bonjourBrowser = browser
         browser.start()
     }
@@ -244,29 +378,119 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         super.viewWillAppear(animated)
         navigationController?.setNavigationBarHidden(true, animated: animated)
         statusSync.isVisible = true
-        reloadFromDirectory()
+        if needsReloadOnAppear {
+            needsReloadOnAppear = false
+            reloadFromDirectory()
+        }
         syncActiveDeviceStatusSilently()
     }
 
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         statusSync.isVisible = false
+        needsReloadOnAppear = true
         refreshControl.endRefreshing()
     }
 
+    private func makeCollectionLayout() -> UICollectionViewLayout {
+        UICollectionViewCompositionalLayout { [weak self] sectionIndex, layoutEnv in
+            guard let sectionKind = WorkbenchSection(rawValue: sectionIndex) else { return nil }
+            switch sectionKind {
+            case .header:
+                let itemSize = NSCollectionLayoutSize(
+                    widthDimension: .fractionalWidth(1.0),
+                    heightDimension: .estimated(560)
+                )
+                let item = NSCollectionLayoutItem(layoutSize: itemSize)
+                let group = NSCollectionLayoutGroup.vertical(layoutSize: itemSize, subitems: [item])
+                let section = NSCollectionLayoutSection(group: group)
+                section.contentInsets = NSDirectionalEdgeInsets(
+                    top: 0,
+                    leading: GalleryMetrics.screenMargin,
+                    bottom: GalleryMetrics.Spacing.s2,
+                    trailing: GalleryMetrics.screenMargin
+                )
+                return section
+
+            case .fleet:
+                if self?.isShowingEmptyFleet == true {
+                    let itemSize = NSCollectionLayoutSize(
+                        widthDimension: .fractionalWidth(1.0),
+                        heightDimension: .estimated(64)
+                    )
+                    let item = NSCollectionLayoutItem(layoutSize: itemSize)
+                    let group = NSCollectionLayoutGroup.vertical(layoutSize: itemSize, subitems: [item])
+                    let section = NSCollectionLayoutSection(group: group)
+                    section.contentInsets = NSDirectionalEdgeInsets(
+                        top: 0,
+                        leading: GalleryMetrics.screenMargin,
+                        bottom: 0,
+                        trailing: GalleryMetrics.screenMargin
+                    )
+                    return section
+                }
+
+                let rowHeight = FleetDeviceCell.preferredHeight(for: layoutEnv.traitCollection)
+                let itemSize = NSCollectionLayoutSize(
+                    widthDimension: .fractionalWidth(0.5),
+                    heightDimension: .fractionalHeight(1.0)
+                )
+                let item = NSCollectionLayoutItem(layoutSize: itemSize)
+                let groupSize = NSCollectionLayoutSize(
+                    widthDimension: .fractionalWidth(1.0),
+                    heightDimension: .absolute(rowHeight)
+                )
+                let group = NSCollectionLayoutGroup.horizontal(
+                    layoutSize: groupSize,
+                    repeatingSubitem: item,
+                    count: 2
+                )
+                group.interItemSpacing = .fixed(GalleryMetrics.Spacing.s3)
+                let section = NSCollectionLayoutSection(group: group)
+                section.interGroupSpacing = GalleryMetrics.Spacing.s3
+                section.contentInsets = NSDirectionalEdgeInsets(
+                    top: 0,
+                    leading: GalleryMetrics.screenMargin,
+                    bottom: 0,
+                    trailing: GalleryMetrics.screenMargin
+                )
+                return section
+            }
+        }
+    }
+
+    private func configureDataSource() {
+        let headerRegistration = UICollectionView.CellRegistration<WorkbenchHeaderCell, Void> { [weak self] cell, _, _ in
+            guard let self else { return }
+            cell.host(self.contentStack)
+        }
+        let emptyRegistration = UICollectionView.CellRegistration<FleetEmptyCell, Void> { _, _, _ in }
+        let deviceRegistration = UICollectionView.CellRegistration<FleetDeviceCell, String> { [weak self] cell, _, deviceId in
+            guard let self, let viewModel = self.currentFleetViewModels[deviceId] else { return }
+            cell.configure(with: viewModel)
+        }
+
+        dataSource = UICollectionViewDiffableDataSource<WorkbenchSection, WorkbenchItem>(
+            collectionView: collectionView
+        ) { collectionView, indexPath, item in
+            switch item {
+            case .controls:
+                return collectionView.dequeueConfiguredReusableCell(using: headerRegistration, for: indexPath, item: ())
+            case .emptyFleet:
+                return collectionView.dequeueConfiguredReusableCell(using: emptyRegistration, for: indexPath, item: ())
+            case let .device(deviceId):
+                return collectionView.dequeueConfiguredReusableCell(using: deviceRegistration, for: indexPath, item: deviceId)
+            }
+        }
+    }
+
     private func buildHierarchy() {
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.alwaysBounceVertical = true
-        scrollView.delaysContentTouches = false
-        scrollView.showsVerticalScrollIndicator = false
-        scrollView.contentInset = UIEdgeInsets(top: 12, left: 0, bottom: 36, right: 0)
-        scrollView.refreshControl = refreshControl
-        view.addSubview(scrollView)
+        collectionView.refreshControl = refreshControl
+        view.addSubview(collectionView)
 
         contentStack.axis = .vertical
         contentStack.spacing = GalleryMetrics.Spacing.s3
         contentStack.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.addSubview(contentStack)
 
         toastContainer.translatesAutoresizingMaskIntoConstraints = false
         toastContainer.backgroundColor = GalleryPalette.jadeDeep
@@ -299,15 +523,10 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         toastContainer.addSubview(toastRow)
 
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
-            contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
-            contentStack.leadingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.leadingAnchor, constant: GalleryMetrics.screenMargin),
-            contentStack.trailingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -GalleryMetrics.screenMargin),
-            contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
+            collectionView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             toastContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             toastContainer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
@@ -324,7 +543,10 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         let alarmBanner = makeAlarmBanner()
         let leaseCard = makeLeaseControlCard()
         let protectionSection = makeProtectionSection()
-        let fleetSection = makeFleetSection()
+
+        fleetTitleLabel.text = "我的电脑"
+        fleetTitleLabel.font = GalleryTypography.sectionHeader
+        fleetTitleLabel.textColor = GalleryPalette.inkSecondary
 
         contentStack.addArrangedSubview(headerRow)
         contentStack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: headerRow)
@@ -336,7 +558,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         contentStack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: leaseCard)
         contentStack.addArrangedSubview(protectionSection)
         contentStack.setCustomSpacing(GalleryMetrics.Spacing.s6, after: protectionSection)
-        contentStack.addArrangedSubview(fleetSection)
+        contentStack.addArrangedSubview(fleetTitleLabel)
     }
 
     private func makeHeaderRow() -> UIView {
@@ -378,6 +600,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         }
         routeBadgeButton.layer.cornerRadius = 16
         routeBadgeButton.layer.cornerCurve = .continuous
+        routeBadgeButton.shadowCornerRadius = 16
         updateRouteChrome(routeBadgeButton)
         routeBadgeButton.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (btn: UIButton, _) in
             updateRouteChrome(btn)
@@ -391,6 +614,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         addConfig.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .bold))
         addDeviceButton.configuration = addConfig
         addDeviceButton.accessibilityLabel = "添加电脑"
+        addDeviceButton.shadowCornerRadius = 18
         let updateAddShadow: (UIButton) -> Void = { btn in
             let traits = btn.traitCollection
             let isDark = traits.userInterfaceStyle == .dark
@@ -548,8 +772,15 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 "sentry_unlock",
                 domain: "alarm",
                 isHighRisk: true,
-                onSuccess: { [weak self] in
-                    self?.client.directory.update(deviceId: device.deviceId) { $0.sentryAlarming = false }
+                onSuccess: { [weak self] response in
+                    self?.client.directory.update(deviceId: device.deviceId) { record in
+                        record.sentryAlarming = false
+                        if response.data == nil {
+                            record.sentryArmed = false
+                        } else {
+                            response.applySentinelStateIfPresent(to: &record)
+                        }
+                    }
                 },
                 rollback: { [weak self] in
                     self?.client.directory.update(deviceId: device.deviceId) { $0.sentryAlarming = previousAlarming }
@@ -560,8 +791,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     private func makeLeaseControlCard() -> UIView {
-        let card = UIView()
-        GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.xl)
+        let card = GalleryCardView(cornerRadius: GalleryMetrics.Radius.xl)
 
         let caption = UILabel()
         caption.text = "唤醒时长"
@@ -613,23 +843,6 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         return stack
     }
 
-    private func makeFleetSection() -> UIView {
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = GalleryMetrics.Spacing.s2
-
-        fleetTitleLabel.text = "我的电脑"
-        fleetTitleLabel.font = GalleryTypography.sectionHeader
-        fleetTitleLabel.textColor = GalleryPalette.inkSecondary
-
-        fleetGridStack.axis = .vertical
-        fleetGridStack.spacing = GalleryMetrics.Spacing.s3
-
-        stack.addArrangedSubview(fleetTitleLabel)
-        stack.addArrangedSubview(fleetGridStack)
-        return stack
-    }
-
     private func bindActions() {
         routeBadgeButton.addTarget(self, action: #selector(presentRouteSheet), for: .touchUpInside)
         addDeviceButton.addTarget(self, action: #selector(presentPairingSheet), for: .touchUpInside)
@@ -657,7 +870,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 "lock",
                 domain: "protection",
                 isHighRisk: true,
-                onSuccess: { [weak self] in
+                onSuccess: { [weak self] _ in
                     self?.showingLockConfirmation = false
                     self?.client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .systemLock }
                 },
@@ -710,27 +923,78 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         let clampedNonNegative = max(0, minutes)
         let hours = clampedNonNegative / 60
         let mins = clampedNonNegative % 60
-        leaseValueLabel.text = String(format: "%02d:%02d", hours, mins)
         let active = client.directory.activeDevice
         let activeForm = active?.formFactor ?? .macBookPro
         let guardWord = (activeForm == .macStudio || activeForm == .macMini) ? "熄屏保持运行" : "合盖保持运行"
+        let valueText: String
+        let badgeText: String
+        let badgeColor: UIColor
         if clampedNonNegative == 0, active?.lidCloseGuardEnabled == true {
-            leaseValueLabel.text = "--:--"
-            leaseMinutesBadge.text = "已开启\(guardWord) · 未定时"
-            leaseMinutesBadge.textColor = GalleryPalette.jadeText
+            valueText = "--:--"
+            badgeText = "已开启\(guardWord) · 未定时"
+            badgeColor = GalleryPalette.jadeText
         } else if clampedNonNegative == 0 {
-            leaseMinutesBadge.text = "未定时 · 拖动滑块开启\(guardWord)"
-            leaseMinutesBadge.textColor = GalleryPalette.inkSecondary
+            valueText = String(format: "%02d:%02d", hours, mins)
+            badgeText = "未定时 · 拖动滑块开启\(guardWord)"
+            badgeColor = GalleryPalette.inkSecondary
         } else if active?.lidCloseGuardEnabled == true {
             let extraHint = clampedNonNegative > 240 ? "（超 4h）" : ""
-            leaseMinutesBadge.text = "\(clampedNonNegative) 分钟\(extraHint) · 已开启\(guardWord)"
-            leaseMinutesBadge.textColor = GalleryPalette.jadeText
+            valueText = String(format: "%02d:%02d", hours, mins)
+            badgeText = "\(clampedNonNegative) 分钟\(extraHint) · 已开启\(guardWord)"
+            badgeColor = GalleryPalette.jadeText
         } else {
-            leaseMinutesBadge.text = leaseSlider.isAdjusting
+            valueText = String(format: "%02d:%02d", hours, mins)
+            badgeText = leaseSlider.isAdjusting
                 ? "\(clampedNonNegative) 分钟 · 松开后开始计时"
                 : (activeForm == .macBookPro ? "定时唤醒中 · 合盖仍会休眠" : "定时唤醒中")
-            leaseMinutesBadge.textColor = GalleryPalette.inkSecondary
+            badgeColor = GalleryPalette.inkSecondary
         }
+        if leaseValueLabel.text != valueText {
+            leaseValueLabel.text = valueText
+        }
+        if leaseMinutesBadge.text != badgeText {
+            leaseMinutesBadge.text = badgeText
+        }
+        leaseMinutesBadge.textColor = badgeColor
+    }
+
+    private func updateHeaderLayout(animated: Bool) {
+        guard hasAppliedInitialSnapshot else { return }
+        if animated {
+            UIView.animate(
+                withDuration: 0.28,
+                delay: 0,
+                usingSpringWithDamping: 0.85,
+                initialSpringVelocity: 0.4
+            ) {
+                self.contentStack.layoutIfNeeded()
+                self.collectionView.performBatchUpdates(nil)
+            }
+        } else {
+            UIView.performWithoutAnimation {
+                self.contentStack.layoutIfNeeded()
+                self.collectionView.collectionViewLayout.invalidateLayout()
+            }
+        }
+    }
+
+    private func applyRouteBadgeIfNeeded(title: String, style: RouteBadgeStyle) {
+        guard lastRouteBadgeTitle != title || lastRouteBadgeStyle != style else { return }
+        lastRouteBadgeTitle = title
+        lastRouteBadgeStyle = style
+        var config = routeBadgeButton.configuration
+        config?.title = title
+        switch style {
+        case .expired, .alarming:
+            config?.baseForegroundColor = GalleryPalette.crimson
+        case .online:
+            config?.baseForegroundColor = GalleryPalette.jadeText
+        case .offline:
+            config?.baseForegroundColor = GalleryPalette.amber
+        case .disconnected:
+            config?.baseForegroundColor = GalleryPalette.inkSecondary
+        }
+        routeBadgeButton.configuration = config
     }
 
     public func reloadFromDirectory() {
@@ -741,239 +1005,236 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         protectionSegment.isUserInteractionEnabled = hasDevice
         protectionSegment.alpha = hasDevice ? 1.0 : 0.48
 
+        let prevAlarmHidden = alarmBannerControl.isHidden
+        let prevLockHidden = slideToLockView.isHidden
+
         if let active {
-            heroImageView.image = HardwareCutoutLoader.image(for: active.formFactor)
-            heroDeviceNameLabel.text = active.displayName
+            if displayedFormFactor != active.formFactor || isShowingEmptyHero {
+                let scale = max(1, traitCollection.displayScale)
+                let maxPx = Int(ceil(HardwareCutoutLoader.defaultHeroDisplayHeight * scale))
+                heroImageView.image = HardwareCutoutLoader.image(for: active.formFactor, maxPixelSize: maxPx)
+                displayedFormFactor = active.formFactor
+                isShowingEmptyHero = false
+            }
+            if heroDeviceNameLabel.text != active.displayName {
+                heroDeviceNameLabel.text = active.displayName
+            }
             alarmBannerControl.isHidden = !active.sentryAlarming
             let statusText: String
+            let subtitleColor: UIColor
             if active.authorizationExpired {
                 statusText = "授权已失效 · 点击重新配对"
-                heroSubtitlePill.textColor = GalleryPalette.crimson
+                subtitleColor = GalleryPalette.crimson
             } else if active.sentryAlarming {
                 statusText = "异常告警中 · 请立即处理"
-                heroSubtitlePill.textColor = GalleryPalette.crimson
+                subtitleColor = GalleryPalette.crimson
             } else if active.isOnline {
                 statusText = active.sentryArmed ? "在线 · 离席守护中" : "在线 · \(active.protectionMode.label)"
-                heroSubtitlePill.textColor = GalleryPalette.inkSecondary
+                subtitleColor = GalleryPalette.inkSecondary
             } else {
                 statusText = "电脑离线"
-                heroSubtitlePill.textColor = GalleryPalette.inkSecondary
+                subtitleColor = GalleryPalette.inkSecondary
             }
-            heroSubtitlePill.text = "\(active.formFactor.displayLabel) · \(statusText)"
+            heroSubtitlePill.textColor = subtitleColor
+            let subtitle = "\(active.formFactor.displayLabel) · \(statusText)"
+            if heroSubtitlePill.text != subtitle {
+                heroSubtitlePill.text = subtitle
+            }
 
-            var config = routeBadgeButton.configuration
             if active.authorizationExpired {
-                config?.title = "● 需重新配对"
-                config?.baseForegroundColor = GalleryPalette.crimson
+                applyRouteBadgeIfNeeded(title: "● 需重新配对", style: .expired)
             } else if active.sentryAlarming {
-                config?.title = "● 告警中"
-                config?.baseForegroundColor = GalleryPalette.crimson
+                applyRouteBadgeIfNeeded(title: "● 告警中", style: .alarming)
             } else if active.isOnline {
                 let msSuffix = active.latencyMs.map { " \($0)ms" } ?? ""
-                config?.title = "● \(active.activeRoute.label)\(msSuffix)"
-                config?.baseForegroundColor = GalleryPalette.jadeText
+                applyRouteBadgeIfNeeded(title: "● \(active.activeRoute.label)\(msSuffix)", style: .online)
             } else {
-                config?.title = "● 离线"
-                config?.baseForegroundColor = GalleryPalette.amber
+                applyRouteBadgeIfNeeded(title: "● 离线", style: .offline)
             }
-            routeBadgeButton.configuration = config
 
             // 只有滑块限制在 30 分钟到 4 小时，倒计时始终显示电脑实际剩余时长。
             if !leaseSlider.isAdjusting {
-                leaseSlider.setMinutes(active.leaseMinutes, animated: false)
+                let clampedSliderMinutes = min(max(active.leaseMinutes, leaseSlider.minimumMinutes), leaseSlider.maximumMinutes)
+                if leaseSlider.minutes != clampedSliderMinutes {
+                    leaseSlider.setMinutes(active.leaseMinutes, animated: false)
+                }
                 updateLeaseDisplay(minutes: active.leaseMinutes)
             }
             // 手动展开的锁屏确认条只在确认成功、切换模式或换设备时收起。
             let effectiveMode: ProtectionVisualMode = showingLockConfirmation ? .systemLock : active.protectionMode
             let modeIdx = ProtectionVisualMode.allCases.firstIndex(of: effectiveMode) ?? 0
-            protectionSegment.setSelectedIndex(modeIdx, animated: false)
+            if protectionSegment.selectedSegmentIndex != modeIdx {
+                protectionSegment.setSelectedIndex(modeIdx, animated: false)
+            }
             slideToLockView.isHidden = !showingLockConfirmation
         } else {
             alarmBannerControl.isHidden = true
             heroSubtitlePill.textColor = GalleryPalette.inkSecondary
             showingLockConfirmation = false
-            let symbolConfig = UIImage.SymbolConfiguration(pointSize: 78, weight: .ultraLight)
-            heroImageView.image = UIImage(systemName: "macbook", withConfiguration: symbolConfig)
-            heroImageView.tintColor = GalleryPalette.inkSecondary
-            heroDeviceNameLabel.text = "添加电脑"
-            heroSubtitlePill.text = "轻点此处或右上角 + 扫码连接"
-            var config = routeBadgeButton.configuration
-            config?.title = "未连接"
-            config?.baseForegroundColor = GalleryPalette.inkSecondary
-            routeBadgeButton.configuration = config
-            leaseValueLabel.text = "--:--"
-            leaseMinutesBadge.text = "连接电脑后可设置时长"
+            if !isShowingEmptyHero || displayedFormFactor != nil {
+                displayedFormFactor = nil
+                isShowingEmptyHero = true
+                let symbolConfig = UIImage.SymbolConfiguration(pointSize: 78, weight: .ultraLight)
+                heroImageView.image = UIImage(systemName: "macbook", withConfiguration: symbolConfig)
+                heroImageView.tintColor = GalleryPalette.inkSecondary
+            }
+            if heroDeviceNameLabel.text != "添加电脑" {
+                heroDeviceNameLabel.text = "添加电脑"
+            }
+            if heroSubtitlePill.text != "轻点此处或右上角 + 扫码连接" {
+                heroSubtitlePill.text = "轻点此处或右上角 + 扫码连接"
+            }
+            applyRouteBadgeIfNeeded(title: "未连接", style: .disconnected)
+            if leaseValueLabel.text != "--:--" {
+                leaseValueLabel.text = "--:--"
+            }
+            if leaseMinutesBadge.text != "连接电脑后可设置时长" {
+                leaseMinutesBadge.text = "连接电脑后可设置时长"
+            }
             leaseMinutesBadge.textColor = GalleryPalette.inkSecondary
             slideToLockView.isHidden = true
         }
 
-        rebuildFleetGrid()
+        if hasAppliedInitialSnapshot,
+           (prevAlarmHidden != alarmBannerControl.isHidden || prevLockHidden != slideToLockView.isHidden)
+        {
+            updateHeaderLayout(animated: false)
+        }
+
+        reloadFleetGrid(activeId: active?.deviceId)
         statusSync.updatePolling(for: active) { [weak self] in self?.syncActiveDeviceStatusSilently() }
     }
 
-    private func rebuildFleetGrid() {
-        fleetGridStack.arrangedSubviews.forEach { view in
-            fleetGridStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-
+    private func reloadFleetGrid(activeId: String?) {
         let devices = client.directory.allDevices
-        if devices.isEmpty {
-            let emptyCard = UIView()
-            GalleryStyle.applyCardElevation(emptyCard, cornerRadius: 20)
-            let label = UILabel()
-            label.text = "轻点右上角 + 扫码添加你的电脑"
-            label.font = .systemFont(ofSize: 13, weight: .medium)
-            label.textColor = GalleryPalette.inkSecondary
-            label.numberOfLines = 0
-            label.textAlignment = .center
-            label.translatesAutoresizingMaskIntoConstraints = false
-            emptyCard.addSubview(label)
-            NSLayoutConstraint.activate([
-                label.topAnchor.constraint(equalTo: emptyCard.topAnchor, constant: 20),
-                label.leadingAnchor.constraint(equalTo: emptyCard.leadingAnchor, constant: 18),
-                label.trailingAnchor.constraint(equalTo: emptyCard.trailingAnchor, constant: -18),
-                label.bottomAnchor.constraint(equalTo: emptyCard.bottomAnchor, constant: -20),
-            ])
-            fleetGridStack.addArrangedSubview(emptyCard)
+        let nextIsEmpty = devices.isEmpty
+
+        if !hasAppliedInitialSnapshot {
+            isShowingEmptyFleet = nextIsEmpty
+            var nextOrder: [String] = []
+            nextOrder.reserveCapacity(devices.count)
+            var nextModels: [String: FleetTileViewModel] = Dictionary(minimumCapacity: devices.count)
+            for device in devices {
+                nextOrder.append(device.deviceId)
+                nextModels[device.deviceId] = FleetTileViewModel(device: device, isSelected: device.deviceId == activeId)
+            }
+            currentFleetOrder = nextOrder
+            currentFleetViewModels = nextModels
+
+            var snapshot = NSDiffableDataSourceSnapshot<WorkbenchSection, WorkbenchItem>()
+            snapshot.appendSections([.header, .fleet])
+            snapshot.appendItems([.controls], toSection: .header)
+            if nextIsEmpty {
+                snapshot.appendItems([.emptyFleet], toSection: .fleet)
+            } else {
+                snapshot.appendItems(nextOrder.map { .device($0) }, toSection: .fleet)
+            }
+            hasAppliedInitialSnapshot = true
+            dataSource.apply(snapshot, animatingDifferences: false)
             return
         }
 
-        let activeId = client.directory.activeDevice?.deviceId
-        var index = 0
-        while index < devices.count {
-            let row = UIStackView()
-            row.axis = .horizontal
-            row.distribution = .fillEqually
-            row.spacing = 12
+        if nextIsEmpty && isShowingEmptyFleet {
+            return
+        }
 
-            for offset in 0 ..< 2 {
-                if index + offset < devices.count {
-                    let device = devices[index + offset]
-                    row.addArrangedSubview(makeFleetTile(device: device, isSelected: device.deviceId == activeId))
-                } else {
-                    row.addArrangedSubview(UIView())
+        if nextIsEmpty != isShowingEmptyFleet {
+            isShowingEmptyFleet = nextIsEmpty
+            var nextOrder: [String] = []
+            nextOrder.reserveCapacity(devices.count)
+            var nextModels: [String: FleetTileViewModel] = Dictionary(minimumCapacity: devices.count)
+            for device in devices {
+                nextOrder.append(device.deviceId)
+                nextModels[device.deviceId] = FleetTileViewModel(device: device, isSelected: device.deviceId == activeId)
+            }
+            currentFleetOrder = nextOrder
+            currentFleetViewModels = nextModels
+
+            var snapshot = NSDiffableDataSourceSnapshot<WorkbenchSection, WorkbenchItem>()
+            snapshot.appendSections([.header, .fleet])
+            snapshot.appendItems([.controls], toSection: .header)
+            if nextIsEmpty {
+                snapshot.appendItems([.emptyFleet], toSection: .fleet)
+            } else {
+                snapshot.appendItems(nextOrder.map { .device($0) }, toSection: .fleet)
+            }
+            dataSource.apply(snapshot, animatingDifferences: false)
+            collectionView.collectionViewLayout.invalidateLayout()
+            return
+        }
+
+        // Fast path: 99% of polls keep the exact same device order — diff only changed tiles!
+        let sameCount = devices.count == currentFleetOrder.count
+        var sameOrder = sameCount
+        if sameCount {
+            for index in 0 ..< devices.count where devices[index].deviceId != currentFleetOrder[index] {
+                sameOrder = false
+                break
+            }
+        }
+
+        if sameOrder {
+            var changedItems: [WorkbenchItem] = []
+            for device in devices {
+                let model = FleetTileViewModel(device: device, isSelected: device.deviceId == activeId)
+                if currentFleetViewModels[device.deviceId] != model {
+                    currentFleetViewModels[device.deviceId] = model
+                    changedItems.append(.device(device.deviceId))
                 }
             }
-            fleetGridStack.addArrangedSubview(row)
-            index += 2
+            guard !changedItems.isEmpty else { return }
+            var snapshot = dataSource.snapshot()
+            snapshot.reconfigureItems(changedItems)
+            dataSource.apply(snapshot, animatingDifferences: false)
+            return
         }
+
+        // Membership or order changed (device added/removed/reordered)
+        var nextOrder: [String] = []
+        nextOrder.reserveCapacity(devices.count)
+        var nextModels: [String: FleetTileViewModel] = Dictionary(minimumCapacity: devices.count)
+        var changedExistingItems: [WorkbenchItem] = []
+        for device in devices {
+            let model = FleetTileViewModel(device: device, isSelected: device.deviceId == activeId)
+            nextOrder.append(device.deviceId)
+            nextModels[device.deviceId] = model
+            if let oldModel = currentFleetViewModels[device.deviceId], oldModel != model {
+                changedExistingItems.append(.device(device.deviceId))
+            }
+        }
+        currentFleetOrder = nextOrder
+        currentFleetViewModels = nextModels
+
+        var snapshot = NSDiffableDataSourceSnapshot<WorkbenchSection, WorkbenchItem>()
+        snapshot.appendSections([.header, .fleet])
+        snapshot.appendItems([.controls], toSection: .header)
+        snapshot.appendItems(nextOrder.map { .device($0) }, toSection: .fleet)
+        if !changedExistingItems.isEmpty {
+            snapshot.reconfigureItems(changedExistingItems)
+        }
+        dataSource.apply(snapshot, animatingDifferences: false)
     }
 
-    private func makeFleetTile(device: MacDeviceRecord, isSelected: Bool) -> UIView {
-        let tile = UIControl()
-        GalleryStyle.applyCardElevation(tile, cornerRadius: GalleryMetrics.Radius.lg, emphasized: isSelected)
-        tile.accessibilityIdentifier = device.deviceId
+    public func collectionView(_ collectionView: UICollectionView, shouldSelectItemAt indexPath: IndexPath) -> Bool {
+        guard let item = dataSource.itemIdentifier(for: indexPath) else { return false }
+        if case .device = item { return true }
+        return false
+    }
 
-        let iconBadge = UIView()
-        iconBadge.backgroundColor = isSelected ? GalleryPalette.jadeMid : GalleryPalette.recessedTrack
-        iconBadge.layer.cornerRadius = GalleryMetrics.Radius.sm
-        iconBadge.layer.cornerCurve = .continuous
-        iconBadge.translatesAutoresizingMaskIntoConstraints = false
-        iconBadge.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        iconBadge.heightAnchor.constraint(equalToConstant: 36).isActive = true
-
-        let icon = UIImageView(
-            image: UIImage(
-                systemName: device.formFactor.symbolName,
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-            )
-        )
-        icon.tintColor = isSelected ? .white : GalleryPalette.inkPrimary
-        icon.contentMode = .scaleAspectFit
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        iconBadge.addSubview(icon)
-        NSLayoutConstraint.activate([
-            icon.centerXAnchor.constraint(equalTo: iconBadge.centerXAnchor),
-            icon.centerYAnchor.constraint(equalTo: iconBadge.centerYAnchor),
-        ])
-
-        let dot = UIView()
-        let dotColor: UIColor = (device.authorizationExpired || device.sentryAlarming)
-            ? GalleryPalette.crimson
-            : (device.isOnline ? GalleryPalette.jadeBright : GalleryPalette.amber)
-        dot.backgroundColor = dotColor
-        dot.layer.cornerRadius = 4
-        dot.layer.shadowColor = dotColor.cgColor
-        dot.layer.shadowOpacity = 0.50
-        dot.layer.shadowRadius = 4
-        dot.layer.shadowOffset = .zero
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
-        dot.heightAnchor.constraint(equalToConstant: 8).isActive = true
-
-        let topRow = UIStackView(arrangedSubviews: [iconBadge, UIView(), dot])
-        topRow.axis = .horizontal
-        topRow.alignment = .center
-
-        let name = UILabel()
-        name.text = device.displayName
-        name.font = GalleryTypography.cardTitle
-        name.textColor = GalleryPalette.inkPrimary
-        name.lineBreakMode = .byTruncatingTail
-
-        let meta = UILabel()
-        if device.authorizationExpired {
-            meta.text = "需重新扫码配对"
-            meta.textColor = GalleryPalette.crimson
-        } else if device.sentryAlarming {
-            meta.text = "离席告警中"
-            meta.textColor = GalleryPalette.crimson
-        } else if device.isOnline {
-            meta.text = device.sentryArmed
-                ? "\(device.activeRoute.label) · 守护中"
-                : "\(device.activeRoute.label) · \(device.protectionMode.label)"
-            meta.textColor = GalleryPalette.inkSecondary
+    public func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        collectionView.deselectItem(at: indexPath, animated: false)
+        guard case let .device(deviceId) = dataSource.itemIdentifier(for: indexPath) else { return }
+        haptic.impactOccurred()
+        if client.directory.activeDevice?.deviceId == deviceId {
+            heroTapped()
         } else {
-            meta.text = "电脑离线"
-            meta.textColor = GalleryPalette.amber
+            showingLockConfirmation = false
+            slideToLockView.reset(animated: false)
+            refreshControl.endRefreshing()
+            client.directory.select(deviceId: deviceId)
+            reloadFromDirectory()
+            syncActiveDeviceStatusSilently()
         }
-        meta.font = GalleryTypography.caption
-
-        let progress = UIProgressView(progressViewStyle: .bar)
-        let isActivelyHolding = device.isOnline && device.leaseMinutes > 0
-        progress.progress = isActivelyHolding
-            ? Float(min(max(Double(device.leaseMinutes) / 240.0, 0.08), 1.0))
-            : 0.0
-        progress.progressTintColor = isSelected ? GalleryPalette.jadeMid : GalleryPalette.jadeBright
-        progress.trackTintColor = GalleryPalette.recessedTrack
-        progress.alpha = isActivelyHolding ? 1.0 : 0.45
-        progress.layer.cornerRadius = 2
-        progress.clipsToBounds = true
-
-        let stack = UIStackView(arrangedSubviews: [topRow, name, meta, progress])
-        stack.axis = .vertical
-        stack.spacing = GalleryMetrics.Spacing.s1
-        stack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: topRow)
-        stack.setCustomSpacing(GalleryMetrics.Spacing.s3, after: meta)
-        stack.isUserInteractionEnabled = false
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        tile.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: tile.topAnchor, constant: GalleryMetrics.Spacing.s4),
-            stack.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
-            stack.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
-            stack.bottomAnchor.constraint(equalTo: tile.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
-            progress.heightAnchor.constraint(equalToConstant: 4),
-        ])
-
-        GalleryStyle.attachTactileFeedback(to: tile, pressedScale: 0.96, hapticStyle: .medium)
-        tile.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            if self.client.directory.activeDevice?.deviceId == device.deviceId {
-                self.heroTapped()
-            } else {
-                self.showingLockConfirmation = false
-                self.slideToLockView.reset(animated: false)
-                self.refreshControl.endRefreshing()
-                self.client.directory.select(deviceId: device.deviceId)
-                self.reloadFromDirectory()
-                self.syncActiveDeviceStatusSilently()
-            }
-        }, for: .touchUpInside)
-
-        return tile
     }
 
     private func commitLeaseMinutes(_ minutes: Int) {
@@ -1007,10 +1268,8 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         switch selected {
         case .awake:
             showingLockConfirmation = false
-            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4) {
-                self.slideToLockView.isHidden = true
-                self.contentStack.layoutIfNeeded()
-            }
+            slideToLockView.isHidden = true
+            updateHeaderLayout(animated: true)
             if actualMode == .privacyShield {
                 client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .awake }
                 protectionSegment.setSelectedIndex(index, animated: true)
@@ -1020,10 +1279,8 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             }
         case .privacyShield:
             showingLockConfirmation = false
-            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4) {
-                self.slideToLockView.isHidden = true
-                self.contentStack.layoutIfNeeded()
-            }
+            slideToLockView.isHidden = true
+            updateHeaderLayout(animated: true)
             protectionSegment.setSelectedIndex(index, animated: true)
             client.directory.update(deviceId: device.deviceId) { $0.protectionMode = .privacyShield }
             dispatchCommand("privacy_shield_enable", domain: "protection", rollback: { [weak self] in
@@ -1034,10 +1291,8 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             refreshControl.endRefreshing()
             // 仅展开滑动锁屏确认条，绝不提前改写设备真实保护状态（避免未滑动就显示「已锁屏」或切回常亮漏发解除幕帘）。
             showingLockConfirmation = true
-            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.4) {
-                self.slideToLockView.isHidden = false
-                self.contentStack.layoutIfNeeded()
-            }
+            slideToLockView.isHidden = false
+            updateHeaderLayout(animated: true)
         }
     }
 
@@ -1046,7 +1301,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         params: [String: String] = [:],
         domain: String = "default",
         isHighRisk: Bool = false,
-        onSuccess: (() -> Void)? = nil,
+        onSuccess: ((ControlCommandResponse) -> Void)? = nil,
         onComplete: (() -> Void)? = nil,
         rollback: (() -> Void)? = nil
     ) {
@@ -1068,10 +1323,12 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 onComplete?()
                 guard self.domainEpochs[domainKey] == nextDomainEpoch else { return }
                 let isStillActive = (self.client.directory.activeDevice?.deviceId == targetDeviceId)
+                var shouldSyncStatus = false
                 switch result {
                 case let .success(output):
                     if output.response.ok {
-                        onSuccess?()
+                        onSuccess?(output.response)
+                        shouldSyncStatus = output.response.requiresFollowUpStatusSync(for: command)
                         if isStillActive {
                             if let warning = output.response.lidGuardWarning(for: device) {
                                 self.showToast(warning, isError: true)
@@ -1081,18 +1338,22 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                         }
                     } else {
                         rollback?()
+                        shouldSyncStatus = true
                         if isStillActive {
                             self.showToast(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
                         }
                     }
                 case let .failure(error):
                     rollback?()
+                    shouldSyncStatus = false
                     if isStillActive {
                         self.showToast(Self.describe(error), isError: true)
                     }
                 }
                 self.reloadFromDirectory()
-                if isStillActive { self.syncActiveDeviceStatusSilently() }
+                if isStillActive && shouldSyncStatus {
+                    self.syncActiveDeviceStatusSilently()
+                }
             }
         }
     }
@@ -1205,6 +1466,292 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             startBonjourEndpointRefresher()
         }
         reloadFromDirectory()
+    }
+}
+
+// MARK: - Virtualized Workbench Collection Cells
+
+private final class WorkbenchHeaderCell: UICollectionViewCell {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        clipsToBounds = false
+        contentView.backgroundColor = .clear
+        contentView.clipsToBounds = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func host(_ hostedView: UIView) {
+        guard hostedView.superview !== contentView else { return }
+        hostedView.removeFromSuperview()
+        contentView.addSubview(hostedView)
+        NSLayoutConstraint.activate([
+            hostedView.topAnchor.constraint(equalTo: contentView.topAnchor),
+            hostedView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            hostedView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            hostedView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+        ])
+    }
+}
+
+private final class FleetEmptyCell: UICollectionViewCell {
+    private let cardView = GalleryCardView(cornerRadius: 20)
+    private let label = UILabel()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        clipsToBounds = false
+        contentView.backgroundColor = .clear
+        contentView.clipsToBounds = false
+
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(cardView)
+
+        label.text = "轻点右上角 + 扫码添加你的电脑"
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = GalleryPalette.inkSecondary
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(label)
+
+        NSLayoutConstraint.activate([
+            cardView.topAnchor.constraint(equalTo: contentView.topAnchor),
+            cardView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            cardView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            cardView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+
+            label.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 20),
+            label.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 18),
+            label.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -18),
+            label.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -20),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+private final class FleetDeviceCell: UICollectionViewCell {
+    private static let symbolConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+    private static let symbolCache: [MacFormFactor: UIImage] = {
+        var map: [MacFormFactor: UIImage] = [:]
+        for form in MacFormFactor.allCases {
+            if let img = UIImage(systemName: form.symbolName, withConfiguration: symbolConfig) {
+                map[form] = img
+            }
+        }
+        return map
+    }()
+    private static let dotShadowPath = UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: 8, height: 8)).cgPath
+
+    private let cardView = GalleryCardView(cornerRadius: GalleryMetrics.Radius.lg)
+    private let iconBadge = UIView()
+    private let iconView = UIImageView()
+    private let dotView = UIView()
+    private let nameLabel = UILabel()
+    private let metaLabel = UILabel()
+    private let progressView = UIProgressView(progressViewStyle: .bar)
+
+    private var currentDotColor: UIColor = GalleryPalette.amber
+    private var currentFormFactor: MacFormFactor?
+
+    static func preferredHeight(for traitCollection: UITraitCollection) -> CGFloat {
+        let titleHeight = UIFontMetrics(forTextStyle: .headline)
+            .scaledFont(for: .systemFont(ofSize: 15, weight: .semibold), maximumPointSize: 22, compatibleWith: traitCollection)
+            .lineHeight
+        let captionHeight = UIFontMetrics(forTextStyle: .caption1)
+            .scaledFont(for: .systemFont(ofSize: 12, weight: .medium), maximumPointSize: 18, compatibleWith: traitCollection)
+            .lineHeight
+        return ceil(
+            GalleryMetrics.Spacing.s4 * 2
+                + 36
+                + GalleryMetrics.Spacing.s3
+                + titleHeight
+                + GalleryMetrics.Spacing.s1
+                + captionHeight
+                + GalleryMetrics.Spacing.s3
+                + 4
+                + 2
+        )
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        clipsToBounds = false
+        contentView.backgroundColor = .clear
+        contentView.clipsToBounds = false
+
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(cardView)
+
+        iconBadge.layer.cornerRadius = GalleryMetrics.Radius.sm
+        iconBadge.layer.cornerCurve = .continuous
+        iconBadge.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(iconBadge)
+
+        iconView.contentMode = .scaleAspectFit
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconBadge.addSubview(iconView)
+
+        dotView.layer.cornerRadius = 4
+        dotView.layer.shadowOpacity = 0.50
+        dotView.layer.shadowRadius = 4
+        dotView.layer.shadowOffset = .zero
+        dotView.layer.shadowPath = Self.dotShadowPath
+        dotView.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(dotView)
+
+        nameLabel.font = GalleryTypography.cardTitle
+        nameLabel.adjustsFontForContentSizeCategory = true
+        nameLabel.textColor = GalleryPalette.inkPrimary
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(nameLabel)
+
+        metaLabel.font = GalleryTypography.caption
+        metaLabel.adjustsFontForContentSizeCategory = true
+        metaLabel.lineBreakMode = .byTruncatingTail
+        metaLabel.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(metaLabel)
+
+        progressView.trackTintColor = GalleryPalette.recessedTrack
+        progressView.layer.cornerRadius = 2
+        progressView.clipsToBounds = true
+        progressView.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(progressView)
+
+        NSLayoutConstraint.activate([
+            cardView.topAnchor.constraint(equalTo: contentView.topAnchor),
+            cardView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            cardView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            cardView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+
+            iconBadge.topAnchor.constraint(equalTo: cardView.topAnchor, constant: GalleryMetrics.Spacing.s4),
+            iconBadge.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
+            iconBadge.widthAnchor.constraint(equalToConstant: 36),
+            iconBadge.heightAnchor.constraint(equalToConstant: 36),
+
+            iconView.centerXAnchor.constraint(equalTo: iconBadge.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: iconBadge.centerYAnchor),
+
+            dotView.centerYAnchor.constraint(equalTo: iconBadge.centerYAnchor),
+            dotView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
+            dotView.widthAnchor.constraint(equalToConstant: 8),
+            dotView.heightAnchor.constraint(equalToConstant: 8),
+
+            nameLabel.topAnchor.constraint(equalTo: iconBadge.bottomAnchor, constant: GalleryMetrics.Spacing.s3),
+            nameLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
+            nameLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
+
+            metaLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: GalleryMetrics.Spacing.s1),
+            metaLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
+            metaLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
+
+            progressView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: GalleryMetrics.Spacing.s4),
+            progressView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -GalleryMetrics.Spacing.s4),
+            progressView.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -GalleryMetrics.Spacing.s4),
+            progressView.heightAnchor.constraint(equalToConstant: 4),
+        ])
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (cell: FleetDeviceCell, _) in
+            cell.dotView.layer.shadowColor = cell.currentDotColor.resolvedColor(with: cell.traitCollection).cgColor
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isHighlighted: Bool {
+        didSet {
+            guard oldValue != isHighlighted else { return }
+            if UIAccessibility.isReduceMotionEnabled {
+                UIView.animate(
+                    withDuration: isHighlighted ? 0.10 : 0.14,
+                    delay: 0,
+                    options: [.allowUserInteraction, .beginFromCurrentState]
+                ) {
+                    self.cardView.alpha = self.isHighlighted ? 0.82 : 1.0
+                }
+                return
+            }
+            if isHighlighted {
+                UIView.animate(withDuration: 0.11, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+                    self.cardView.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
+                }
+            } else {
+                UIView.animate(
+                    withDuration: 0.30,
+                    delay: 0,
+                    usingSpringWithDamping: 0.66,
+                    initialSpringVelocity: 0.58,
+                    options: [.allowUserInteraction, .beginFromCurrentState]
+                ) {
+                    self.cardView.transform = .identity
+                }
+            }
+        }
+    }
+
+    func configure(with viewModel: WorkbenchViewController.FleetTileViewModel) {
+        accessibilityIdentifier = viewModel.deviceId
+        cardView.isEmphasized = viewModel.isSelected
+
+        iconBadge.backgroundColor = viewModel.isSelected ? GalleryPalette.jadeMid : GalleryPalette.recessedTrack
+        if currentFormFactor != viewModel.formFactor {
+            currentFormFactor = viewModel.formFactor
+            iconView.image = Self.symbolCache[viewModel.formFactor]
+        }
+        iconView.tintColor = viewModel.isSelected ? .white : GalleryPalette.inkPrimary
+
+        let dotColor: UIColor = (viewModel.authorizationExpired || viewModel.sentryAlarming)
+            ? GalleryPalette.crimson
+            : (viewModel.isOnline ? GalleryPalette.jadeBright : GalleryPalette.amber)
+        currentDotColor = dotColor
+        dotView.backgroundColor = dotColor
+        dotView.layer.shadowColor = dotColor.resolvedColor(with: traitCollection).cgColor
+
+        if nameLabel.text != viewModel.displayName {
+            nameLabel.text = viewModel.displayName
+        }
+
+        let metaText: String
+        let metaColor: UIColor
+        if viewModel.authorizationExpired {
+            metaText = "需重新扫码配对"
+            metaColor = GalleryPalette.crimson
+        } else if viewModel.sentryAlarming {
+            metaText = "离席告警中"
+            metaColor = GalleryPalette.crimson
+        } else if viewModel.isOnline {
+            metaText = viewModel.sentryArmed
+                ? "\(viewModel.activeRoute.label) · 守护中"
+                : "\(viewModel.activeRoute.label) · \(viewModel.protectionMode.label)"
+            metaColor = GalleryPalette.inkSecondary
+        } else {
+            metaText = "电脑离线"
+            metaColor = GalleryPalette.amber
+        }
+        if metaLabel.text != metaText {
+            metaLabel.text = metaText
+        }
+        metaLabel.textColor = metaColor
+
+        if progressView.progress != viewModel.leaseProgress {
+            progressView.progress = viewModel.leaseProgress
+        }
+        progressView.progressTintColor = viewModel.isSelected ? GalleryPalette.jadeMid : GalleryPalette.jadeBright
+        progressView.alpha = viewModel.isActivelyHolding ? 1.0 : 0.45
     }
 }
 #endif
