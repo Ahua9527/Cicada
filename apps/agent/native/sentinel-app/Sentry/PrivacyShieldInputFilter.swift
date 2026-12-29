@@ -34,6 +34,8 @@ final class PrivacyShieldInputFilter {
     private var interruption: ((Interruption) -> Void)?
     private var localPointer: ((CGEventType, CGPoint) -> Void)?
     var onFirstRemoteInput: (() -> Void)?
+    /// 仅在长虹玻璃材质下转发 125-1000Hz `mouseMoved` 事件，避免白纱/雨窗无谓的跨线程和 Combine 派发。
+    var forwardMouseMoved: Bool = false
 
     deinit {
         if let tap { CFMachPortInvalidate(tap) }
@@ -119,6 +121,9 @@ final class PrivacyShieldInputFilter {
         }
         // 只把本机事件发生时的屏幕坐标交给幕帘，点击不再投递给桌面。
         if let tap, type == .mouseMoved || type == .leftMouseDown || type == .leftMouseDragged || type == .leftMouseUp {
+            if type == .mouseMoved && !forwardMouseMoved {
+                return nil
+            }
             let location = event.unflippedLocation
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.tap === tap else { return }

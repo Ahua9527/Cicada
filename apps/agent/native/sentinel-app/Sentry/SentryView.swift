@@ -16,13 +16,14 @@ struct SentryView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appeared = false
+    @State private var isRenderingPaused = false
 
     var body: some View {
         ZStack {
             if sentry.isAlrming {
                 ColorfulView(
                     color: .sunset,
-                    speed: .constant(reduceMotion ? 0 : 1),
+                    speed: .constant((reduceMotion || isRenderingPaused) ? 0 : 1),
                     noise: .constant(64)
                 )
                 .transition(.opacity)
@@ -79,6 +80,9 @@ struct SentryView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .opacity(appeared ? 1 : 0)
         .scaleEffect(reduceMotion ? 1 : (appeared ? 1 : 0.96))
+        .onDisplayOrWindowPauseChanged { paused in
+            isRenderingPaused = paused
+        }
         .onAppear {
             DispatchQueue.main.async {
                 withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.4)) {

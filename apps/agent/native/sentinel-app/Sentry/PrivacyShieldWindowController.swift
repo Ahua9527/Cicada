@@ -22,6 +22,7 @@ final class PrivacyShieldWindowController: NSObject {
     private weak var previousKeyWindow: NSWindow?
     private var authentication: LAContext?
     private var workspacePaused = false
+    private var themeSubscription: AnyCancellable?
 
     private override init() {
         super.init()
@@ -35,6 +36,7 @@ final class PrivacyShieldWindowController: NSObject {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             workspace.addObserver(self, selector: #selector(resumeWorkspace), name: name, object: nil)
         }
+        workspace.addObserver(self, selector: #selector(displayDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(displayDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(systemScreenDidLock), name: .init("com.apple.screenIsLocked"), object: nil
@@ -46,7 +48,19 @@ final class PrivacyShieldWindowController: NSObject {
 
     func bind(to model: PrivacyShieldModel) {
         weatherController?.stop()
+        themeSubscription = nil
         boundModel = model
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            MetalPrivacyShieldRenderer.warmUpAsync()
+            BiometrySupportCache.warmUpAsync()
+        }
+        inputFilter.forwardMouseMoved = model.activeTheme == .flutedGlass
+        themeSubscription = model.$activeTheme.sink { [weak self] theme in
+            guard let self else { return }
+            let wantsMouseMoved = theme == .flutedGlass
+            self.inputFilter.forwardMouseMoved = wantsMouseMoved
+            self.windows.values.forEach { $0.setMouseMovedNeeded(wantsMouseMoved) }
+        }
         let controller = ShieldWeatherController(model: model)
         weatherController = controller
         controller.beginIfAlreadyAuthorized()
@@ -103,6 +117,7 @@ final class PrivacyShieldWindowController: NSObject {
                 window.installContent(for: model, isPrimary: index == 0)
                 windows[id] = window
             }
+            window.setMouseMovedNeeded(model.activeTheme == .flutedGlass)
             window.applyInputMode(model.inputMode, filterActive: inputFilter.isActive)
             window.orderFrontRegardless()
         }
@@ -128,7 +143,13 @@ final class PrivacyShieldWindowController: NSObject {
         checkSession()
     }
 
+    @objc private func displayDidSleep() {
+        resetLocalPointer()
+    }
+
     @objc private func displayDidWake() {
+        BiometrySupportCache.invalidate()
+        BiometrySupportCache.warmUpAsync()
         checkSession()
         // 亮屏后恢复原本等待指纹的窗口。远程键鼠已接管时不抢回焦点。
         if let primaryWindow, primaryWindow.acceptsTouchIDFocus, !primaryWindow.isKeyWindow {
@@ -196,6 +217,7 @@ final class PrivacyShieldWindowController: NSObject {
 
     private func enableRemoteInput() {
         guard let model = boundModel, model.isEngaged else { return }
+        inputFilter.forwardMouseMoved = model.activeTheme == .flutedGlass
         guard inputFilter.start(onLocalPointer: { [weak self] type, location in
             self?.moveLocalPointer(type, location: location)
         }, onInterruption: { [weak self, weak model] reason in
@@ -227,6 +249,7 @@ final class PrivacyShieldWindowController: NSObject {
     // 系统仍会移动指针。用同一事件的绝对坐标定位手势，避免累计鼠标位移造成偏移。
     private func moveLocalPointer(_ type: CGEventType, location: CGPoint) {
         guard boundModel?.inputMode == .remote else { return }
+        if type == .mouseMoved && boundModel?.activeTheme != .flutedGlass { return }
         guard let window = windows.values.first(where: { NSMouseInRect(location, $0.frame, false) }) else {
             resetLocalPointer()
             return
@@ -264,8 +287,22 @@ final class PrivacyShieldWindowController: NSObject {
     // 有输入过滤权限时幕帘仍需穿透远程点击。只让主屏临时成为键盘焦点，
     // 使系统内嵌指纹控件可见，不切走输入过滤器，也不禁止切换应用。
     private func focusForTouchID() {
-        guard boundModel?.inputMode == .remote, let primaryWindow,
-              LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else { return }
+        guard boundModel?.inputMode == .remote, let primaryWindow else { return }
+        if let cached = BiometrySupportCache.cachedValue {
+            guard cached else { return }
+            activateTouchIDFocus(on: primaryWindow)
+            return
+        }
+        Task { @MainActor [weak self, weak primaryWindow] in
+            let supported = await BiometrySupportCache.refreshIfNeeded()
+            guard supported, let self, let primaryWindow,
+                  self.boundModel?.inputMode == .remote,
+                  self.primaryWindow === primaryWindow else { return }
+            self.activateTouchIDFocus(on: primaryWindow)
+        }
+    }
+
+    private func activateTouchIDFocus(on primaryWindow: PrivacyShieldOverlayWindow) {
         primaryWindow.acceptsTouchIDFocus = true
         inputFilter.onFirstRemoteInput = { [weak self] in self?.releaseTouchIDFocus() }
         activatePrimaryWindow()
@@ -413,6 +450,8 @@ final class PrivacyShieldOverlayWindow: NSPanel {
     private(set) var isPrimary = false
     let pointer = PassthroughSubject<ShieldPointerEvent, Never>()
     var acceptsTouchIDFocus = false
+    private var needsMouseMoved = false
+    private var currentInputMode: PrivacyShieldInputMode = .inactive
     override var canBecomeKey: Bool { !ignoresMouseEvents || (isPrimary && acceptsTouchIDFocus) }
 
     init() {
@@ -462,14 +501,20 @@ final class PrivacyShieldOverlayWindow: NSPanel {
         super.sendEvent(event)
     }
 
+    func setMouseMovedNeeded(_ needed: Bool) {
+        needsMouseMoved = needed
+        acceptsMouseMovedEvents = currentInputMode == .localInteractive && needed
+    }
+
     func applyInputMode(_ mode: PrivacyShieldInputMode, filterActive: Bool = false) {
+        currentInputMode = mode
         let remote = mode == .remote && filterActive
         if !remote { acceptsTouchIDFocus = false }
         let interactive = mode == .localInteractive || remote
         // 本机的透视区域仍保留一层极淡的底色，避免窗口服务器将点击送给桌面。
         backgroundColor = interactive ? Self.backdrop.withAlphaComponent(0.04) : Self.backdrop
         isOpaque = !interactive
-        acceptsMouseMovedEvents = mode == .localInteractive
+        acceptsMouseMovedEvents = mode == .localInteractive && needsMouseMoved
         // .none 的效果取决于系统及远端采集方式，不能作为访问控制。
         sharingType = remote || mode == .inactive ? .none : .readOnly
         ignoresMouseEvents = remote
