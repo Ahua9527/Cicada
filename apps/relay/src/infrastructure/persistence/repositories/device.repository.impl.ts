@@ -15,6 +15,8 @@ import type { DeviceId } from '@cicada/shared/types/common.types';
 import type { DeviceType, DeviceStatus } from '@cicada/shared/types/device.types';
 import type { DurableObjectStorage } from '@cloudflare/workers-types';
 
+const SUPPORTED_CAPABILITIES = new Set<string>(Object.values(DeviceCapability));
+
 export class DeviceRepositoryImpl implements DeviceRepository {
   constructor(private readonly storage: DurableObjectStorage) {}
 
@@ -69,10 +71,10 @@ export class DeviceRepositoryImpl implements DeviceRepository {
       const devices: Device[] = [];
 
       for (const [, deviceData] of allDevices) {
-        const device = this.toEntity(deviceData);
-        if (device.isConnected) {
-          devices.push(device);
+        if (deviceData?.connectionStatus !== DeviceConnectionStatus.CONNECTED) {
+          continue;
         }
+        devices.push(this.toEntity(deviceData));
       }
 
       return { success: true, data: devices };
@@ -126,8 +128,7 @@ export class DeviceRepositoryImpl implements DeviceRepository {
   }
 
   private parseCapabilities(values: string[]): DeviceCapability[] {
-    const supported = new Set<string>(Object.values(DeviceCapability));
-    if (!values.every(value => supported.has(value))) {
+    if (!values.every(value => SUPPORTED_CAPABILITIES.has(value))) {
       throw new DeviceRepositoryError('Persisted device has invalid capabilities');
     }
     return values as DeviceCapability[];

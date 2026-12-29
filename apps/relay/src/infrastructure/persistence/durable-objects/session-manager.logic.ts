@@ -97,14 +97,14 @@ export function extractCapabilityToken(request: Request): string | undefined {
 
 export function parseControlCommandPayload(
   payload: Record<string, unknown>,
-  fallbackRequestId: string
+  fallbackRequestId: string | (() => string)
 ): ControlCommandPayload {
   const deviceId = typeof payload.device_id === 'string' ? payload.device_id.trim() : '';
   const command = typeof payload.command === 'string' ? payload.command.trim() : '';
+  const trimmedRequestId = typeof payload.request_id === 'string' ? payload.request_id.trim() : '';
   const requestId =
-    typeof payload.request_id === 'string' && payload.request_id.trim()
-      ? payload.request_id.trim()
-      : fallbackRequestId;
+    trimmedRequestId ||
+    (typeof fallbackRequestId === 'function' ? fallbackRequestId() : fallbackRequestId);
   const deadline =
     typeof payload.deadline === 'number' && Number.isFinite(payload.deadline)
       ? payload.deadline
