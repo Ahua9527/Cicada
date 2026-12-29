@@ -210,6 +210,6 @@ bun run release:apple --publish dist/Cicada.dmg dist/Cicada.ipa changelog.md
 
 ## Credits & License
 
-- Away Sentry monitoring & SkyLight lock-screen overlay adapted from **[Ahua9527/Sentry](https://github.com/Ahua9527/Sentry)** (MIT; provenance tracked in [`apps/agent/native/sentinel-app/ThirdParty/Sentry/VENDOR.md`](apps/agent/native/sentinel-app/ThirdParty/Sentry/VENDOR.md) and verified by `bun run vendor:audit`).
+- Away Sentry monitoring & SkyLight lock-screen overlay adapted from **[Lakr233/Sentry](https://github.com/Lakr233/Sentry)** (MIT; provenance tracked in [`apps/agent/native/sentinel-app/ThirdParty/Sentry/VENDOR.md`](apps/agent/native/sentinel-app/ThirdParty/Sentry/VENDOR.md) and verified by `bun run vendor:audit`).
 - Clamshell `SleepDisabled` lease model in `cicada-sleephold` adapted from **[Lakr233/SleepHoldService](https://github.com/Lakr233/SleepHoldService)** (MIT; attribution preserved in [`apps/agent/swift/ThirdParty/SleepHoldService-NOTICE.md`](apps/agent/swift/ThirdParty/SleepHoldService-NOTICE.md)).
 - Released under the **[MIT License](./LICENSE)**.

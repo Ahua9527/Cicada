@@ -210,6 +210,6 @@ bun run release:apple --publish dist/Cicada.dmg dist/Cicada.ipa changelog.md
 
 ## 致谢与开源协议
 
-- 离席守护监测与 SkyLight 锁屏浮层基线源自 **[Ahua9527/Sentry](https://github.com/Ahua9527/Sentry)**（MIT，代码溯源记录于 [`apps/agent/native/sentinel-app/ThirdParty/Sentry/VENDOR.md`](apps/agent/native/sentinel-app/ThirdParty/Sentry/VENDOR.md)，可通过 `bun run vendor:audit` 审计）。
+- 离席守护监测与 SkyLight 锁屏浮层源自 **[Lakr233/Sentry](https://github.com/Lakr233/Sentry)**（MIT，代码溯源记录于 [`apps/agent/native/sentinel-app/ThirdParty/Sentry/VENDOR.md`](apps/agent/native/sentinel-app/ThirdParty/Sentry/VENDOR.md)，可通过 `bun run vendor:audit` 审计）。
 - `cicada-sleephold` 合盖防休眠 `SleepDisabled` 租约设计参考 **[Lakr233/SleepHoldService](https://github.com/Lakr233/SleepHoldService)**（MIT，许可声明保留于 [`apps/agent/swift/ThirdParty/SleepHoldService-NOTICE.md`](apps/agent/swift/ThirdParty/SleepHoldService-NOTICE.md)）。
 - 本项目基于 **[MIT 协议](./LICENSE)** 开源。

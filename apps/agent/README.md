@@ -14,7 +14,7 @@ Bundled helper binaries (`cicada`, `cicada-agent`, `cicada-sleephold`) are embed
 
 ## Upstream Provenance & Validation
 
-The Sentry source baseline is `Ahua9527/Sentry` at `7961a0365f39d1e72ba4e587c79f6ef147fd613e`; local Cicada adaptations are recorded in `native/sentinel-app/ThirdParty/Sentry/VENDOR.md`. The quarterly update workflow is documented in `../../docs/maintenance/dependency-and-vendor-updates.md`.
+The Sentry source baseline originates from `Lakr233/Sentry` (pinned mirror commit `7961a0365f39d1e72ba4e587c79f6ef147fd613e`); local Cicada adaptations are recorded in `native/sentinel-app/ThirdParty/Sentry/VENDOR.md`. The quarterly update workflow is documented in `../../docs/maintenance/dependency-and-vendor-updates.md`.
 
 From the repository root:
 
