@@ -273,7 +273,7 @@ public final class DeviceDetailViewController: UIViewController {
                 "lock",
                 domain: "protection",
                 isHighRisk: true,
-                onSuccess: { [weak self] in
+                onSuccess: { [weak self] _ in
                     guard let self else { return }
                     self.client.directory.update(deviceId: self.deviceId) { $0.protectionMode = .systemLock }
                 },
@@ -297,8 +297,7 @@ public final class DeviceDetailViewController: UIViewController {
     }
 
     private func makeToggleRow(title titleLbl: UILabel, subtitle subLbl: UILabel, control: CicadaFluidToggleView) -> UIView {
-        let card = UIView()
-        GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.lg)
+        let card = GalleryCardView(cornerRadius: GalleryMetrics.Radius.lg)
 
         titleLbl.font = GalleryTypography.cardTitle
         titleLbl.textColor = GalleryPalette.inkPrimary
@@ -341,10 +340,11 @@ public final class DeviceDetailViewController: UIViewController {
         config.baseBackgroundColor = GalleryPalette.elevatedCard
         config.baseForegroundColor = GalleryPalette.inkPrimary
 
-        let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
+        let button = ShadowPathButton(configuration: config, primaryAction: UIAction { [weak self] _ in
             self?.haptic.impactOccurred()
             action()
         })
+        button.shadowCornerRadius = GalleryMetrics.Radius.md
         button.heightAnchor.constraint(equalToConstant: 52).isActive = true
         GalleryStyle.applyCardElevation(button, cornerRadius: GalleryMetrics.Radius.md)
         GalleryStyle.attachTactileFeedback(to: button, pressedScale: 0.96)
@@ -394,12 +394,28 @@ public final class DeviceDetailViewController: UIViewController {
             self.client.directory.update(deviceId: self.deviceId) { $0.sentryAlarming = false }
             self.unlockAlarmButton.isHidden = true
             self.isShowingAlarmBanner = false
-            self.triggerCommand("sentry_unlock", domain: "sentry", isHighRisk: true, rollback: { [weak self] in
-                guard let self else { return }
-                self.client.directory.update(deviceId: self.deviceId) { $0.sentryAlarming = previousAlarming }
-                self.unlockAlarmButton.isHidden = !previousAlarming
-                self.syncState()
-            })
+            self.triggerCommand(
+                "sentry_unlock",
+                domain: "sentry",
+                isHighRisk: true,
+                onSuccess: { [weak self] response in
+                    guard let self else { return }
+                    self.client.directory.update(deviceId: self.deviceId) { record in
+                        record.sentryAlarming = false
+                        if response.data == nil {
+                            record.sentryArmed = false
+                        } else {
+                            response.applySentinelStateIfPresent(to: &record)
+                        }
+                    }
+                },
+                rollback: { [weak self] in
+                    guard let self else { return }
+                    self.client.directory.update(deviceId: self.deviceId) { $0.sentryAlarming = previousAlarming }
+                    self.unlockAlarmButton.isHidden = !previousAlarming
+                    self.syncState()
+                }
+            )
         })
         present(alert, animated: true)
     }
@@ -467,11 +483,14 @@ public final class DeviceDetailViewController: UIViewController {
         // 手机的锁屏状态可能已经过期。由 Mac 确认锁屏后再启动守护。
         Task { [weak self] in
             guard let self else { return }
+            var shouldSyncStatus = false
             defer {
                 isSentryTransitionInFlight = false
                 sentrySwitch.isUserInteractionEnabled = true
                 syncState()
-                syncLiveStatusSilently()
+                if shouldSyncStatus {
+                    syncLiveStatusSilently()
+                }
             }
             let lock = await client.execute(
                 ControlCommandRequest(deviceId: deviceId, command: "lock"),
@@ -483,6 +502,7 @@ public final class DeviceDetailViewController: UIViewController {
                 return
             case let .success(output):
                 guard output.response.ok else {
+                    shouldSyncStatus = true
                     showBanner(output.response.error ?? output.response.message ?? "锁屏未成功", isError: true)
                     return
                 }
@@ -493,8 +513,10 @@ public final class DeviceDetailViewController: UIViewController {
             switch arm {
             case let .success(output) where output.response.ok:
                 client.directory.update(deviceId: deviceId) { $0.sentryArmed = true }
+                shouldSyncStatus = output.response.requiresFollowUpStatusSync(for: "sentry_start")
                 showBanner("已锁屏并开启离席守护", isError: false)
             case let .success(output):
+                shouldSyncStatus = true
                 let reason = output.response.error ?? output.response.message ?? "开启离席守护失败"
                 showBanner("屏幕已锁定，\(reason)", isError: true)
             case let .failure(error):
@@ -564,7 +586,7 @@ public final class DeviceDetailViewController: UIViewController {
         params: [String: String] = [:],
         domain: String = "default",
         isHighRisk: Bool = false,
-        onSuccess: (() -> Void)? = nil,
+        onSuccess: ((ControlCommandResponse) -> Void)? = nil,
         onComplete: (() -> Void)? = nil,
         rollback: (() -> Void)? = nil
     ) {
@@ -578,14 +600,18 @@ public final class DeviceDetailViewController: UIViewController {
             await MainActor.run {
                 onComplete?()
                 guard self.domainEpochs[domain] == nextEpoch else { return }
+                var shouldSyncStatus = false
                 defer {
                     self.syncState()
-                    self.syncLiveStatusSilently()
+                    if shouldSyncStatus {
+                        self.syncLiveStatusSilently()
+                    }
                 }
                 switch result {
                 case let .success(output):
                     if output.response.ok {
-                        onSuccess?()
+                        onSuccess?(output.response)
+                        shouldSyncStatus = output.response.requiresFollowUpStatusSync(for: command)
                         let device = self.client.directory.device(for: self.deviceId)
                         if let warning = output.response.lidGuardWarning(for: device) {
                             self.showBanner(warning, isError: true)
@@ -597,10 +623,12 @@ public final class DeviceDetailViewController: UIViewController {
                         }
                     } else {
                         rollback?()
+                        shouldSyncStatus = true
                         self.showBanner(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
                     }
                 case let .failure(error):
                     rollback?()
+                    shouldSyncStatus = false
                     self.showBanner(error.localizedChineseDescription, isError: true)
                 }
             }
@@ -628,7 +656,7 @@ public final class PairingRadarSheetViewController: UIViewController {
     private var didFireDismissCallback = false
 
     private var selectedDiscoveredDevice: BonjourDiscoveredDevice?
-    private let otpCard = UIView()
+    private let otpCard = GalleryCardView(cornerRadius: GalleryMetrics.Radius.lg, emphasized: true)
     private let otpTargetLabel = UILabel()
     private let otpField = UITextField()
     private let advancedContainer = UIStackView()
@@ -783,9 +811,10 @@ public final class PairingRadarSheetViewController: UIViewController {
         btnConfig.background.cornerRadius = GalleryMetrics.Radius.md
         btnConfig.baseBackgroundColor = GalleryPalette.elevatedCard
         btnConfig.baseForegroundColor = GalleryPalette.inkPrimary
-        let pairBtn = UIButton(configuration: btnConfig, primaryAction: UIAction { [weak self] _ in
+        let pairBtn = ShadowPathButton(configuration: btnConfig, primaryAction: UIAction { [weak self] _ in
             self?.submitPairingURI()
         })
+        pairBtn.shadowCornerRadius = GalleryMetrics.Radius.md
         uriSubmitButton = pairBtn
         pairBtn.heightAnchor.constraint(equalToConstant: 46).isActive = true
         GalleryStyle.applyCardElevation(pairBtn, cornerRadius: GalleryMetrics.Radius.md)
@@ -867,8 +896,6 @@ public final class PairingRadarSheetViewController: UIViewController {
     }
 
     private func buildOTPCard() {
-        GalleryStyle.applyCardElevation(otpCard, cornerRadius: GalleryMetrics.Radius.lg, emphasized: true)
-
         otpTargetLabel.font = GalleryTypography.bodyStrong
         otpTargetLabel.textColor = GalleryPalette.inkPrimary
         otpTargetLabel.numberOfLines = 0
@@ -921,8 +948,7 @@ public final class PairingRadarSheetViewController: UIViewController {
         discoveredStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let discovered = pairingManager.discoveredDevices
         if discovered.isEmpty {
-            let card = UIView()
-            GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.md)
+            let card = GalleryCardView(cornerRadius: GalleryMetrics.Radius.md)
             let vbox = UIStackView()
             vbox.axis = .vertical
             vbox.spacing = 10
@@ -1014,9 +1040,8 @@ public final class PairingRadarSheetViewController: UIViewController {
         discoveredStack.addArrangedSubview(sectionTitle)
 
         for item in discovered {
-            let card = UIControl()
             let isSelected = selectedDiscoveredDevice?.deviceId == item.deviceId
-            GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.md, emphasized: isSelected)
+            let card = GalleryCardControl(cornerRadius: GalleryMetrics.Radius.md, emphasized: isSelected)
 
             let nameLbl = UILabel()
             nameLbl.text = item.displayName
@@ -1251,8 +1276,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         stack.addArrangedSubview(probeStatusLabel)
 
         if let active = client.directory.activeDevice, !active.relayManagedByMac {
-            let relayCard = UIView()
-            GalleryStyle.applyCardElevation(relayCard, cornerRadius: GalleryMetrics.Radius.lg)
+            let relayCard = GalleryCardView(cornerRadius: GalleryMetrics.Radius.lg)
 
             let titleLbl = UILabel()
             titleLbl.text = "远程地址"
@@ -1427,8 +1451,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         )
 
         for ch in channels {
-            let card = UIView()
-            GalleryStyle.applyCardElevation(card, cornerRadius: GalleryMetrics.Radius.md, emphasized: ch.active)
+            let card = GalleryCardView(cornerRadius: GalleryMetrics.Radius.md, emphasized: ch.active)
 
             let titleLbl = UILabel()
             titleLbl.text = ch.title

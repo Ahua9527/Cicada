@@ -2,8 +2,13 @@
  * CORS中间件
  */
 
-import type { Middleware, MiddlewareResult } from './types';
-import { extractResponse, isControlResult, isWebSocketUpgradeResponse } from './types';
+import type { Middleware, PendingResponseHeader } from './types';
+import {
+  applyPendingHeadersToResponse,
+  extractResponse,
+  isWebSocketUpgradeResponse,
+  replaceMiddlewareResponse,
+} from './types';
 
 export interface CorsOptions {
   allowedOrigins?: string[];
@@ -16,6 +21,9 @@ export interface CorsOptions {
 
 /**
  * CORS中间件
+ *
+ * M12: allowedOrigins 为空时默认拒绝（不返回 CORS 头），只有显式配置
+ * allowedOrigins（含 '*'）才放行。这是更安全的默认值。
  */
 export function corsMiddleware(options: CorsOptions = {}): Middleware {
   const {
@@ -26,6 +34,44 @@ export function corsMiddleware(options: CorsOptions = {}): Middleware {
     maxAge = 86400,
     enabled = true,
   } = options;
+
+  const hasAllowedOrigins = allowedOrigins.length > 0;
+  const allowsWildcard = hasAllowedOrigins && allowedOrigins.includes('*');
+  const allowedOriginSet =
+    hasAllowedOrigins && !allowsWildcard ? new Set(allowedOrigins) : null;
+  const methodsHeader = allowedMethods.join(', ');
+  const headersHeader = allowedHeaders.join(', ');
+  const exposedHeadersHeader = exposedHeaders.length > 0 ? exposedHeaders.join(', ') : null;
+  const maxAgeHeader = maxAge.toString();
+
+  const resolveAllowOrigin = (origin: string): string | null => {
+    if (!hasAllowedOrigins) {
+      return null;
+    }
+    if (allowsWildcard) {
+      return '*';
+    }
+    if (origin !== '' && allowedOriginSet !== null && allowedOriginSet.has(origin)) {
+      return origin;
+    }
+    return null;
+  };
+
+  const pushCorsHeaders = (
+    target: PendingResponseHeader[],
+    allowOrigin: string
+  ): void => {
+    target.push({ name: 'Access-Control-Allow-Origin', value: allowOrigin });
+    if (!allowsWildcard) {
+      target.push({ name: 'Vary', value: 'Origin' });
+    }
+    target.push({ name: 'Access-Control-Allow-Methods', value: methodsHeader });
+    target.push({ name: 'Access-Control-Allow-Headers', value: headersHeader });
+    if (exposedHeadersHeader !== null) {
+      target.push({ name: 'Access-Control-Expose-Headers', value: exposedHeadersHeader });
+    }
+    target.push({ name: 'Access-Control-Max-Age', value: maxAgeHeader });
+  };
 
   return async (context, next) => {
     if (!enabled) {
@@ -38,14 +84,20 @@ export function corsMiddleware(options: CorsOptions = {}): Middleware {
     // - 其余带 Origin 的浏览器 CORS 预检直接返回 200 + CORS 头。
     const requestOrigin = context.request.headers.get('Origin') ?? '';
     if (context.method === 'OPTIONS' && requestOrigin !== '' && context.url.pathname !== '/mcp') {
-      const corsHeaders = getCorsHeaders(
-        requestOrigin,
-        allowedOrigins,
-        allowedMethods,
-        allowedHeaders,
-        exposedHeaders,
-        maxAge
-      );
+      const allowOrigin = resolveAllowOrigin(requestOrigin);
+      const corsHeaders: Record<string, string> = {};
+      if (allowOrigin !== null) {
+        corsHeaders['Access-Control-Allow-Origin'] = allowOrigin;
+        if (!allowsWildcard) {
+          corsHeaders['Vary'] = 'Origin';
+        }
+        corsHeaders['Access-Control-Allow-Methods'] = methodsHeader;
+        corsHeaders['Access-Control-Allow-Headers'] = headersHeader;
+        if (exposedHeadersHeader !== null) {
+          corsHeaders['Access-Control-Expose-Headers'] = exposedHeadersHeader;
+        }
+        corsHeaders['Access-Control-Max-Age'] = maxAgeHeader;
+      }
       return new Response(null, {
         status: 200,
         headers: corsHeaders,
@@ -64,75 +116,19 @@ export function corsMiddleware(options: CorsOptions = {}): Middleware {
       return result;
     }
 
-    const corsHeaders = getCorsHeaders(
-      context.request.headers.get('Origin') ?? '',
-      allowedOrigins,
-      allowedMethods,
-      allowedHeaders,
-      exposedHeaders,
-      maxAge
-    );
+    const allowOrigin = resolveAllowOrigin(requestOrigin);
+    if (allowOrigin === null) {
+      return result;
+    }
 
-    return addCorsHeaders(result, response, corsHeaders);
+    if (context.pendingResponseHeaders) {
+      pushCorsHeaders(context.pendingResponseHeaders, allowOrigin);
+      return result;
+    }
+
+    const pending: PendingResponseHeader[] = [];
+    pushCorsHeaders(pending, allowOrigin);
+    const decorated = applyPendingHeadersToResponse(response, pending);
+    return replaceMiddlewareResponse(result, decorated);
   };
-}
-
-/**
- * 获取CORS响应头
- *
- * M12: allowedOrigins 为空时默认拒绝（不返回 CORS 头），只有显式配置
- * allowedOrigins（含 '*'）才放行。这是更安全的默认值。
- */
-function getCorsHeaders(
-  origin: string,
-  allowedOrigins: string[],
-  allowedMethods: string[],
-  allowedHeaders: string[],
-  exposedHeaders: string[],
-  maxAge: number
-): Record<string, string> {
-  const headers: Record<string, string> = {};
-
-  if (allowedOrigins.length === 0) {
-    return headers;
-  }
-
-  // 检查是否允许该源
-  const allowsWildcard = allowedOrigins.includes('*');
-  if (allowsWildcard || (origin !== '' && allowedOrigins.includes(origin))) {
-    headers['Access-Control-Allow-Origin'] = allowsWildcard ? '*' : origin;
-    if (!allowsWildcard) {
-      headers['Vary'] = 'Origin';
-    }
-    headers['Access-Control-Allow-Methods'] = allowedMethods.join(', ');
-    headers['Access-Control-Allow-Headers'] = allowedHeaders.join(', ');
-    if (exposedHeaders.length > 0) {
-      headers['Access-Control-Expose-Headers'] = exposedHeaders.join(', ');
-    }
-    headers['Access-Control-Max-Age'] = maxAge.toString();
-  }
-
-  return headers;
-}
-
-/**
- * 添加CORS头到响应。路由返回的是 { continue: false, response } 包装，
- * 不是裸 Response，两种形式都要加头并保持原来的形式返回。
- */
-function addCorsHeaders(
-  result: MiddlewareResult,
-  response: Response,
-  headers: Record<string, string>
-): MiddlewareResult {
-  const newHeaders = new Headers(response.headers);
-  Object.entries(headers).forEach(([key, value]) => {
-    newHeaders.set(key, value);
-  });
-
-  const decorated = new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: newHeaders,
-  });
-  return isControlResult(result) ? { ...result, response: decorated } : decorated;
 }

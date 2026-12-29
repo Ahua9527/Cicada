@@ -1,12 +1,12 @@
 # Cicada Daemon（Swift）
 
-`cicada-agent` 是 Cicada 的 Swift 常驻进程，负责：
+`CicadaDaemonRuntime`（桌面端由 `Cicada.app` 进程内自动托管，纯命令行环境也可由独立二进制 `cicada-agent` 运行）负责：
 
 1. 与 CicadaRelay 建立 agent WebSocket 长连接
 2. 发布客户端能力授权（client capability grants）
 3. 接收 `control_command`（Relay）和局域网 `/v1/local/command` 请求并在本机执行
-4. 通过 UDS 将结果发送到 Sentinel 内置 notifier socket
-5. 可选安装 root `cicada-sleephold` helper，用于合盖防睡眠
+4. 通过 UDS 将结果发送到 `Cicada.app` 内置 notifier / sentinel socket
+5. 可选配合 root `cicada-sleephold` helper 实现笔记本合盖防睡眠
 
 ## 配置文件
 
@@ -164,7 +164,11 @@ Body:
 
 读取响应里的 `ok`、`success`、`message` 和可选 `data`。
 
-## LaunchAgent
+## 运行形态（进程内托管与可选独立 LaunchAgent）
+
+日常桌面使用无需单独注册 LaunchAgent：打开 `/Applications/Cicada.app` 即会在主程序进程内自动启动控制运行时（若检测到旧版遗留的 `SMAppService.agent` 或 `~/Library/LaunchAgents/com.cicada.agent.plist`，首次启动时会自动卸载并接管锁）。
+
+仅在无 GUI 的受管/纯 CLI 场景下，可通过 `cicada advanced daemon install` 使用传统用户级 LaunchAgent：
 
 1. Label: `com.cicada.agent`
 2. plist: `~/Library/LaunchAgents/com.cicada.agent.plist`

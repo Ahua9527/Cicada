@@ -34,6 +34,9 @@ import {
   controlFailureStatus,
 } from './session-manager.logic';
 
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
 type DeviceRegistryRecord = {
   deviceId: string;
   displayName?: string;
@@ -89,18 +92,26 @@ export interface SessionManagerOptions {
   cleanupInterval?: number;
   agentAbsenceGraceMs?: number;
   controlCommandTimeoutMs?: number;
+  maxUsedRegistrationNonces?: number;
+  noncePruneIntervalMs?: number;
 }
 
 export class SessionManagerDO {
   private sessionInfo: Map<string, SessionInfo> = new Map();
   private registryDevices: Map<string, DeviceRegistryRecord> = new Map();
+  private tokenHashToDeviceIds: Map<string, Set<string>> = new Map();
+  private deviceGrantIndexes: Map<string, Map<string, ClientGrantRecord[]>> = new Map();
+  private activeDeviceCount = 0;
   private enrollmentCodes: EnrollmentCodeRecord[] = [];
+  private enrollmentCodesLoaded = false;
+  private enrollmentCodesLoadPromise: Promise<void> | null = null;
   private relaySockets: Map<'agent', WebSocket> = new Map();
   private relayRoomInfo: RelayRoomInfo | null = null;
   private agentAbsenceTimer: Timer | null = null;
   private agentAbsentSince: number | null = null;
   private pendingControlCommands: Map<string, PendingControlCommand> = new Map();
   private usedRegistrationNonces: Map<string, number> = new Map();
+  private lastNoncePruneAt = 0;
   private options: Required<SessionManagerOptions>;
   private cleanupTimer: Timer | null = null;
   private saveInFlight = false;
@@ -121,6 +132,10 @@ export class SessionManagerDO {
       agentAbsenceGraceMs: options.agentAbsenceGraceMs ?? SESSION_CONSTANTS.AGENT_ABSENCE_GRACE_MS,
       controlCommandTimeoutMs:
         options.controlCommandTimeoutMs ?? SESSION_CONSTANTS.CONTROL_COMMAND_TIMEOUT_MS,
+      maxUsedRegistrationNonces:
+        options.maxUsedRegistrationNonces ?? SESSION_CONSTANTS.MAX_USED_REGISTRATION_NONCES,
+      noncePruneIntervalMs:
+        options.noncePruneIntervalMs ?? SESSION_CONSTANTS.NONCE_PRUNE_INTERVAL_MS,
     };
 
     const hibernatableState = this.state as DurableObjectState & {
@@ -152,6 +167,93 @@ export class SessionManagerDO {
     return typeof this.state.id.name === 'string' && isValidDeviceId(this.state.id.name);
   }
 
+  private isRegistryInstance(): boolean {
+    return this.state.id.name === SESSION_CONSTANTS.REGISTRY_DO_NAME;
+  }
+
+  private registryDeviceStorageKey(deviceId: string): string {
+    return `${SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY_PREFIX}${deviceId}`;
+  }
+
+  private removeDeviceFromGrantIndexes(deviceId: string): void {
+    const perDeviceIndex = this.deviceGrantIndexes.get(deviceId);
+    if (!perDeviceIndex) {
+      return;
+    }
+    for (const tokenHash of perDeviceIndex.keys()) {
+      const devices = this.tokenHashToDeviceIds.get(tokenHash);
+      if (devices) {
+        devices.delete(deviceId);
+        if (devices.size === 0) {
+          this.tokenHashToDeviceIds.delete(tokenHash);
+        }
+      }
+    }
+    this.deviceGrantIndexes.delete(deviceId);
+  }
+
+  private addDeviceToGrantIndexes(
+    deviceId: string,
+    grants: ClientGrantRecord[] | undefined
+  ): void {
+    if (!grants || grants.length === 0) {
+      return;
+    }
+    const perDeviceIndex = new Map<string, ClientGrantRecord[]>();
+    for (const grant of grants) {
+      const tokenHash = grant.tokenHash;
+      if (!tokenHash) {
+        continue;
+      }
+      let bucket = perDeviceIndex.get(tokenHash);
+      if (!bucket) {
+        bucket = [];
+        perDeviceIndex.set(tokenHash, bucket);
+      }
+      bucket.push(grant);
+
+      let deviceSet = this.tokenHashToDeviceIds.get(tokenHash);
+      if (!deviceSet) {
+        deviceSet = new Set<string>();
+        this.tokenHashToDeviceIds.set(tokenHash, deviceSet);
+      }
+      deviceSet.add(deviceId);
+    }
+    if (perDeviceIndex.size > 0) {
+      this.deviceGrantIndexes.set(deviceId, perDeviceIndex);
+    }
+  }
+
+  private setRegistryDeviceRecord(record: DeviceRegistryRecord): void {
+    const deviceId = record.deviceId;
+    const previous = this.registryDevices.get(deviceId);
+    if (previous?.connected && !record.connected) {
+      this.activeDeviceCount = Math.max(0, this.activeDeviceCount - 1);
+    } else if (!previous?.connected && record.connected) {
+      this.activeDeviceCount += 1;
+    }
+
+    if (!previous || previous.clientGrants !== record.clientGrants) {
+      this.removeDeviceFromGrantIndexes(deviceId);
+      this.addDeviceToGrantIndexes(deviceId, record.clientGrants);
+    }
+
+    this.registryDevices.set(deviceId, record);
+  }
+
+  private deleteRegistryDeviceRecord(deviceId: string): boolean {
+    const previous = this.registryDevices.get(deviceId);
+    if (!previous) {
+      return false;
+    }
+    if (previous.connected) {
+      this.activeDeviceCount = Math.max(0, this.activeDeviceCount - 1);
+    }
+    this.removeDeviceFromGrantIndexes(deviceId);
+    this.registryDevices.delete(deviceId);
+    return true;
+  }
+
   private async ensureRegistryLoaded(): Promise<void> {
     if (this.registryLoaded) {
       return;
@@ -160,26 +262,71 @@ export class SessionManagerDO {
       return this.registryLoadPromise;
     }
     const loadTask = (async () => {
-      const registryData = await this.state.storage.get<DeviceRegistryRecord[]>(
-        SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY
-      );
-      if (registryData) {
-        registryData.forEach(record => {
+      const prefix = SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY_PREFIX;
+      const [shardedEntries, legacyData] = await Promise.all([
+        typeof this.state.storage.list === 'function'
+          ? this.state.storage.list<DeviceRegistryRecord>({ prefix })
+          : Promise.resolve(new Map<string, DeviceRegistryRecord>()),
+        this.state.storage.get<DeviceRegistryRecord[]>(
+          SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY
+        ),
+      ]);
+
+      const loadedDevices = new Map<string, DeviceRegistryRecord>();
+      if (shardedEntries) {
+        for (const [key, record] of shardedEntries) {
+          if (!key.startsWith(prefix)) {
+            continue;
+          }
           if (typeof record?.deviceId === 'string' && record.deviceId.trim()) {
             const normalizedId = normalizeDeviceId(record.deviceId);
-            this.registryDevices.set(normalizedId, {
+            loadedDevices.set(normalizedId, {
               ...record,
               deviceId: normalizedId,
             });
           }
-        });
+        }
       }
 
-      const enrollmentCodes = await this.state.storage.get<EnrollmentCodeRecord[]>(
-        SESSION_CONSTANTS.STORAGE_KEYS.ENROLLMENT_CODES
-      );
-      if (enrollmentCodes) {
-        this.enrollmentCodes = enrollmentCodes;
+      if (Array.isArray(legacyData)) {
+        // 无感懒迁移旧版单键 device_registry -> device_registry:<deviceId>：
+        // 已分片记录优先保留，缺失记录按 DO 单次 128 键上限分批写入后再删除旧键，确保幂等与崩溃安全。
+        const recordsToMigrate: Array<[string, DeviceRegistryRecord]> = [];
+        for (const record of legacyData) {
+          if (typeof record?.deviceId === 'string' && record.deviceId.trim()) {
+            const normalizedId = normalizeDeviceId(record.deviceId);
+            if (!loadedDevices.has(normalizedId)) {
+              const normalizedRecord: DeviceRegistryRecord = {
+                ...record,
+                deviceId: normalizedId,
+              };
+              loadedDevices.set(normalizedId, normalizedRecord);
+              recordsToMigrate.push([
+                this.registryDeviceStorageKey(normalizedId),
+                normalizedRecord,
+              ]);
+            }
+          }
+        }
+        const batchSize = SESSION_CONSTANTS.STORAGE_PUT_BATCH_SIZE;
+        for (let offset = 0; offset < recordsToMigrate.length; offset += batchSize) {
+          const batch: Record<string, DeviceRegistryRecord> = {};
+          const end = Math.min(offset + batchSize, recordsToMigrate.length);
+          for (let i = offset; i < end; i++) {
+            const [key, record] = recordsToMigrate[i]!;
+            batch[key] = record;
+          }
+          await this.state.storage.put(batch);
+        }
+        await this.state.storage.delete(SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY);
+      }
+
+      this.registryDevices.clear();
+      this.tokenHashToDeviceIds.clear();
+      this.deviceGrantIndexes.clear();
+      this.activeDeviceCount = 0;
+      for (const record of loadedDevices.values()) {
+        this.setRegistryDeviceRecord(record);
       }
       this.registryLoaded = true;
     })();
@@ -196,14 +343,45 @@ export class SessionManagerDO {
     }
   }
 
+  private async ensureEnrollmentCodesLoaded(): Promise<void> {
+    if (this.enrollmentCodesLoaded) {
+      return;
+    }
+    if (this.enrollmentCodesLoadPromise) {
+      return this.enrollmentCodesLoadPromise;
+    }
+    const loadTask = (async () => {
+      const enrollmentCodes = await this.state.storage.get<EnrollmentCodeRecord[]>(
+        SESSION_CONSTANTS.STORAGE_KEYS.ENROLLMENT_CODES
+      );
+      if (enrollmentCodes) {
+        this.enrollmentCodes = enrollmentCodes;
+      }
+      this.enrollmentCodesLoaded = true;
+    })();
+    this.enrollmentCodesLoadPromise = loadTask;
+    try {
+      await loadTask;
+    } catch (error) {
+      this.logStructured('error', 'Failed to load enrollment codes', { error });
+      throw error;
+    } finally {
+      if (this.enrollmentCodesLoadPromise === loadTask) {
+        this.enrollmentCodesLoadPromise = null;
+      }
+    }
+  }
+
   /**
    * Load sessions from persistent storage
    */
   private async loadSessions(): Promise<void> {
     try {
-      const sessionData = await this.state.storage.get<SessionInfo[]>(
-        SESSION_CONSTANTS.STORAGE_KEYS.SESSIONS
-      );
+      // 注册表 DO 不存储历史 sessions 列表；其他实例并发加载 sessions 与注册表，避免冷启动串行等待。
+      const sessionLoad = this.isRegistryInstance()
+        ? Promise.resolve<SessionInfo[] | null | undefined>(null)
+        : this.state.storage.get<SessionInfo[]>(SESSION_CONSTANTS.STORAGE_KEYS.SESSIONS);
+      const [sessionData] = await Promise.all([sessionLoad, this.ensureRegistryLoaded()]);
       if (sessionData) {
         sessionData.forEach(info => {
           if (!info) {
@@ -214,8 +392,6 @@ export class SessionManagerDO {
           this.sessionInfo.set(deviceKey, normalized);
         });
       }
-
-      await this.ensureRegistryLoaded();
     } catch (error) {
       this.logStructured('error', 'Failed to load session data', { error });
     }
@@ -252,11 +428,12 @@ export class SessionManagerDO {
     }
   }
 
-  private async saveRegistryDevices(): Promise<void> {
-    await this.state.storage.put(
-      SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY,
-      Array.from(this.registryDevices.values())
-    );
+  private async saveRegistryDevice(record: DeviceRegistryRecord): Promise<void> {
+    await this.state.storage.put(this.registryDeviceStorageKey(record.deviceId), record);
+  }
+
+  private async deleteRegistryDevice(deviceId: string): Promise<void> {
+    await this.state.storage.delete(this.registryDeviceStorageKey(deviceId));
   }
 
   private async saveEnrollmentCodes(): Promise<void> {
@@ -403,7 +580,7 @@ export class SessionManagerDO {
         this.relayRoomInfo = attachment;
       }
     }
-    const data = typeof message === 'string' ? message : new TextDecoder().decode(message);
+    const data = typeof message === 'string' ? message : TEXT_DECODER.decode(message);
     this.handleRelayMessage(ws, { data } as MessageEvent);
   }
 
@@ -1133,7 +1310,7 @@ export class SessionManagerDO {
     }
     this.pruneUsedRegistrationNonces(now);
     const nonceKey = `${payload.deviceId}|agent|${payload.registrationNonce}`;
-    if (this.usedRegistrationNonces.has(nonceKey)) {
+    if (this.hasActiveRegistrationNonce(nonceKey, now)) {
       return this.registrationReplayResponse(requestId);
     }
     // 带注册码时签名内容是 v2（含注册码），否则是 v1；已绑定设备不带码时与原流程一致。
@@ -1180,15 +1357,19 @@ export class SessionManagerDO {
     const codeHash = payload.enrollmentCode
       ? await this.sha256Base64Url(payload.enrollmentCode)
       : undefined;
+    if (codeHash) {
+      await this.ensureEnrollmentCodesLoaded();
+    }
 
     // 验签期间可能有同一请求并发到达，登记前再核对一次。
-    if (this.usedRegistrationNonces.has(nonceKey)) {
+    if (this.hasActiveRegistrationNonce(nonceKey, now)) {
       return this.registrationReplayResponse(requestId);
     }
     // 过期锚定到所声明时间戳的最晚可接受时间，防止未来时间戳在条目过期后重放。
-    this.usedRegistrationNonces.set(
+    this.recordUsedRegistrationNonce(
       nonceKey,
-      Number(payload.registrationTimestamp) + SESSION_CONSTANTS.AGENT_REGISTRATION_SKEW
+      Number(payload.registrationTimestamp) + SESSION_CONSTANTS.AGENT_REGISTRATION_SKEW,
+      now
     );
     const current = this.registryDevices.get(payload.deviceId);
     if (
@@ -1229,15 +1410,15 @@ export class SessionManagerDO {
       lastSeen: payload.lastSeen ?? now,
     };
 
-    this.registryDevices.set(payload.deviceId, record);
+    this.setRegistryDeviceRecord(record);
     if (enrolling && !selfEnrolling) {
       // 绑定和注册码作废放在同一次 put 里写入，不会只落一半。
       await this.state.storage.put({
-        [SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY]: Array.from(this.registryDevices.values()),
+        [this.registryDeviceStorageKey(payload.deviceId)]: record,
         [SESSION_CONSTANTS.STORAGE_KEYS.ENROLLMENT_CODES]: this.enrollmentCodes,
       });
     } else {
-      await this.saveRegistryDevices();
+      await this.saveRegistryDevice(record);
     }
     if (enrolling) {
       this.logStructured('info', 'Agent enrolled', {
@@ -1333,12 +1514,13 @@ export class SessionManagerDO {
 
     const record = this.registryDevices.get(normalizedOfflineId);
     if (record && (!payload.sessionId || record.liveSessionId === payload.sessionId)) {
-      this.registryDevices.set(normalizedOfflineId, {
+      const updatedRecord: DeviceRegistryRecord = {
         ...record,
         connected: false,
         lastSeen: Date.now(),
-      });
-      await this.saveRegistryDevices();
+      };
+      this.setRegistryDeviceRecord(updatedRecord);
+      await this.saveRegistryDevice(updatedRecord);
     }
 
     return this.jsonResponse({ ok: true, success: true });
@@ -1400,13 +1582,14 @@ export class SessionManagerDO {
           ? { ...grant, revokedAt, updatedAt: now }
           : grant
       );
-      this.registryDevices.set(normalizedGrantDeviceId, {
+      const updatedRecord: DeviceRegistryRecord = {
         ...record,
         clientGrants: updated,
         lastPing: now,
         lastSeen: payload.lastSeen ?? now,
-      });
-      await this.saveRegistryDevices();
+      };
+      this.setRegistryDeviceRecord(updatedRecord);
+      await this.saveRegistryDevice(updatedRecord);
       return this.jsonResponse({
         ok: true,
         success: true,
@@ -1430,13 +1613,14 @@ export class SessionManagerDO {
     const nextGrants = grants
       .filter(existing => existing.grantId !== grant.grantId)
       .concat(grant);
-    this.registryDevices.set(normalizedGrantDeviceId, {
+    const updatedRecord: DeviceRegistryRecord = {
       ...record,
       clientGrants: nextGrants,
       lastPing: now,
       lastSeen: payload.lastSeen ?? now,
-    });
-    await this.saveRegistryDevices();
+    };
+    this.setRegistryDeviceRecord(updatedRecord);
+    await this.saveRegistryDevice(updatedRecord);
 
     return this.jsonResponse({
       ok: true,
@@ -1474,7 +1658,7 @@ export class SessionManagerDO {
       requestId,
       deadline,
       params,
-    } = parseControlCommandPayload(payload, `ctrl-${this.createRandomToken(12)}`);
+    } = parseControlCommandPayload(payload, () => `ctrl-${this.createRandomToken(12)}`);
     const deviceId = normalizeDeviceId(rawDeviceId);
 
     if (!deviceId || !command) {
@@ -1490,20 +1674,39 @@ export class SessionManagerDO {
     const now = Date.now();
     const tokenHash = await this.sha256Base64Url(token);
     const record = this.registryDevices.get(deviceId);
-    const matchingGrants = (record?.clientGrants ?? []).filter(
-      candidate =>
-        candidate.tokenHash.length === tokenHash.length &&
-        constantTimeStringEqual(candidate.tokenHash, tokenHash)
-    );
+    const indexedCandidates = record
+      ? this.deviceGrantIndexes.get(deviceId)?.get(tokenHash)
+      : undefined;
     // 同一个共享 token 续期或扩容权限时，7 天保留期内可能同时存在旧记录与新记录：
     // 优先匹配「有效且允许本次命令」的授权，其次匹配「仍有效」的授权，最后才回退到最新一条已吊销/过期记录。
-    const activeMatchingGrants = matchingGrants.filter(
-      candidate => !candidate.revokedAt && now < candidate.expiresAt
-    );
-    const grant =
-      activeMatchingGrants.find(candidate => candidate.allowedCommands.includes(command)) ??
-      activeMatchingGrants[activeMatchingGrants.length - 1] ??
-      matchingGrants.slice().sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
+    let grant: ClientGrantRecord | undefined;
+    if (indexedCandidates && indexedCandidates.length > 0) {
+      let lastActive: ClientGrantRecord | undefined;
+      let latestInactive: ClientGrantRecord | undefined;
+      for (const candidate of indexedCandidates) {
+        if (
+          candidate.tokenHash.length !== tokenHash.length ||
+          !constantTimeStringEqual(candidate.tokenHash, tokenHash)
+        ) {
+          continue;
+        }
+        if (!candidate.revokedAt && now < candidate.expiresAt) {
+          if (candidate.allowedCommands.includes(command)) {
+            grant = candidate;
+            break;
+          }
+          lastActive = candidate;
+        } else if (
+          !latestInactive ||
+          (candidate.updatedAt ?? 0) > (latestInactive.updatedAt ?? 0)
+        ) {
+          latestInactive = candidate;
+        }
+      }
+      if (!grant) {
+        grant = lastActive ?? latestInactive;
+      }
+    }
     if (!record || !grant) {
       return this.controlError(
         ErrorCode.INVALID_TOKEN,
@@ -1588,19 +1791,20 @@ export class SessionManagerDO {
     if (response.status === 503) {
       const latest = this.registryDevices.get(deviceId);
       if (latest?.connected && latest.liveSessionId === record.liveSessionId) {
-        this.registryDevices.set(deviceId, {
+        const updatedRecord: DeviceRegistryRecord = {
           ...latest,
           connected: false,
           lastSeen: Date.now(),
-        });
-        await this.saveRegistryDevices();
+        };
+        this.setRegistryDeviceRecord(updatedRecord);
+        await this.saveRegistryDevice(updatedRecord);
       }
     }
     return copyDurableObjectResponse(response);
   }
 
   private async sha256Base64Url(value: string): Promise<string> {
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+    const digest = await crypto.subtle.digest('SHA-256', TEXT_ENCODER.encode(value));
     return this.base64UrlEncode(new Uint8Array(digest));
   }
 
@@ -1614,7 +1818,49 @@ export class SessionManagerDO {
     return controlErrorResponse(code, error, status, Date.now(), requestId, command);
   }
 
+  private hasActiveRegistrationNonce(nonceKey: string, now: number): boolean {
+    const expiresAt = this.usedRegistrationNonces.get(nonceKey);
+    if (expiresAt === undefined) {
+      return false;
+    }
+    if (now > expiresAt) {
+      this.usedRegistrationNonces.delete(nonceKey);
+      return false;
+    }
+    return true;
+  }
+
+  private recordUsedRegistrationNonce(nonceKey: string, expiresAt: number, now: number): void {
+    const maxNonces = this.options.maxUsedRegistrationNonces;
+    if (this.usedRegistrationNonces.size >= maxNonces) {
+      this.pruneUsedRegistrationNonces(now);
+      // 若仍在清理节流窗口内或全部未过期，按插入顺序 O(1) 淘汰最老条目以防重连风暴 OOM。
+      while (this.usedRegistrationNonces.size >= maxNonces) {
+        const oldestKey = this.usedRegistrationNonces.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        this.usedRegistrationNonces.delete(oldestKey);
+      }
+    }
+    this.usedRegistrationNonces.set(nonceKey, expiresAt);
+  }
+
   private pruneUsedRegistrationNonces(now: number): void {
+    if (this.usedRegistrationNonces.size === 0) {
+      return;
+    }
+    if (now < this.lastNoncePruneAt) {
+      this.lastNoncePruneAt = now;
+      return;
+    }
+    if (
+      this.lastNoncePruneAt !== 0 &&
+      now - this.lastNoncePruneAt < this.options.noncePruneIntervalMs
+    ) {
+      return;
+    }
+    this.lastNoncePruneAt = now;
     for (const [nonce, expiresAt] of this.usedRegistrationNonces.entries()) {
       if (now > expiresAt) {
         this.usedRegistrationNonces.delete(nonce);
@@ -1637,9 +1883,10 @@ export class SessionManagerDO {
   }
 
   private base64UrlEncode(bytes: Uint8Array): string {
-    const binary = Array.from(bytes)
-      .map(byte => String.fromCharCode(byte))
-      .join('');
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]!);
+    }
     const base64 = globalThis.btoa(binary);
     return base64.replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/g, '');
   }
@@ -1690,11 +1937,10 @@ export class SessionManagerDO {
   }
 
   private buildLengthPrefixedTranscript(fields: string[]): Uint8Array {
-    const encoder = new TextEncoder();
     const chunks: Uint8Array[] = [];
     let totalLength = 0;
     for (const field of fields) {
-      const data = encoder.encode(field);
+      const data = TEXT_ENCODER.encode(field);
       const length = new Uint8Array(4);
       new DataView(length.buffer).setUint32(0, data.byteLength, false);
       chunks.push(length, data);
@@ -1772,9 +2018,9 @@ export class SessionManagerDO {
       );
     }
 
-    const existed = this.registryDevices.delete(normalizedId);
+    const existed = this.deleteRegistryDeviceRecord(normalizedId);
     if (existed) {
-      await this.saveRegistryDevices();
+      await this.deleteRegistryDevice(normalizedId);
     }
 
     // 同步断开目标设备房间 DO 中可能仍存活的 WebSocket 连接，避免旧会话在重置后继续保留控制通路。
@@ -1851,6 +2097,7 @@ export class SessionManagerDO {
       return methodNotAllowed(['POST']);
     }
 
+    await this.ensureEnrollmentCodesLoaded();
     const now = Date.now();
     const expiresAt = now + SESSION_CONSTANTS.ENROLLMENT_CODE_TTL_MS;
     const enrollmentCode = `cicada_enroll_${this.createRandomToken(16)}`;
@@ -1868,6 +2115,55 @@ export class SessionManagerDO {
       .slice(-SESSION_CONSTANTS.MAX_ENROLLMENT_CODES);
   }
 
+  private toPublicDeviceSummary(device: DeviceRegistryRecord, now: number) {
+    return {
+      deviceId: device.deviceId,
+      ...(device.displayName ? { displayName: device.displayName } : {}),
+      connected: device.connected,
+      connectedAt: device.connectedAt,
+      lastPing: device.lastPing ?? device.lastSeen,
+      uptime: device.connected && device.connectedAt ? now - device.connectedAt : undefined,
+    };
+  }
+
+  private handleRegistryDevice(request: Request, url: URL): Response {
+    if (request.method !== 'GET') {
+      return methodNotAllowed(['GET']);
+    }
+
+    const rawDeviceId = url.searchParams.get('device_id');
+    const deviceId = rawDeviceId?.trim() ? normalizeDeviceId(rawDeviceId) : '';
+    if (!deviceId) {
+      return this.jsonResponse(
+        {
+          ok: false,
+          success: false,
+          code: 'invalid_device_id',
+          error: 'device_id query parameter is required.',
+        },
+        { status: 400 }
+      );
+    }
+
+    const device = this.registryDevices.get(deviceId);
+    if (!device) {
+      return this.jsonResponse({
+        success: true,
+        found: false,
+        device: {
+          deviceId,
+          connected: false,
+        },
+      });
+    }
+
+    return this.jsonResponse({
+      success: true,
+      found: true,
+      device: this.toPublicDeviceSummary(device, Date.now()),
+    });
+  }
+
   private handleRegistryDevices(request: Request): Response {
     if (request.method !== 'GET') {
       return methodNotAllowed(['GET']);
@@ -1878,19 +2174,12 @@ export class SessionManagerDO {
     // deviceId/在线状态/最后心跳时间等非敏感字段。对外的 /devices 由 worker 校验管理员令牌。
     const devices = Array.from(this.registryDevices.values())
       .sort((left, right) => right.lastSeen - left.lastSeen)
-      .map(device => ({
-        deviceId: device.deviceId,
-        ...(device.displayName ? { displayName: device.displayName } : {}),
-        connected: device.connected,
-        connectedAt: device.connectedAt,
-        lastPing: device.lastPing ?? device.lastSeen,
-        uptime: device.connected && device.connectedAt ? now - device.connectedAt : undefined,
-      }));
+      .map(device => this.toPublicDeviceSummary(device, now));
     return this.jsonResponse({
       success: true,
       devices,
       total: devices.length,
-      active: devices.filter(device => device.connected).length,
+      active: this.activeDeviceCount,
     });
   }
 
@@ -1913,46 +2202,77 @@ export class SessionManagerDO {
 
     const now = Date.now();
     const tokenHash = await this.sha256Base64Url(token);
+    const candidateDeviceIds = this.tokenHashToDeviceIds.get(tokenHash);
+    if (!candidateDeviceIds || candidateDeviceIds.size === 0) {
+      return this.jsonResponse(
+        {
+          ok: false,
+          code: ErrorCode.INVALID_TOKEN,
+          error: 'Capability token is not authorized for any device.',
+        },
+        { status: 401 }
+      );
+    }
+
+    const candidateDevices: DeviceRegistryRecord[] = [];
+    for (const candidateId of candidateDeviceIds) {
+      const record = this.registryDevices.get(candidateId);
+      if (record) {
+        candidateDevices.push(record);
+      }
+    }
+    candidateDevices.sort((left, right) => right.lastSeen - left.lastSeen);
+
     let sawRevokedMatch = false;
     let sawExpiredMatch = false;
-    const authorized = Array.from(this.registryDevices.values())
-      .sort((left, right) => right.lastSeen - left.lastSeen)
-      .flatMap(device => {
-        const matching = (device.clientGrants ?? []).filter(
-          candidate =>
-            candidate.tokenHash.length === tokenHash.length &&
-            constantTimeStringEqual(candidate.tokenHash, tokenHash)
-        );
-        const active = matching.filter(
-          candidate => !candidate.revokedAt && candidate.expiresAt > now
-        );
-        const latestGrant = active[active.length - 1];
-        if (!latestGrant) {
-          if (matching.some(candidate => Boolean(candidate.revokedAt))) {
-            sawRevokedMatch = true;
-          } else if (matching.some(candidate => candidate.expiresAt <= now)) {
-            sawExpiredMatch = true;
-          }
-          return [];
+    const authorized: Array<{
+      device_id: string;
+      display_name?: string;
+      connected: boolean;
+      last_seen: number;
+      grant_id: string;
+      allowed_commands: string[];
+      expires_at: number;
+    }> = [];
+
+    for (const device of candidateDevices) {
+      const indexedGrants = this.deviceGrantIndexes.get(device.deviceId)?.get(tokenHash) ?? [];
+      const matching = indexedGrants.filter(
+        candidate =>
+          candidate.tokenHash.length === tokenHash.length &&
+          constantTimeStringEqual(candidate.tokenHash, tokenHash)
+      );
+      if (matching.length === 0) {
+        continue;
+      }
+      const active = matching.filter(
+        candidate => !candidate.revokedAt && candidate.expiresAt > now
+      );
+      const latestGrant = active[active.length - 1];
+      if (!latestGrant) {
+        if (matching.some(candidate => Boolean(candidate.revokedAt))) {
+          sawRevokedMatch = true;
+        } else if (matching.some(candidate => candidate.expiresAt <= now)) {
+          sawExpiredMatch = true;
         }
-        // 共享同一 token 存在多条有效授权时，合并允许指令并取最晚过期时间，与 handleControlCommand 鉴权语义一致。
-        const mergedCommands = Array.from(new Set(active.flatMap(g => g.allowedCommands)));
-        const maxExpiresAt = active.reduce(
-          (max, g) => (g.expiresAt > max ? g.expiresAt : max),
-          latestGrant.expiresAt
-        );
-        return [
-          {
-            device_id: device.deviceId,
-            ...(device.displayName ? { display_name: device.displayName } : {}),
-            connected: device.connected,
-            last_seen: device.lastPing ?? device.lastSeen,
-            grant_id: latestGrant.grantId,
-            allowed_commands: mergedCommands,
-            expires_at: maxExpiresAt,
-          },
-        ];
+        continue;
+      }
+      // 共享同一 token 存在多条有效授权时，合并允许指令并取最晚过期时间，与 handleControlCommand 鉴权语义一致。
+      const mergedCommands = Array.from(new Set(active.flatMap(g => g.allowedCommands)));
+      const maxExpiresAt = active.reduce(
+        (max, g) => (g.expiresAt > max ? g.expiresAt : max),
+        latestGrant.expiresAt
+      );
+      authorized.push({
+        device_id: device.deviceId,
+        ...(device.displayName ? { display_name: device.displayName } : {}),
+        connected: device.connected,
+        last_seen: device.lastPing ?? device.lastSeen,
+        grant_id: latestGrant.grantId,
+        allowed_commands: mergedCommands,
+        expires_at: maxExpiresAt,
       });
+    }
 
     if (authorized.length === 0) {
       if (sawRevokedMatch) {
@@ -1997,13 +2317,13 @@ export class SessionManagerDO {
       return methodNotAllowed(['GET']);
     }
 
-    const devices = Array.from(this.registryDevices.values());
-    const activeDevices = devices.filter(device => device.connected).length;
+    const totalDevices = this.registryDevices.size;
+    const activeDevices = this.activeDeviceCount;
     return this.jsonResponse({
       success: true,
-      totalDevices: devices.length,
+      totalDevices,
       activeDevices,
-      totalSessions: devices.length,
+      totalSessions: totalDevices,
       activeConnections: activeDevices,
     });
   }
@@ -2141,6 +2461,10 @@ export class SessionManagerDO {
         case '/registry/grant-update':
           await this.ensureRegistryLoaded();
           response = await this.handleRegistryClientGrantUpdate(request);
+          break;
+        case '/registry/device':
+          await this.ensureRegistryLoaded();
+          response = this.handleRegistryDevice(request, url);
           break;
         case '/registry/devices':
           await this.ensureRegistryLoaded();

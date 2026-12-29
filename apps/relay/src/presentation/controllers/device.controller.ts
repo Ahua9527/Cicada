@@ -18,11 +18,19 @@ interface HealthCacheEntry {
 // Using WeakMap keeps test environments automatically isolated and prevents memory retention on GC.
 const healthCache = new WeakMap<object, HealthCacheEntry>();
 
+type RegistryDeviceSummary = NonNullable<DeviceListResponse['data']>['devices'][number];
+
 type RegistryDeviceList = {
   success?: boolean;
-  devices?: NonNullable<DeviceListResponse['data']>['devices'];
+  devices?: RegistryDeviceSummary[];
   total?: number;
   active?: number;
+};
+
+type RegistrySingleDevice = {
+  success?: boolean;
+  found?: boolean;
+  device?: RegistryDeviceSummary;
 };
 
 type RegistryStatus = {
@@ -44,12 +52,7 @@ export class DeviceController {
     const { env, logger, requestId } = context;
 
     try {
-      const registryDevices = await this.getRegistryDevices(env, requestId);
-      const deviceStatus =
-        registryDevices.devices.find(device => device.deviceId === deviceId) ?? {
-          deviceId,
-          connected: false,
-        };
+      const deviceStatus = await this.getRegistryDevice(env, deviceId, requestId);
 
       logger.debug('Device status retrieved', {
         requestId,
@@ -275,6 +278,37 @@ export class DeviceController {
   private static getRegistryStub(env: MiddlewareContext['env']) {
     const registryId = env.CICADA_SESSIONS.idFromName(SESSION_CONSTANTS.REGISTRY_DO_NAME);
     return env.CICADA_SESSIONS.get(registryId);
+  }
+
+  private static async getRegistryDevice(
+    env: MiddlewareContext['env'],
+    deviceId: string,
+    requestId?: string
+  ): Promise<RegistryDeviceSummary> {
+    if (!this.hasRegistryBinding(env)) {
+      throw new Error('Registry binding unavailable');
+    }
+
+    const registry = this.getRegistryStub(env);
+    const response = await registry.fetch(
+      `http://session/registry/device?device_id=${encodeURIComponent(deviceId)}`,
+      {
+        method: 'GET',
+        headers: requestId ? { 'X-Request-ID': requestId } : undefined,
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error(`Registry device request failed: ${response.status}`);
+    }
+
+    const payload = (await response.json()) as RegistrySingleDevice;
+    return (
+      payload.device ?? {
+        deviceId,
+        connected: false,
+      }
+    );
   }
 
   private static async getRegistryDevices(

@@ -16,6 +16,7 @@ import {
   type PrivacyShieldTheme,
 } from '@cicada/shared';
 import { API_CONSTANTS } from '../../config/constants';
+import { decodeUtf8Body } from '../../infrastructure/middleware/types';
 import { PUBLIC_CONTROL_ERROR_HEADER } from '../public-error-response';
 
 export interface McpToolAnnotations {
@@ -199,6 +200,15 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
 ] as const;
 
+const MCP_TOOLS_LIST_PAYLOAD = MCP_TOOL_DEFINITIONS.map(
+  ({ name, description, annotations, inputSchema }) => ({
+    name,
+    description,
+    annotations,
+    inputSchema,
+  })
+);
+
 const TOOL_TO_COMMAND: Readonly<Record<Exclude<McpToolName, 'device.list'>, string>> = {
   'device.status': 'status',
   'work_session.start': 'work_session_start',
@@ -300,11 +310,18 @@ function normalizeToolName(raw: string): McpToolName | null {
 export async function handleMcpJsonRpcRequest(
   request: Request,
   requestId: string,
-  bridge: McpDispatchBridge
+  bridge: McpDispatchBridge,
+  preloadedBody?: string | Uint8Array
 ): Promise<Response> {
   let raw: unknown;
   try {
-    raw = await request.json();
+    if (typeof preloadedBody === 'string') {
+      raw = JSON.parse(preloadedBody);
+    } else if (preloadedBody !== undefined) {
+      raw = JSON.parse(decodeUtf8Body(preloadedBody));
+    } else {
+      raw = await request.json();
+    }
   } catch {
     return jsonRpcError(null, -32700, 'Parse error: request body must be valid JSON.', 400);
   }
@@ -360,12 +377,7 @@ export async function handleMcpJsonRpcRequest(
 
     case 'tools/list':
       return jsonRpcResult(id, {
-        tools: MCP_TOOL_DEFINITIONS.map(({ name, description, annotations, inputSchema }) => ({
-          name,
-          description,
-          annotations,
-          inputSchema,
-        })),
+        tools: MCP_TOOLS_LIST_PAYLOAD,
       });
 
     case 'tools/call':

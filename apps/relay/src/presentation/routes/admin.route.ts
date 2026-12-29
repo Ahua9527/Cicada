@@ -8,6 +8,7 @@ import type { MiddlewareContext } from '../../types';
 import { isValidDeviceId, normalizeDeviceId } from '@cicada/shared';
 import { SESSION_CONSTANTS } from '../../config/constants';
 import { toDurableObjectRequest } from '../../infrastructure/cloudflare/worker-fetch-adapter';
+import { parseContextJsonBody } from '../../infrastructure/middleware/types';
 import { rejectUnlessAdmin } from '../admin-auth';
 import { createPublicServerErrorResponse } from '../public-error-response';
 
@@ -16,7 +17,7 @@ import { createPublicServerErrorResponse } from '../public-error-response';
  * 释放设备 ID。下一次登记按当前部署的策略绑定公钥。
  */
 export async function handleAdminDeviceResetRoute(context: MiddlewareContext): Promise<Response> {
-  const { request, env, logger, requestId } = context;
+  const { env, logger, requestId } = context;
 
   const rejected = rejectUnlessAdmin(context);
   if (rejected) {
@@ -25,7 +26,7 @@ export async function handleAdminDeviceResetRoute(context: MiddlewareContext): P
 
   let body: { device_id?: string };
   try {
-    body = (await request.json()) as { device_id?: string };
+    body = (await parseContextJsonBody(context)) as { device_id?: string };
   } catch {
     return Response.json(
       { ok: false, error: 'Request body must be JSON', code: 'invalid_body' },

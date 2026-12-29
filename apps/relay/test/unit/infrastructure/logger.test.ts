@@ -72,10 +72,27 @@ describe('Logger Module', () => {
       logger.error('error message');
 
       const logs = logger.getRecentLogs();
-      // Logger stores all messages but only outputs based on minLevel
-      // Check that warn and error messages are present
-      const warnAndErrorLogs = logs.filter(l => l.level === 'warn' || l.level === 'error');
-      expect(warnAndErrorLogs.length).toBeGreaterThanOrEqual(2);
+      expect(logs).toHaveLength(2);
+      expect(logs.map(l => l.level)).toEqual(['warn', 'error']);
+    });
+
+    it('should short-circuit suppressed log levels before filtering or buffering', () => {
+      const logger = new Logger({ enableConsole: false, minLevel: LOG_LEVEL.WARN });
+      const filterSpy = jest.spyOn(SensitiveDataFilter, 'filter');
+
+      logger.debug('suppressed debug', { context: { password: 'secret', nested: { a: 1 } } });
+      logger.info('suppressed info', { context: { token: 'cicada_tk_abc' } });
+
+      expect(filterSpy).not.toHaveBeenCalled();
+      expect(logger.getRecentLogs()).toHaveLength(0);
+      expect(logger.getStats().total).toBe(0);
+
+      logger.warn('kept warn', { context: { token: 'cicada_tk_abc' } });
+      expect(filterSpy).toHaveBeenCalledTimes(1);
+      expect(logger.getRecentLogs()).toHaveLength(1);
+      expect(logger.getRecentLogs(1)[0].context).toEqual({ token: '[FILTERED]' });
+
+      filterSpy.mockRestore();
     });
 
     it('should filter logs by tag', () => {
@@ -90,7 +107,7 @@ describe('Logger Module', () => {
     });
 
     it('should get log statistics', () => {
-      const logger = new Logger({ enableConsole: false });
+      const logger = new Logger({ enableConsole: false, minLevel: LOG_LEVEL.DEBUG });
 
       logger.debug('debug');
       logger.info('info');
@@ -115,15 +132,43 @@ describe('Logger Module', () => {
       expect(logger.getRecentLogs()).toHaveLength(0);
     });
 
-    it('should limit log storage', () => {
+    it('should limit log storage with O(1) ring buffer wrap preserving chronological order', () => {
       const logger = new Logger({ enableConsole: false, maxLogs: 5 });
 
-      for (let i = 0; i < 10; i++) {
-        logger.info(`message ${i}`);
+      for (let i = 0; i < 12; i++) {
+        logger.info(`message ${i}`, { tags: i % 2 === 0 ? ['even'] : ['odd'] });
       }
 
       const logs = logger.getRecentLogs();
-      expect(logs.length).toBeLessThanOrEqual(5);
+      expect(logs).toHaveLength(5);
+      expect(logs.map(entry => entry.message)).toEqual([
+        'message 7',
+        'message 8',
+        'message 9',
+        'message 10',
+        'message 11',
+      ]);
+      expect(logger.getRecentLogs(2).map(entry => entry.message)).toEqual([
+        'message 10',
+        'message 11',
+      ]);
+      expect(logger.getLogsByTag('even').map(entry => entry.message)).toEqual([
+        'message 8',
+        'message 10',
+      ]);
+      expect(logger.getStats().total).toBe(5);
+    });
+
+    it('should skip in-memory retention when maxLogs is 0 while still logging to console', () => {
+      const infoSpy = jest.spyOn(console, 'info').mockImplementation(() => undefined);
+      const logger = new Logger({ enableConsole: true, maxLogs: 0 });
+
+      logger.info('ephemeral message');
+
+      expect(infoSpy).toHaveBeenCalledTimes(1);
+      expect(logger.getRecentLogs()).toHaveLength(0);
+      expect(logger.getStats().total).toBe(0);
+      infoSpy.mockRestore();
     });
   });
 
@@ -273,6 +318,17 @@ describe('Logger Module', () => {
       expect(filtered.note).not.toContain('secretval');
       expect(filtered.note).not.toContain('full123');
       expect(filtered.note).not.toContain('xyz789');
+    });
+
+    it('should recompile pattern when custom sensitive fields are added dynamically', () => {
+      SensitiveDataFilter.addSensitiveField('customOtp');
+      const filtered = SensitiveDataFilter.filter({
+        userCustomOtpCode: '123456',
+        harmless: 'visible',
+      });
+
+      expect(filtered.userCustomOtpCode).toBe('[FILTERED]');
+      expect(filtered.harmless).toBe('visible');
     });
   });
 
