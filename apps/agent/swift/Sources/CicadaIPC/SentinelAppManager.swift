@@ -126,23 +126,28 @@ public final class SentinelAppManager {
     }
 
     public func start() throws {
+        let launchedDirectly = try launchSentinelProcess()
+        if launchedDirectly {
+            _ = waitForAnySocketReady(
+                paths: [paths.sentinelSocketPath, paths.notifierSocketPath],
+                timeoutMs: configuredWaitTimeoutMs(minAttempts: 20)
+            )
+        }
+    }
+
+    /// 启动 Sentinel 进程（通过 LaunchAgent 或直接 `open -g -a`），避免与上层 `ensure*` 形成叠加等待循环。
+    private func launchSentinelProcess() throws -> Bool {
         cleanupLegacyNotifier()
         if fm.fileExists(atPath: paths.sentinelPlistPath) {
             _ = runner.run("/bin/launchctl", args: ["load", paths.sentinelPlistPath], timeoutMs: 5_000)
             if !startAgentWithRetry() {
                 throw CicadaError.command("Sentinel start 失败")
             }
-            return
+            return false
         }
         if fm.fileExists(atPath: executablePath(appPath: paths.sentinelAppPath)) {
             _ = runner.run("/usr/bin/open", args: ["-g", "-a", paths.sentinelAppPath], timeoutMs: 5_000)
-            for _ in 0 ..< max(waitForNotifierAttempts, 20) {
-                usleep(waitIntervalMicros)
-                if isSocketReady(paths.sentinelSocketPath) || isSocketReady(paths.notifierSocketPath) {
-                    return
-                }
-            }
-            return
+            return true
         }
         throw CicadaError.command("Sentinel start 失败：未找到 Cicada.app")
     }
@@ -201,20 +206,16 @@ public final class SentinelAppManager {
         }
 
         do {
-            try start()
+            _ = try launchSentinelProcess()
         } catch {
             Logger.warn("SentinelAppManager", "failed to start Sentinel", data: ["error": String(describing: error)])
             return false
         }
 
-        for _ in 0 ..< waitForNotifierAttempts {
-            usleep(waitIntervalMicros)
-            if isSocketReady(paths.notifierSocketPath) {
-                return true
-            }
-        }
-
-        return false
+        return waitForSocketReady(
+            path: paths.notifierSocketPath,
+            timeoutMs: configuredWaitTimeoutMs()
+        )
     }
 
     /// 确保 Sentinel UI 进程 (`Cicada.app`) 正在运行且 `sentinel.sock` 可连接。
@@ -228,7 +229,7 @@ public final class SentinelAppManager {
         let current = status()
         if current.installed {
             do {
-                try start()
+                _ = try launchSentinelProcess()
             } catch {
                 Logger.warn("SentinelAppManager", "launchctl start Sentinel failed, falling back to open", data: ["error": String(describing: error)])
                 launchAppBundleIfPresent()
@@ -237,13 +238,10 @@ public final class SentinelAppManager {
             launchAppBundleIfPresent()
         }
 
-        for _ in 0 ..< max(waitForNotifierAttempts, 25) {
-            usleep(waitIntervalMicros)
-            if isSocketReady(paths.sentinelSocketPath) {
-                return true
-            }
-        }
-        return false
+        return waitForSocketReady(
+            path: paths.sentinelSocketPath,
+            timeoutMs: configuredWaitTimeoutMs(minAttempts: 25)
+        )
     }
 
     private func launchAppBundleIfPresent() {
@@ -435,10 +433,135 @@ public final class SentinelAppManager {
         }
     }
 
-    private func isSocketReady(_ path: String) -> Bool {
+    private func configuredWaitTimeoutMs(minAttempts: Int? = nil) -> Int {
+        let attempts = minAttempts.map { max(waitForNotifierAttempts, $0) } ?? waitForNotifierAttempts
+        let totalMicros = UInt64(max(attempts, 0)) * UInt64(waitIntervalMicros)
+        return Int(totalMicros / 1_000)
+    }
+
+    func waitForSocketReady(path: String, timeoutMs: Int) -> Bool {
+        waitForAnySocketReady(paths: [path], timeoutMs: timeoutMs)
+    }
+
+    func waitForAnySocketReady(paths targetPaths: [String], timeoutMs: Int) -> Bool {
+        guard !targetPaths.isEmpty else { return false }
+        if targetPaths.contains(where: { isSocketReady($0) }) {
+            return true
+        }
+        guard timeoutMs > 0 else {
+            return false
+        }
+
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds &+ UInt64(timeoutMs) * 1_000_000
+        let backoffMs = [5, 10, 25, 50]
+        var backoffIndex = 0
+
+        let kq = kqueue()
+        defer {
+            if kq >= 0 {
+                close(kq)
+            }
+        }
+
+        let uniqueDirs = Array(Set(targetPaths.map { ($0 as NSString).deletingLastPathComponent }))
+        var watchedDirs: [String: Int32] = [:]
+        defer {
+            for fd in watchedDirs.values where fd >= 0 {
+                close(fd)
+            }
+        }
+
+        func attachDirectoryWatchesIfNeeded() {
+            guard kq >= 0 else { return }
+            for dir in uniqueDirs where watchedDirs[dir] == nil {
+                let dirFd = open(dir, O_EVTONLY)
+                guard dirFd >= 0 else { continue }
+                var change = kevent(
+                    ident: UInt(dirFd),
+                    filter: Int16(EVFILT_VNODE),
+                    flags: UInt16(EV_ADD | EV_ENABLE | EV_CLEAR),
+                    fflags: UInt32(NOTE_WRITE | NOTE_RENAME | NOTE_EXTEND),
+                    data: 0,
+                    udata: nil
+                )
+                if kevent(kq, &change, 1, nil, 0, nil) == 0 {
+                    watchedDirs[dir] = dirFd
+                } else {
+                    close(dirFd)
+                }
+            }
+        }
+
+        attachDirectoryWatchesIfNeeded()
+        // 注册目录监听后立即复查一次，消除先查后监听的竞态窗口。
+        if targetPaths.contains(where: { isSocketReady($0) }) {
+            return true
+        }
+
+        while true {
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            if nowNanos >= deadlineNanos {
+                break
+            }
+            let remainingNanos = deadlineNanos - nowNanos
+            let sliceMs = backoffMs[min(backoffIndex, backoffMs.count - 1)]
+            let waitNanos = min(remainingNanos, UInt64(sliceMs) * 1_000_000)
+
+            var wokeFromVnodeEvent = false
+            if kq >= 0, !watchedDirs.isEmpty {
+                var ts = timespec(
+                    tv_sec: Int(waitNanos / 1_000_000_000),
+                    tv_nsec: Int(waitNanos % 1_000_000_000)
+                )
+                var event = kevent()
+                let nev = kevent(kq, nil, 0, &event, 1, &ts)
+                if nev > 0 {
+                    wokeFromVnodeEvent = true
+                } else if nev < 0, errno != EINTR {
+                    usleep(useconds_t(min(waitNanos / 1_000, UInt64(50_000))))
+                }
+            } else {
+                usleep(useconds_t(min(waitNanos / 1_000, UInt64(50_000))))
+                attachDirectoryWatchesIfNeeded()
+            }
+
+            if targetPaths.contains(where: { isSocketReady($0) }) {
+                return true
+            }
+
+            if wokeFromVnodeEvent {
+                // 处理 bind() 创建文件到 listen() 就绪之间的微秒级窗口。
+                let postEventNow = DispatchTime.now().uptimeNanoseconds
+                if postEventNow < deadlineNanos {
+                    let microGap = min(UInt64(500), (deadlineNanos - postEventNow) / 1_000)
+                    if microGap > 0 {
+                        usleep(useconds_t(microGap))
+                        if targetPaths.contains(where: { isSocketReady($0) }) {
+                            return true
+                        }
+                    }
+                }
+                backoffIndex = 0
+            } else if backoffIndex + 1 < backoffMs.count {
+                backoffIndex += 1
+            }
+        }
+
+        return targetPaths.contains(where: { isSocketReady($0) })
+    }
+
+    func isSocketReady(_ path: String, timeoutMs: Int = 100) -> Bool {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
+
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            return false
+        }
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -452,10 +575,45 @@ public final class SentinelAppManager {
             }
         }
 
-        return withUnsafePointer(to: &addr) {
+        let connected = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
-        } == 0
+        }
+        if connected == 0 {
+            return true
+        }
+
+        guard errno == EINPROGRESS else {
+            return false
+        }
+
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(timeoutMs, 1)) * 1_000_000
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        while true {
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            if nowNanos >= deadlineNanos {
+                return false
+            }
+            let remainingMs = Int32(max(1, min(Int64((deadlineNanos - nowNanos + 999_999) / 1_000_000), Int64(Int32.max))))
+            pfd.revents = 0
+            let ready = poll(&pfd, 1, remainingMs)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if ready == 0 {
+                return false
+            }
+            if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                return false
+            }
+            var soError: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else {
+                return false
+            }
+            return soError == 0
+        }
     }
 }
