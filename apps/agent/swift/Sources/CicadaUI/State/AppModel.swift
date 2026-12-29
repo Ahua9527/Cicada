@@ -58,9 +58,14 @@ public final class AppModel: ObservableObject {
         sleepHoldClient: SleepHoldControlClient,
         configStore: ConfigStore,
         sentryConfigStore: SentryConfigStore,
-        daemonClient: UdsDaemonControlClient? = nil
+        daemonClient: UdsDaemonControlClient? = nil,
+        inProcessDaemonSnapshotProvider: (@Sendable () -> DaemonUISnapshotPayload?)? = nil,
+        inProcessSentinelStatusProvider: (@MainActor () -> SentinelStatusSnapshot?)? = nil
     ) {
-        let sentinelsModel = SentinelsModel(client: sentinelClient)
+        let sentinelsModel = SentinelsModel(
+            client: sentinelClient,
+            inProcessStatusProvider: inProcessSentinelStatusProvider
+        )
         let configModel = ConfigModel(
             store: configStore,
             sentryStore: sentryConfigStore,
@@ -74,7 +79,10 @@ public final class AppModel: ObservableObject {
         self.sleepHold = SleepHoldModel(client: sleepHoldClient)
         self.alarm = AlarmModel()
         self.privacyShield = PrivacyShieldModel()
-        self.localInstrument = LocalInstrumentModel.live()
+        self.localInstrument = LocalInstrumentModel.live(
+            daemonClient: daemonClient ?? UdsDaemonControlClient(),
+            inProcessSnapshotProvider: inProcessDaemonSnapshotProvider
+        )
 
         installScreenLockObservers()
     }

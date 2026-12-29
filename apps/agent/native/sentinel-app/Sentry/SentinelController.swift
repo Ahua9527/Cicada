@@ -1,4 +1,5 @@
 import AppKit
+import CicadaIPC
 import CicadaUI
 import Foundation
 
@@ -276,6 +277,20 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
             sleepHoldSessionId: sleepHoldId,
             privacyShieldActive: shield.isEngaged,
             privacyShieldTheme: shield.activeTheme.rawValue
+        )
+    }
+
+    /// 供同进程 `SentinelsModel` 直接在 `@MainActor` 读取实时状态（零 `sentinel.sock` UDS / 零 JSON 编解码）。
+    func currentStatusPayload() -> CicadaIPC.SentinelStatusSnapshot {
+        let snap = statusSnapshot()
+        return CicadaIPC.SentinelStatusSnapshot(
+            state: snap.state,
+            activityHint: snap.activityHint,
+            recordingEnabled: snap.recordingEnabled,
+            sleepHoldActive: snap.sleepHoldActive,
+            sleepHoldSessionId: snap.sleepHoldSessionId,
+            privacyShieldActive: snap.privacyShieldActive,
+            privacyShieldTheme: snap.privacyShieldTheme
         )
     }
 

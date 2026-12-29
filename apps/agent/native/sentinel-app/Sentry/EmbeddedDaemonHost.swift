@@ -11,9 +11,18 @@ protocol EmbeddedDaemonRuntimeControlling {
     var isRunning: Bool { get }
     func start(enableFileLogging: Bool) -> CicadaDaemonStartOutcome
     func stop()
+    func embeddedUISnapshot() -> DaemonUISnapshotPayload?
 }
 
-extension CicadaDaemonRuntime: EmbeddedDaemonRuntimeControlling {}
+extension EmbeddedDaemonRuntimeControlling {
+    func embeddedUISnapshot() -> DaemonUISnapshotPayload? { nil }
+}
+
+extension CicadaDaemonRuntime: EmbeddedDaemonRuntimeControlling {
+    func embeddedUISnapshot() -> DaemonUISnapshotPayload? {
+        currentUISnapshot()
+    }
+}
 
 /// 在 `Cicada.app` 进程内托管后台控制服务（Relay / 局域网配对 / 本机 UDS 控制通道），
 /// 免去用户为 `cicada-agent` 手动进入「系统设置 → 登录项与扩展」授权后台运行。
@@ -21,6 +30,7 @@ final class EmbeddedDaemonHost {
     static let shared = EmbeddedDaemonHost()
 
     private let lock = NSLock()
+    private let shutdownLock = NSLock()
     private let runtime: any EmbeddedDaemonRuntimeControlling
     private let cleanupLegacyAgent: () -> Void
     private let isExternalDaemonResponsive: () -> Bool
@@ -78,7 +88,7 @@ final class EmbeddedDaemonHost {
         lock.lock()
         defer { lock.unlock() }
 
-        guard !isShuttingDown else {
+        guard !shutdownLock.withLock({ isShuttingDown }) else {
             return .failed("应用正在退出")
         }
         if runtime.isRunning {
@@ -101,10 +111,20 @@ final class EmbeddedDaemonHost {
         }
     }
 
+    /// 仅在进程内嵌入式后台运行且独占 daemon 锁时返回内存快照；
+    /// 停止、尚未启动或由外部独立 `cicada-agent` 接管时返回 `nil`，由 UI 自动回退到 UDS。
+    /// 使用独立 `shutdownLock` 而非生命周期 `lock`，绝不因启动期 `cleanupLegacyAgent()` 阻塞主线程。
+    func currentUISnapshot() -> DaemonUISnapshotPayload? {
+        guard !shutdownLock.withLock({ isShuttingDown }), runtime.isRunning else {
+            return nil
+        }
+        return runtime.embeddedUISnapshot()
+    }
+
     func stop() {
+        shutdownLock.withLock { isShuttingDown = true }
         lock.lock()
         defer { lock.unlock() }
-        isShuttingDown = true
         runtime.stop()
     }
 
