@@ -6,6 +6,18 @@ import type { Env } from '@/types';
 import type { CommandRequest } from '@cicada/shared';
 import type { Logger } from '../logger';
 
+const UTF8_DECODER = new TextDecoder();
+
+/**
+ * 延迟合并到最终响应的头部变更项
+ */
+export interface PendingResponseHeader {
+  name: string;
+  value: string;
+  /** 为 true 时仅在响应尚未携带该头时写入（如安全头、X-Request-ID）。 */
+  ifAbsent?: boolean;
+}
+
 /**
  * 中间件上下文
  */
@@ -20,6 +32,92 @@ export interface MiddlewareContext {
   headers: Record<string, string>;
   executionContext?: ExecutionContext;
   validatedRequest?: CommandRequest;
+  /** requestSizeLimitMiddleware 单次流式读取后缓存的请求体字节，避免 Blob + new Request 二次缓冲。 */
+  rawBodyBytes?: Uint8Array;
+  /** 惰性解码后的 UTF-8 请求体文本。 */
+  rawBodyText?: string;
+  /**
+   * MiddlewarePipeline 注入的响应头变更队列：各中间件仅记录需附加的头，
+   * 由管道退出时一次性合并，避免每层重复 clone Headers/Response。
+   */
+  pendingResponseHeaders?: PendingResponseHeader[];
+}
+
+/**
+ * 读取请求头（优先读取显式传入的 context.headers 覆盖值，否则直读原生 request.headers，避免热路径 eager 拷贝整张头表）。
+ */
+export function readContextHeader(
+  context: MiddlewareContext,
+  lowerName: string
+): string | undefined {
+  return context.headers[lowerName] ?? context.request.headers.get(lowerName) ?? undefined;
+}
+
+export function decodeUtf8Body(bytes: Uint8Array): string {
+  return UTF8_DECODER.decode(bytes);
+}
+
+/**
+ * 解析当前请求的 JSON body：优先复用 requestSizeLimitMiddleware 缓存的字节/文本，
+ * 未经大小限制中间件（例如单测直调路由函数）时无缝回退到 `context.request.json()`。
+ */
+export async function parseContextJsonBody(context: MiddlewareContext): Promise<unknown> {
+  if (context.rawBodyText !== undefined) {
+    return JSON.parse(context.rawBodyText);
+  }
+  if (context.rawBodyBytes !== undefined) {
+    const text = UTF8_DECODER.decode(context.rawBodyBytes);
+    context.rawBodyText = text;
+    return JSON.parse(text);
+  }
+  return context.request.json();
+}
+
+/**
+ * 将待写入响应头一次性合并到响应（最多 1 次 Headers/Response 拷贝；WebSocket 升级响应或无变更时零拷贝透传）。
+ */
+export function applyPendingHeadersToResponse(
+  response: Response,
+  pending: readonly PendingResponseHeader[]
+): Response {
+  if (pending.length === 0 || isWebSocketUpgradeResponse(response)) {
+    return response;
+  }
+
+  const headers = new Headers(response.headers);
+  let mutated = false;
+  for (let i = 0; i < pending.length; i++) {
+    const item = pending[i];
+    if (item.ifAbsent) {
+      if (!headers.has(item.name)) {
+        headers.set(item.name, item.value);
+        mutated = true;
+      }
+    } else {
+      headers.set(item.name, item.value);
+      mutated = true;
+    }
+  }
+
+  if (!mutated) {
+    return response;
+  }
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
+ * 在保持 MiddlewareResult 形态的前提下替换响应对象。
+ */
+export function replaceMiddlewareResponse(
+  result: MiddlewareResult,
+  response: Response
+): MiddlewareResult {
+  return isControlResult(result) ? { ...result, response } : response;
 }
 
 /**

@@ -23,6 +23,8 @@ import {
   generateRequestId,
 } from './public-error-response';
 
+const EMPTY_HEADERS: Record<string, string> = Object.freeze({});
+
 /**
  * CicadaRelay App
  */
@@ -122,28 +124,33 @@ export class CicadaRelayApp {
   // eslint-disable-next-line no-undef
   async handle(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    const requestId = generateRequestId();
 
     const context: MiddlewareContext = {
       request,
       env,
-      requestId,
+      // requestIdMiddleware sets requestId on entry; avoid generating a throwaway ID here.
+      requestId: '',
       logger: this.logger,
       timestamp: Date.now(),
       url,
       method: request.method,
-      headers: this.parseHeaders(request.headers),
+      // Middleware reads headers lazily via request.headers.get() unless overridden in tests.
+      headers: EMPTY_HEADERS,
       executionContext: ctx,
     };
 
     try {
       const pipelineResponse = await this.pipeline.execute(context);
-      const response = enforcePublicServerErrorResponse(pipelineResponse, context.requestId);
+      const resolvedRequestId =
+        context.requestId.length > 0 ? context.requestId : generateRequestId();
+      const response = enforcePublicServerErrorResponse(pipelineResponse, resolvedRequestId);
 
       return response;
     } catch (error) {
+      const resolvedRequestId =
+        context.requestId.length > 0 ? context.requestId : generateRequestId();
       this.logger.error('Request handling failed', {
-        requestId: context.requestId,
+        requestId: resolvedRequestId,
         error: error as Error,
         context: {
           route: url.pathname.startsWith('/relay/') ? '/relay/:liveSession' : url.pathname,
@@ -156,7 +163,7 @@ export class CicadaRelayApp {
         tags: ['request', 'error'],
       });
 
-      return createPublicServerErrorResponse(context.requestId);
+      return createPublicServerErrorResponse(resolvedRequestId);
     }
   }
 
@@ -180,14 +187,6 @@ export class CicadaRelayApp {
 
   private async handleFavicon(_context: MiddlewareContext): Promise<Response> {
     return new Response(null, { status: 204 });
-  }
-
-  private parseHeaders(headers: Headers): Record<string, string> {
-    const result: Record<string, string> = {};
-    headers.forEach((value, key) => {
-      result[key.toLowerCase()] = value;
-    });
-    return result;
   }
 
   private sanitizeUrl(rawUrl: string): string {
