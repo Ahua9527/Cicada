@@ -45,10 +45,11 @@ if !isRunningTests, !SingleInstanceLaunchCoordinator.shouldLaunch(isManagedLaunc
 
 // Cicada.app 以 Hardened Runtime 非沙箱方式分发，以便通过 SMAppService 注册非沙箱
 // cicada-agent / cicada-sleephold 守护进程（macOS BTM 禁止沙箱 App 注册非沙箱 SMAppService 目标）。
+// `isSandboxEnabled` 为 `@autoclosure`，当 `requiresSandbox == false` 时不会触发 `/tmp/sandbox.test.*` 磁盘探测。
 let startupLaunchDecision = StartupLaunchPolicy.evaluate(
     isRunningTests: isRunningTests,
     isDebugBuild: isDebugBuild,
-    isSandboxEnabled: isRunningTests ? true : SandboxEnvironmentProbe().isSandboxEnabled(),
+    isSandboxEnabled: SandboxEnvironmentProbe().isSandboxEnabled(),
     allowsLocalUnsignedLaunch: allowsLocalUnsignedLaunch,
     requiresSandbox: false
 )

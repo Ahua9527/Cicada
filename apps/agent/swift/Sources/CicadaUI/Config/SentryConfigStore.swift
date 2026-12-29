@@ -9,6 +9,7 @@ import Foundation
 /// `save(_:)` 仅调用线程安全的 FileManager/UserDefaults API，可安全跨任务逃逸。
 public final class SentryConfigStore: @unchecked Sendable {
     private let path: String
+    internal var filePath: String { path }
     private let fm = FileManager.default
     private let legacyKey = "sentry.config"
     private let legacyDefaults: UserDefaults
@@ -63,9 +64,9 @@ public final class SentryConfigStore: @unchecked Sendable {
 }
 
 private extension JSONEncoder {
-    static var pretty: JSONEncoder {
+    static let pretty: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return encoder
-    }
+    }()
 }

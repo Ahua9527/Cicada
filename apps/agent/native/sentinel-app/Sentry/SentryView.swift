@@ -175,11 +175,12 @@ struct SentryView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appeared = false
+    @State private var isRenderingPaused = false
 
     var body: some View {
         ZStack {
             if sentry.isAlrming {
-                AlarmSunsetBackdrop(reduceMotion: reduceMotion)
+                AlarmSunsetBackdrop(reduceMotion: reduceMotion || isRenderingPaused)
                     .transition(.opacity)
                     .ignoresSafeArea()
                 Rectangle().fill(.ultraThinMaterial).opacity(0.42)
@@ -234,6 +235,9 @@ struct SentryView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .opacity(appeared ? 1 : 0)
         .scaleEffect(reduceMotion ? 1 : (appeared ? 1 : 0.96))
+        .onDisplayOrWindowPauseChanged { paused in
+            isRenderingPaused = paused
+        }
         .onAppear {
             DispatchQueue.main.async {
                 withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.4)) {

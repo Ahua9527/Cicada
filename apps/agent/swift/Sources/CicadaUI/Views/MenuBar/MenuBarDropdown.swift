@@ -26,6 +26,12 @@ public struct MenuBarDropdown: View {
             onDismissPopover: onDismissPopover,
             onQuit: onQuit
         )
+        .onAppear {
+            appModel.registerVisibleSurface()
+        }
+        .onDisappear {
+            appModel.unregisterVisibleSurface()
+        }
     }
 }
 
@@ -42,14 +48,15 @@ private struct MenuBarDropdownContent: View {
     let onQuit: () -> Void
 
     private var isDark: Bool { colorScheme == .dark }
+    private static let hardwareThumbnail: NSImage? = HardwareCutoutThumbnailCache.shared.thumbnail(
+        for: MacHardwareProfile.current.assetName
+    )
 
     var body: some View {
         VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
-            // 本机硬件瓷质状态微卡（自动匹配当前 Mac 型号）
+            // 本机硬件瓷质状态微卡（自动匹配当前 Mac 型号，使用 88px 下采样缩略图缓存避免 4MB 全图解码）
             HStack(spacing: DesignMetrics.Spacing.s3) {
-                Image(MacHardwareProfile.current.assetName, bundle: .module)
-                    .resizable()
-                    .scaledToFit()
+                hardwareCutoutImage
                     .frame(width: 44, height: 44)
                     .padding(4)
                     .background(CicadaPalette.recessedWell(isDark: isDark))
@@ -175,6 +182,19 @@ private struct MenuBarDropdownContent: View {
         .frame(width: 280)
         .task(id: "menubar-refresh") {
             await sentinels.refresh()
+        }
+    }
+
+    @ViewBuilder
+    private var hardwareCutoutImage: some View {
+        if let thumb = Self.hardwareThumbnail {
+            Image(nsImage: thumb)
+                .resizable()
+                .scaledToFit()
+        } else {
+            Image(MacHardwareProfile.current.assetName, bundle: .module)
+                .resizable()
+                .scaledToFit()
         }
     }
 

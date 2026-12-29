@@ -16,11 +16,29 @@ public struct DaemonStatus {
 }
 
 public final class DaemonManager {
-    private let runner: ProcessRunner
+    private let runner: any ProcessRunning
     private let fm = FileManager.default
+    private let plistPath: String
+    private let socketPath: String
+    private let daemonLabel: String
 
     public init(runner: ProcessRunner = ProcessRunner()) {
         self.runner = runner
+        self.plistPath = RuntimePaths.daemonPlistPath
+        self.socketPath = RuntimePaths.daemonSocketPath
+        self.daemonLabel = RuntimePaths.daemonLabel
+    }
+
+    init(
+        runner: any ProcessRunning,
+        plistPath: String = RuntimePaths.daemonPlistPath,
+        socketPath: String = RuntimePaths.daemonSocketPath,
+        daemonLabel: String = RuntimePaths.daemonLabel
+    ) {
+        self.runner = runner
+        self.plistPath = plistPath
+        self.socketPath = socketPath
+        self.daemonLabel = daemonLabel
     }
 
     public func install(sourceBinaryPath: String? = nil) throws {
@@ -106,18 +124,27 @@ public final class DaemonManager {
     }
 
     public func status() -> DaemonStatus {
-        let plistInstalled = fm.fileExists(atPath: RuntimePaths.daemonPlistPath)
-        let list = runner.run("/bin/launchctl", args: ["list"], timeoutMs: 5_000)
-        // 校验 launchctl list 第一列 PID 为真实正整数（排除已退出任务的 "-"），并探测 daemon.sock 兼容 SMAppService。
-        let launchdRunning = list.code == 0 && Self.hasLiveLaunchdPID(listOutput: list.stdout, label: RuntimePaths.daemonLabel)
-        let socketRunning = Self.isDaemonSocketAlive(path: RuntimePaths.daemonSocketPath)
-        let running = launchdRunning || socketRunning
+        // 优先探测本地 UDS 控制通道：进程存活时零子进程开销直接短路返回（兼容 SMAppService 与 LaunchAgent）。
+        if Self.isDaemonSocketAlive(path: socketPath) {
+            return DaemonStatus(
+                installed: true,
+                running: true,
+                plistPath: plistPath,
+                binaryPath: RuntimePaths.resolveDaemonSourceBinaryPath()
+            )
+        }
+
+        let plistInstalled = fm.fileExists(atPath: plistPath)
+        // 未连上 socket 时按 label 定向查询，避免拉取完整 launchd 任务表。
+        let targeted = runner.run("/bin/launchctl", args: ["list", daemonLabel], timeoutMs: 5_000)
+        let launchdRunning = targeted.code == 0 && Self.hasLiveLaunchdServicePID(serviceOutput: targeted.stdout)
+        let running = launchdRunning
         let installed = plistInstalled || running
 
         return DaemonStatus(
             installed: installed,
             running: running,
-            plistPath: RuntimePaths.daemonPlistPath,
+            plistPath: plistPath,
             binaryPath: RuntimePaths.resolveDaemonSourceBinaryPath()
         )
     }
@@ -127,6 +154,19 @@ public final class DaemonManager {
             let parts = rawLine.split(whereSeparator: { $0 == "\t" || $0 == " " })
             guard parts.count >= 3, parts[2] == Substring(label) else { continue }
             if let pid = Int(parts[0]), pid > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func hasLiveLaunchdServicePID(serviceOutput: String) -> Bool {
+        for rawLine in serviceOutput.split(separator: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("\"PID\""), let eqIdx = trimmed.firstIndex(of: "=") else { continue }
+            let rhs = trimmed[trimmed.index(after: eqIdx)...]
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t;"))
+            if let pid = Int(rhs), pid > 0 {
                 return true
             }
         }
@@ -208,7 +248,7 @@ public final class DaemonManager {
     }
 
     private func isListed() -> Bool {
-        let list = runner.run("/bin/launchctl", args: ["list"], timeoutMs: 5_000)
-        return list.code == 0 && list.stdout.contains(RuntimePaths.daemonLabel)
+        let list = runner.run("/bin/launchctl", args: ["list", daemonLabel], timeoutMs: 5_000)
+        return list.code == 0
     }
 }

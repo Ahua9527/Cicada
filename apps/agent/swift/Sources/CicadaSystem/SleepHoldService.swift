@@ -71,17 +71,27 @@ public enum SleepHoldControlError: Error, CustomStringConvertible {
 /// `request(_:)` 每次调用新建独立 fd，POSIX socket 调用本身线程安全，
 /// 无实例可变状态，故可安全跨 `Task.detached` 逃逸。
 public final class SleepHoldControlClient: @unchecked Sendable {
-    private let explicitSocketPath: String?
+    private enum SendAttemptError: Error {
+        case fallbackEligible(SleepHoldControlError)
+        case terminal(Error)
+    }
+
+    private let explicitSocketPaths: [String]?
     private let timeoutMs: Int
 
     public init(socketPath: String? = nil, timeoutMs: Int = 1000) {
-        self.explicitSocketPath = socketPath
+        self.explicitSocketPaths = socketPath.map { [$0] }
+        self.timeoutMs = timeoutMs
+    }
+
+    public init(socketPaths: [String], timeoutMs: Int = 1000) {
+        self.explicitSocketPaths = socketPaths
         self.timeoutMs = timeoutMs
     }
 
     private func candidateSocketPaths() -> [String] {
-        if let explicitSocketPath {
-            return [explicitSocketPath]
+        if let explicitSocketPaths {
+            return explicitSocketPaths
         }
         let primary = RuntimePaths.resolvedSleepHoldSocketPath()
         let secondary = (primary == RuntimePaths.systemSleepHoldSocketPath)
@@ -118,8 +128,14 @@ public final class SleepHoldControlClient: @unchecked Sendable {
         for targetPath in candidateSocketPaths() {
             do {
                 return try sendPayload(payload, to: targetPath)
-            } catch {
+            } catch let SendAttemptError.fallbackEligible(error) {
+                // 仅当目标 socket 不存在 (ENOENT) 或无监听者 (ECONNREFUSED) 时尝试备用路径；
+                // 对已连接但卡死的 socket（ETIMEDOUT/EAGAIN 等）立即失败，避免双倍 1000ms 超时与误掩盖根因。
                 lastError = error
+            } catch let SendAttemptError.terminal(error) {
+                throw error
+            } catch {
+                throw error
             }
         }
         throw lastError
@@ -128,7 +144,7 @@ public final class SleepHoldControlClient: @unchecked Sendable {
     private func sendPayload(_ payload: Data, to socketPath: String) throws -> SleepHoldControlResponse {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         if fd < 0 {
-            throw SleepHoldControlError.unavailable("sleephold socket create failed")
+            throw SendAttemptError.terminal(SleepHoldControlError.unavailable("sleephold socket create failed"))
         }
         defer { close(fd) }
 
@@ -140,7 +156,11 @@ public final class SleepHoldControlClient: @unchecked Sendable {
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        try copySocketPath(socketPath, into: &addr)
+        do {
+            try copySocketPath(socketPath, into: &addr)
+        } catch {
+            throw SendAttemptError.terminal(error)
+        }
 
         let connected = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -148,28 +168,37 @@ public final class SleepHoldControlClient: @unchecked Sendable {
             }
         }
         guard connected == 0 else {
-            throw SleepHoldControlError.unavailable(String(cString: strerror(errno)))
+            let err = errno
+            let controlError = SleepHoldControlError.unavailable(String(cString: strerror(err)))
+            if err == ENOENT || err == ECONNREFUSED {
+                throw SendAttemptError.fallbackEligible(controlError)
+            }
+            throw SendAttemptError.terminal(controlError)
         }
 
         let sent = payload.withUnsafeBytes {
             send(fd, $0.baseAddress, payload.count, 0)
         }
         guard sent > 0 else {
-            throw SleepHoldControlError.unavailable("sleephold send failed")
+            throw SendAttemptError.terminal(SleepHoldControlError.unavailable("sleephold send failed"))
         }
 
         var buffer = [UInt8](repeating: 0, count: 8192)
         let readSize = recv(fd, &buffer, buffer.count, 0)
         guard readSize > 0 else {
-            throw SleepHoldControlError.unavailable("sleephold timeout")
+            throw SendAttemptError.terminal(SleepHoldControlError.unavailable("sleephold timeout"))
         }
 
         let raw = String(decoding: buffer.prefix(Int(readSize)), as: UTF8.self)
         let line = raw.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? ""
         guard let data = line.data(using: .utf8) else {
-            throw SleepHoldControlError.invalidPayload
+            throw SendAttemptError.terminal(SleepHoldControlError.invalidPayload)
         }
-        return try JSONDecoder().decode(SleepHoldControlResponse.self, from: data)
+        do {
+            return try JSONDecoder().decode(SleepHoldControlResponse.self, from: data)
+        } catch {
+            throw SendAttemptError.terminal(error)
+        }
     }
 }
 

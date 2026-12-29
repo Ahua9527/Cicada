@@ -38,6 +38,15 @@ public struct LocalPolicy: Codable, Equatable, Sendable {
 public final class LocalPolicyStore: @unchecked Sendable {
     private let path: String
     private let fm: FileManager
+    private let lock = NSLock()
+    private let decoder = JSONDecoder()
+    private let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return encoder
+    }()
+    private var cachedStatKey: FileStatKey?
+    private var cachedPolicy: LocalPolicy?
 
     public init(path: String = RuntimePaths.localPolicyPath, fileManager: FileManager = .default) {
         self.path = path
@@ -45,13 +54,35 @@ public final class LocalPolicyStore: @unchecked Sendable {
     }
 
     public func load() -> LocalPolicy {
-        guard fm.fileExists(atPath: path),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let decoded = try? JSONDecoder().decode(LocalPolicy.self, from: data)
-        else {
-            return LocalPolicy()
+        lock.withLock {
+            switch FileStatKey.probe(path: path) {
+            case .missing:
+                cachedStatKey = nil
+                cachedPolicy = nil
+                return LocalPolicy()
+            case let .present(statKey):
+                if let cached = cachedPolicy, cachedStatKey == statKey {
+                    return cached
+                }
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                      let decoded = try? decoder.decode(LocalPolicy.self, from: data)
+                else {
+                    cachedStatKey = nil
+                    cachedPolicy = nil
+                    return LocalPolicy()
+                }
+                cachedStatKey = statKey
+                cachedPolicy = decoded
+                return decoded
+            case .error:
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                      let decoded = try? decoder.decode(LocalPolicy.self, from: data)
+                else {
+                    return LocalPolicy()
+                }
+                return decoded
+            }
         }
-        return decoded
     }
 
     public func save(_ policy: LocalPolicy) throws {
@@ -60,10 +91,23 @@ public final class LocalPolicyStore: @unchecked Sendable {
             defaultLeaseMinutes: policy.defaultLeaseMinutes,
             autoLockOnLeaseExpiry: policy.autoLockOnLeaseExpiry
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(clamped)
-        try AtomicFileWriter.writePrivate(data, to: path, fileManager: fm)
+        try lock.withLock {
+            let data = try encoder.encode(clamped)
+            do {
+                try AtomicFileWriter.writePrivate(data, to: path, fileManager: fm)
+            } catch {
+                cachedStatKey = nil
+                cachedPolicy = nil
+                throw error
+            }
+            if case let .present(statKey) = FileStatKey.probe(path: path) {
+                cachedStatKey = statKey
+                cachedPolicy = clamped
+            } else {
+                cachedStatKey = nil
+                cachedPolicy = nil
+            }
+        }
     }
 }
 

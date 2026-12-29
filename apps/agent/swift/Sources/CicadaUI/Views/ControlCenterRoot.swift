@@ -18,6 +18,12 @@ public struct ControlCenterRoot: View {
             sentinels: appModel.sentinels,
             sleepHold: appModel.sleepHold
         )
+        .onAppear {
+            appModel.registerVisibleSurface()
+        }
+        .onDisappear {
+            appModel.unregisterVisibleSurface()
+        }
     }
 }
 

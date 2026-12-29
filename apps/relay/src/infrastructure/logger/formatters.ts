@@ -12,6 +12,15 @@ export interface LogFormatter {
   format(entry: LogEntry): string;
 }
 
+const PROMOTED_CONTEXT_FIELDS = [
+  'route',
+  'status',
+  'error_type',
+  'duration_ms',
+  'do_operation',
+  'websocket_outcome',
+] as const;
+
 /**
  * JSON formatter - outputs structured JSON logs
  */
@@ -32,16 +41,11 @@ export class JsonFormatter implements LogFormatter {
     }
     if (entry.context) {
       logData.context = entry.context;
-      for (const field of [
-        'route',
-        'status',
-        'error_type',
-        'duration_ms',
-        'do_operation',
-        'websocket_outcome',
-      ] as const) {
-        if (entry.context[field] !== undefined) {
-          logData[field] = entry.context[field];
+      for (let i = 0; i < PROMOTED_CONTEXT_FIELDS.length; i++) {
+        const field = PROMOTED_CONTEXT_FIELDS[i];
+        const value = entry.context[field];
+        if (value !== undefined) {
+          logData[field] = value;
         }
       }
     }

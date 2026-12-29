@@ -86,9 +86,8 @@ struct NotchNotificationWindowView: View {
     }
 
     private var notch: some View {
-        Rectangle()
-            .foregroundStyle(.black)
-            .mask(notchBackgroundMaskGroup)
+        NotchBackgroundShape(cornerRadius: notchCornerRadius)
+            .fill(.black)
             .frame(
                 width: notchSize.width + notchCornerRadius * 2,
                 height: notchSize.height
@@ -98,42 +97,48 @@ struct NotchNotificationWindowView: View {
                 radius: 16
             )
     }
+}
 
-    private var notchBackgroundMaskGroup: some View {
-        Rectangle()
-            .foregroundStyle(.black)
-            .frame(
-                width: notchSize.width,
-                height: notchSize.height
-            )
-            .clipShape(.rect(
-                bottomLeadingRadius: notchCornerRadius,
-                bottomTrailingRadius: notchCornerRadius
-            ))
-            .overlay { concaveEarMask(isLeading: true) }
-            .overlay { concaveEarMask(isLeading: false) }
+/// 单路径矢量刘海轮廓（左右凹耳 + 底部圆角），替代 `.mask` + 双 `compositingGroup` + 双 `destinationOut` 离屏合成层。
+struct NotchBackgroundShape: Shape {
+    var cornerRadius: CGFloat
+
+    var animatableData: CGFloat {
+        get { cornerRadius }
+        set { cornerRadius = newValue }
     }
 
-    private func concaveEarMask(isLeading: Bool) -> some View {
-        let horizontalOffset = notchCornerRadius + vm.spacing - 0.5
-        return ZStack(alignment: isLeading ? .topTrailing : .topLeading) {
-            Rectangle()
-                .frame(width: notchCornerRadius, height: notchCornerRadius)
-                .foregroundStyle(.black)
-            Rectangle()
-                .clipShape(.rect(
-                    topLeadingRadius: isLeading ? 0 : notchCornerRadius,
-                    topTrailingRadius: isLeading ? notchCornerRadius : 0
-                ))
-                .foregroundStyle(.white)
-                .frame(
-                    width: notchCornerRadius + vm.spacing,
-                    height: notchCornerRadius + vm.spacing
-                )
-                .blendMode(.destinationOut)
-        }
-        .compositingGroup()
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isLeading ? .topLeading : .topTrailing)
-        .offset(x: isLeading ? -horizontalOffset : horizontalOffset, y: -0.5)
+    func path(in rect: CGRect) -> Path {
+        let r = min(cornerRadius, rect.width / 4, rect.height / 2)
+        guard r > 0 else { return Path(rect) }
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        // 左凹耳：顶边向右相切后平滑下折进入左侧壁
+        p.addArc(
+            tangent1End: CGPoint(x: rect.minX + r, y: rect.minY),
+            tangent2End: CGPoint(x: rect.minX + r, y: rect.minY + r),
+            radius: r
+        )
+        // 左下圆角
+        p.addArc(
+            tangent1End: CGPoint(x: rect.minX + r, y: rect.maxY),
+            tangent2End: CGPoint(x: rect.minX + 2 * r, y: rect.maxY),
+            radius: r
+        )
+        // 右下圆角
+        p.addArc(
+            tangent1End: CGPoint(x: rect.maxX - r, y: rect.maxY),
+            tangent2End: CGPoint(x: rect.maxX - r, y: rect.maxY - r),
+            radius: r
+        )
+        // 右凹耳：右侧壁向上相切后平滑外折至右上顶角
+        p.addArc(
+            tangent1End: CGPoint(x: rect.maxX - r, y: rect.minY),
+            tangent2End: CGPoint(x: rect.maxX, y: rect.minY),
+            radius: r
+        )
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        p.closeSubpath()
+        return p
     }
 }

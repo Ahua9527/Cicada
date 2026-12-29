@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1320" />
+<title>Cicada System Architecture</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1320px;
+    height: 880px;
+    overflow: hidden;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Inter", Roboto, "Helvetica Neue", Arial, sans-serif;
+    color: #0F172A;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .canvas {
+    position: relative;
+    width: 1320px;
+    height: 880px;
+    background: linear-gradient(180deg, #F8FAFC 0%, #F1F5F9 100%);
+    border: 1px solid #E2E8F0;
+    border-radius: 20px;
+    overflow: hidden;
+  }
+
+  .canvas::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(#CBD5E1 1px, transparent 1px);
+    background-size: 24px 24px;
+    opacity: 0.42;
+    pointer-events: none;
+  }
+
+  .header {
+    position: absolute;
+    top: 22px;
+    left: 36px;
+    right: 36px;
+    height: 58px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    z-index: 2;
+  }
+
+  .brand {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .brand-logo {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #059669 0%, #0D9488 100%);
+    color: #FFFFFF;
+    font-weight: 800;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    letter-spacing: -0.02em;
+    box-shadow: 0 2px 6px rgba(5, 150, 105, 0.28);
+  }
+
+  .brand-title {
+    font-size: 22px;
+    font-weight: 750;
+    letter-spacing: -0.025em;
+    color: #0F172A;
+  }
+
+  .brand-badge {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #047857;
+    background: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    padding: 2px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  .brand-sub {
+    font-size: 12.5px;
+    color: #475569;
+    white-space: nowrap;
+  }
+
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+    padding: 9px 16px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    flex-shrink: 0;
+  }
+
+  .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #334155;
+    white-space: nowrap;
+  }
+
+  .legend-line {
+    width: 18px;
+    height: 3px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+  .legend-line.indigo { background: #4F46E5; }
+  .legend-line.emerald { background: #059669; }
+  .legend-line.amber { background: #D97706; }
+  .legend-line.slate {
+    background: repeating-linear-gradient(90deg, #64748B 0 5px, transparent 5px 8px);
+  }
+
+  .col-label {
+    position: absolute;
+    top: 96px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #64748B;
+    z-index: 2;
+  }
+  .col-label.left { left: 38px; }
+  .col-label.center { left: 452px; }
+  .col-label.right { left: 980px; }
+
+  .card {
+    position: absolute;
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 14px;
+    padding: 14px 16px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.03);
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .card.indigo {
+    border-color: #C7D2FE;
+    box-shadow: 0 4px 16px rgba(79, 70, 229, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+  .card.vps {
+    border: 1.5px solid #818CF8;
+    background: linear-gradient(180deg, #FFFFFF 0%, #FAFBFF 100%);
+    box-shadow: 0 8px 24px rgba(79, 70, 229, 0.10), 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .card.emerald {
+    border: 1.5px solid #6EE7B7;
+    background: linear-gradient(180deg, #FFFFFF 0%, #F4FBF8 100%);
+    box-shadow: 0 6px 20px rgba(5, 150, 105, 0.09), 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .card.amber {
+    border-color: #FCD34D;
+    background: linear-gradient(180deg, #FFFFFF 0%, #FFFDF7 100%);
+    box-shadow: 0 4px 16px rgba(217, 119, 6, 0.07), 0 1px 2px rgba(15, 23, 42, 0.03);
+  }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .card-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .dot.indigo { background: #4F46E5; }
+  .dot.emerald { background: #059669; }
+  .dot.amber { background: #D97706; }
+  .dot.slate { background: #475569; }
+
+  .card-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: #0F172A;
+    letter-spacing: -0.015em;
+    white-space: nowrap;
+  }
+
+  .pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .pill.indigo { background: #EEF2FF; color: #4338CA; border: 1px solid #C7D2FE; }
+  .pill.emerald { background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0; }
+  .pill.amber { background: #FFFBEB; color: #B45309; border: 1px solid #FDE68A; }
+  .pill.slate { background: #F1F5F9; color: #475569; border: 1px solid #E2E8F0; }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .chip {
+    font-size: 10px;
+    font-weight: 600;
+    color: #334155;
+    background: #F1F5F9;
+    border: 1px solid #E2E8F0;
+    padding: 2px 6.5px;
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+
+  .list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 5.5px;
+  }
+
+  .list li {
+    position: relative;
+    padding-left: 12px;
+    font-size: 11.4px;
+    line-height: 1.42;
+    color: #334155;
+  }
+
+  .list li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 5.5px;
+    width: 4.5px;
+    height: 4.5px;
+    border-radius: 50%;
+    background: #94A3B8;
+  }
+  .card.emerald .list li::before { background: #10B981; }
+  .card.indigo .list li::before, .card.vps .list li::before { background: #6366F1; }
+  .card.amber .list li::before { background: #F59E0B; }
+
+  code {
+    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.3px;
+    background: #F1F5F9;
+    color: #0F172A;
+    padding: 1px 4px;
+    border-radius: 4px;
+    border: 1px solid #E2E8F0;
+    white-space: nowrap;
+  }
+
+  .subgrid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  .subtile {
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 10px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .subtile-title {
+    font-size: 11.8px;
+    font-weight: 700;
+    color: #1E293B;
+  }
+
+  .subtile-desc {
+    font-size: 10.8px;
+    line-height: 1.38;
+    color: #475569;
+  }
+
+  .vps-footer {
+    margin-top: auto;
+    background: #EEF2FF;
+    border: 1px solid #C7D2FE;
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 10.8px;
+    font-weight: 600;
+    color: #3730A3;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    white-space: nowrap;
+  }
+
+  .cache-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  .cache-row {
+    background: #FFFFFF;
+    border: 1px solid #D1FAE5;
+    border-radius: 10px;
+    padding: 8px 11px;
+  }
+
+  .cache-row-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #065F46;
+    margin-bottom: 2px;
+  }
+
+  .cache-row-desc {
+    font-size: 10.8px;
+    line-height: 1.38;
+    color: #334155;
+  }
+
+  /* Column 1: x=36..342 (w=306) */
+  #card-agents { left: 36px; top: 120px; width: 306px; height: 184px; }
+  #card-ios    { left: 36px; top: 324px; width: 306px; height: 294px; }
+  #card-localui { left: 36px; top: 638px; width: 306px; height: 190px; }
+
+  /* Column 2: x=450..870 (w=420) */
+  #card-relay  { left: 450px; top: 120px; width: 420px; height: 344px; }
+  #card-runtime { left: 450px; top: 538px; width: 420px; height: 290px; }
+
+  /* Column 3: x=978..1284 (w=306) */
+  #card-shield { left: 978px; top: 120px; width: 306px; height: 220px; }
+  #card-sentry { left: 978px; top: 360px; width: 306px; height: 230px; }
+  #card-power  { left: 978px; top: 610px; width: 306px; height: 218px; }
+
+  .connectors {
+    position: absolute;
+    inset: 0;
+    width: 1320px;
+    height: 880px;
+    z-index: 3;
+    pointer-events: none;
+  }
+
+  .edge-label {
+    position: absolute;
+    z-index: 4;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2.5px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    transform: translate(-50%, -50%);
+  }
+  .edge-label.indigo { background: #EEF2FF; color: #3730A3; border: 1px solid #C7D2FE; }
+  .edge-label.emerald { background: #ECFDF5; color: #065F46; border: 1px solid #6EE7B7; }
+  .edge-label.amber { background: #FFFBEB; color: #92400E; border: 1px solid #FCD34D; }
+  .edge-label.slate { background: #FFFFFF; color: #334155; border: 1px solid #CBD5E1; }
+
+  .footnote {
+    position: absolute;
+    bottom: 16px;
+    left: 38px;
+    right: 38px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: #64748B;
+    z-index: 2;
+  }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="header">
+    <div class="brand">
+      <div class="brand-row">
+        <div class="brand-logo">CI</div>
+        <div class="brand-title">Cicada</div>
+        <span class="brand-badge">System Architecture</span>
+      </div>
+      <div class="brand-sub">Multi-Mac remote control · Optical Privacy Shield · Away Sentry · Clamshell keep-awake · Remote MCP</div>
+    </div>
+    <div class="legend">
+      <div class="legend-item"><span class="legend-line indigo"></span>Relay / MCP</div>
+      <div class="legend-item"><span class="legend-line emerald"></span>Direct LAN / VPN</div>
+      <div class="legend-item"><span class="legend-line amber"></span>Lock &amp; Sentry</div>
+      <div class="legend-item"><span class="legend-line slate"></span>Outbound WS</div>
+    </div>
+  </div>
+
+  <div class="col-label left">1 · Controllers &amp; AI Agents</div>
+  <div class="col-label center">2 · Self-Hosted Relay &amp; In-Process Mac Runtime</div>
+  <div class="col-label right">3 · Native macOS Protection &amp; Power</div>
+
+  <!-- Column 1 -->
+  <div id="card-agents" class="card indigo">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot indigo"></span><div class="card-title">AI Agents</div></div>
+      <span class="pill indigo">Streamable MCP</span>
+    </div>
+    <div class="chips">
+      <span class="chip">Claude Code</span>
+      <span class="chip">Codex</span>
+      <span class="chip">Cursor</span>
+      <span class="chip">T3 Code</span>
+    </div>
+    <ul class="list">
+      <li>Calls <code>POST /mcp</code> with scoped <code>cicada_tk_*</code> grant</li>
+      <li>6 fixed tools across multiple Macs via <code>device_id</code></li>
+      <li>Fail-fast when offline — zero remote shell</li>
+    </ul>
+  </div>
+
+  <div id="card-ios" class="card emerald">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot emerald"></span><div class="card-title">iOS UIKit Workbench</div></div>
+      <span class="pill emerald">CicadaClientCore</span>
+    </div>
+    <div class="chips">
+      <span class="chip">Bonjour</span>
+      <span class="chip">LAN &gt; VPN &gt; Relay</span>
+      <span class="chip">Ed25519 Pinning</span>
+    </div>
+    <ul class="list">
+      <li>2-step QR / 6-digit pairing (X25519 + AES-GCM)</li>
+      <li>Priority route selector with high-risk sticky lock</li>
+      <li>Direct LAN / VPN commands signed via HMAC-SHA256</li>
+      <li>Auto-syncs Mac-signed Relay URL on LAN refresh</li>
+      <li>One-tap screen-off locks, arms Sentry &amp; sleeps display</li>
+    </ul>
+  </div>
+
+  <div id="card-localui" class="card">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot slate"></span><div class="card-title">Mac Control &amp; CLI</div></div>
+      <span class="pill slate">Cicada.app · cicada</span>
+    </div>
+    <ul class="list">
+      <li>Gallery UI, menu bar popover &amp; notch notifications</li>
+      <li>Starts control runtime automatically in-process</li>
+      <li><code>cicada grant create --mcp</code> issues <code>cicada_tk_*</code></li>
+    </ul>
+  </div>
+
+  <!-- Column 2 -->
+  <div id="card-relay" class="card vps">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot indigo"></span><div class="card-title">Self-Hosted Serverless Relay</div></div>
+      <span class="pill indigo">Cloudflare Workers · DO</span>
+    </div>
+    <div class="subgrid">
+      <div class="subtile">
+        <div class="subtile-title">Control &amp; MCP Gateway</div>
+        <div class="subtile-desc"><code>POST /v1/control/command</code> &amp; <code>POST /mcp</code>, scope &amp; deadline checks</div>
+      </div>
+      <div class="subtile">
+        <div class="subtile-title">Global Registry DO</div>
+        <div class="subtile-desc"><code>__cicada_device_registry__</code>, pinned Ed25519 keys &amp; SHA-256 grants</div>
+      </div>
+      <div class="subtile">
+        <div class="subtile-title">Per-Device Room DO</div>
+        <div class="subtile-desc">Holds live outbound Mac WebSocket (<code>/relay/:id</code>) &amp; timeout alarms</div>
+      </div>
+      <div class="subtile">
+        <div class="subtile-title">Paired Auto-Enrollment</div>
+        <div class="subtile-desc">Verifies Mac-signed <code>x-agent-pairing</code> or v2 admin enrollment code</div>
+      </div>
+    </div>
+    <div class="vps-footer">
+      <span>No Offline Queueing</span>
+      <span>Tokens Stored as SHA-256 Hash Only</span>
+    </div>
+  </div>
+
+  <div id="card-runtime" class="card emerald">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot emerald"></span><div class="card-title">In-Process Mac Control Runtime</div></div>
+      <span class="pill emerald">CicadaDaemonRuntime</span>
+    </div>
+    <div class="cache-rows">
+      <div class="cache-row">
+        <div class="cache-row-title">Discovery Never Equals Authorization</div>
+        <div class="cache-row-desc">Bonjour <code>_cicada._tcp</code> advertises metadata only; requires Mac user approval</div>
+      </div>
+      <div class="cache-row">
+        <div class="cache-row-title">Direct LAN / VPN Server &amp; Local UDS</div>
+        <div class="cache-row-desc"><code>POST /v1/local/command</code> (nonce replay defense) &amp; <code>~/.cicada/run/daemon.sock</code></div>
+      </div>
+      <div class="cache-row">
+        <div class="cache-row-title">Dual Policy &amp; Fixed Native Boundary</div>
+        <div class="cache-row-desc">Re-checks <code>ClientGrantStore</code> + <code>LocalPolicyStore</code>; 13 fixed native commands</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Column 3 -->
+  <div id="card-shield" class="card indigo">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot indigo"></span><div class="card-title">Optical Privacy Shield</div></div>
+      <span class="pill indigo">3 Metal Materials</span>
+    </div>
+    <div class="chips">
+      <span class="chip">Sheer Silk</span>
+      <span class="chip">Fluted Glass</span>
+      <span class="chip">Rain Fog</span>
+    </div>
+    <ul class="list">
+      <li>Live solar geometry &amp; Apple WeatherKit light</li>
+      <li><code>CGEvent</code> filter blocks local input; Touch ID unlock</li>
+      <li><code>sharingType = .none</code> keeps remote desktop active</li>
+      <li>Auto-escalates to system lock after 3 failed attempts</li>
+    </ul>
+  </div>
+
+  <div id="card-sentry" class="card amber">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot amber"></span><div class="card-title">Away Sentry</div></div>
+      <span class="pill amber">SkyLight Overlay</span>
+    </div>
+    <div class="chips">
+      <span class="chip">Lid</span>
+      <span class="chip">Power</span>
+      <span class="chip">Network</span>
+      <span class="chip">Camera &amp; Bark</span>
+    </div>
+    <ul class="list">
+      <li>Monitors physical tampering on macOS lock screen</li>
+      <li>Escalating speaker alarm, clip recording &amp; Bark push</li>
+      <li><code>sleep_displays</code> locks, dismisses curtain &amp; sleeps screen</li>
+      <li>Unlocks once via macOS login — zero double-unlock</li>
+    </ul>
+  </div>
+
+  <div id="card-power" class="card emerald">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot emerald"></span><div class="card-title">Power &amp; Clamshell</div></div>
+      <span class="pill emerald">IOPM · SleepHold</span>
+    </div>
+    <div class="chips">
+      <span class="chip">30m – 4h Lease</span>
+      <span class="chip">Continuous</span>
+      <span class="chip">Lid-Close</span>
+    </div>
+    <ul class="list">
+      <li>Per-owner power assertions (<code>manual</code> &amp; <code>sentry</code>)</li>
+      <li>Optional <code>SMAppService.daemon</code> (<code>cicada-sleephold</code>)</li>
+      <li>30s <code>SleepDisabled</code> lease with 15s heartbeat auto-expiry</li>
+    </ul>
+  </div>
+
+  <!-- SVG Connectors (Zero Crossings) -->
+  <svg class="connectors" viewBox="0 0 1320 880" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4F46E5" />
+      </marker>
+      <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669" />
+      </marker>
+      <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706" />
+      </marker>
+      <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748B" />
+      </marker>
+    </defs>
+
+    <!-- 1. AI Agents -> Serverless Relay (/mcp) -->
+    <path d="M 342 212 L 448 212" stroke="#4F46E5" stroke-width="2.2" marker-end="url(#arr-indigo)" />
+
+    <!-- 2. iOS Workbench -> Serverless Relay (/v1/control/command fallback) -->
+    <path d="M 342 396 L 448 396" stroke="#4F46E5" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr-indigo)" />
+
+    <!-- 3. iOS Workbench -> Mac Control Runtime (Direct LAN / VPN) -->
+    <path d="M 342 576 L 448 576" stroke="#059669" stroke-width="2.6" marker-end="url(#arr-emerald)" />
+
+    <!-- 4. Mac Control Center / CLI -> Mac Control Runtime (UDS) -->
+    <path d="M 342 733 L 448 733" stroke="#64748B" stroke-width="2" marker-end="url(#arr-slate)" />
+
+    <!-- 5. Mac Control Runtime -> Serverless Relay (Outbound WebSocket) -->
+    <path d="M 660 538 L 660 466" stroke="#64748B" stroke-width="2.1" stroke-dasharray="5 4" marker-end="url(#arr-slate)" />
+
+    <!-- 6. Mac Control Runtime -> Optical Privacy Shield -->
+    <path d="M 870 582 L 906 582 Q 916 582 916 572 L 916 240 Q 916 230 926 230 L 976 230"
+          stroke="#4F46E5" stroke-width="2.1" marker-end="url(#arr-indigo)" />
+
+    <!-- 7. Mac Control Runtime -> Away Sentry & Lock Guard -->
+    <path d="M 870 648 L 932 648 Q 942 648 942 638 L 942 485 Q 942 475 952 475 L 976 475"
+          stroke="#D97706" stroke-width="2.1" marker-end="url(#arr-amber)" />
+
+    <!-- 8. Mac Control Runtime -> Keep-Awake & Clamshell Hold -->
+    <path d="M 870 724 L 976 724" stroke="#059669" stroke-width="2.4" marker-end="url(#arr-emerald)" />
+  </svg>
+
+  <div class="edge-label indigo" style="left: 395px; top: 192px;">POST /mcp</div>
+  <div class="edge-label indigo" style="left: 395px; top: 376px;">Relay HTTPS</div>
+  <div class="edge-label emerald" style="left: 395px; top: 556px;">LAN / VPN</div>
+  <div class="edge-label slate" style="left: 395px; top: 713px;">daemon.sock</div>
+
+  <div class="edge-label slate" style="left: 660px; top: 502px;">Outbound WSS · Ed25519</div>
+
+  <div class="edge-label indigo" style="left: 924px; top: 210px;">sentinel.sock</div>
+  <div class="edge-label amber" style="left: 912px; top: 628px;">Lock · Sentry</div>
+  <div class="edge-label emerald" style="left: 924px; top: 704px;">IOPM · SleepHold</div>
+
+  <div class="footnote">
+    <span>Mac connects outbound-only to Relay — zero inbound port forwarding; LAN/VPN works completely offline without Relay.</span>
+    <span>Cicada · Open-source macOS / iOS / MCP control workbench (MIT)</span>
+  </div>
+</div>
+</body>
+</html>

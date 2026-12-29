@@ -3,8 +3,8 @@ import Foundation
 /// UI 展示模型定义，按 Design.md §9.1。
 
 /// 就绪度检查项。
-struct ReadinessItem: Identifiable {
-    let id = UUID()
+struct ReadinessItem: Identifiable, Equatable {
+    var id: String { key }
     let key: String        // "triggers"/"notifications"/"camera"/"activation"
     let label: String
     let status: ReadinessStatus
@@ -12,15 +12,15 @@ struct ReadinessItem: Identifiable {
 }
 
 /// 就绪度状态。
-enum ReadinessStatus {
+enum ReadinessStatus: Equatable {
     case ok
     case warn
     case off
 }
 
 /// 诊断信息条目。
-struct Diagnostic: Identifiable {
-    let id = UUID()
+struct Diagnostic: Identifiable, Equatable {
+    var id: String { motionKey }
     let level: DiagLevel   // .warn / .danger
     let message: String
 
@@ -35,14 +35,14 @@ struct Diagnostic: Identifiable {
 }
 
 /// 诊断级别。
-enum DiagLevel {
+enum DiagLevel: Equatable {
     case warn
     case danger
 }
 
 /// SleepHold 数据卡片展示模型。
-struct SleepHoldCellData: Identifiable {
-    let id = UUID()
+struct SleepHoldCellData: Identifiable, Equatable {
+    var id: String { label }
     let label: String
     let value: String
     let isMono: Bool
@@ -53,8 +53,8 @@ struct SleepHoldCellData: Identifiable {
 ///
 /// `public` 暴露：宿主在 `MaintenanceHostInjections` 中构造 `[FolderAction]` 注入
 /// `FolderGrid`（`@Environment(\.folderActions)`），需要跨模块引用此类型。
-public struct FolderAction: Identifiable {
-    public let id = UUID()
+public struct FolderAction: Identifiable, Equatable {
+    public var id: String { label }
     public let systemImage: String
     public let label: String
     public let isDanger: Bool
@@ -74,5 +74,13 @@ public struct FolderAction: Identifiable {
         self.isDanger = isDanger
         self.requiresHoldConfirmation = requiresHoldConfirmation
         self.action = action
+    }
+
+    public static func == (lhs: FolderAction, rhs: FolderAction) -> Bool {
+        lhs.id == rhs.id
+            && lhs.systemImage == rhs.systemImage
+            && lhs.label == rhs.label
+            && lhs.isDanger == rhs.isDanger
+            && lhs.requiresHoldConfirmation == rhs.requiresHoldConfirmation
     }
 }

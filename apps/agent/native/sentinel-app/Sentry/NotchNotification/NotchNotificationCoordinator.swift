@@ -37,6 +37,10 @@ final class NotchNotificationCoordinator: ObservableObject, SentinelNotification
         pendingNotifications.count
     }
 
+    var hasWindowController: Bool {
+        windowController != nil
+    }
+
     func start() {
         if pairingObserver == nil {
             let app = AppModel.shared
@@ -150,6 +154,7 @@ final class NotchNotificationCoordinator: ObservableObject, SentinelNotification
     }
 
     private func handleScreenParametersChanged() {
+        guard windowController != nil else { return }
         if isNotificationInFlight {
             needsWindowRebuild = true
         } else {
