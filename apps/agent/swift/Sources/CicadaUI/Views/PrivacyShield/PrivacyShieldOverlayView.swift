@@ -261,7 +261,7 @@ public struct PrivacyShieldOverlayView: View {
                         if enablePassiveTouchID {
                             EmbeddedPassiveTouchIDView(
                                 isEnabled: model.isEngaged,
-                                isPaused: model.isUnlocking || !showUnlockPill,
+                                isPaused: model.isUnlocking || model.inputMode == .suspended || !showUnlockPill,
                                 onArmedChanged: { passiveTouchIDArmed = $0 },
                                 onAuthenticated: { model.completeAuthenticatedUnlock() },
                                 onFailedAttempt: { model.recordFailedUnlockAttempt(reason: "指纹未匹配") },

@@ -585,7 +585,7 @@ public final class GallerySegmentedControl: UIControl, UIGestureRecognizerDelega
     public func setSelectedIndex(_ index: Int, animated: Bool = true) {
         guard index >= 0, index < items.count else { return }
         selectedSegmentIndex = index
-        updateAppearance(animated: animated)
+        if !isDraggingThumb { updateAppearance(animated: animated) }
     }
 
     public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -762,7 +762,7 @@ public final class GallerySegmentedControl: UIControl, UIGestureRecognizerDelega
 /// - 左侧向右侧充盈的「蝉翼翡翠青」高光流液柱 + 前沿竖向触控拨杆 `|`
 /// - 左侧动态旋转表盘指针 + 轨道微刻度点 + 右侧 `4h` 像素级双层裁切反色
 public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
-    public var minimumMinutes: Int = 15
+    public var minimumMinutes: Int = 30
     public var maximumMinutes: Int = 240
     public var stepMinutes: Int = 15
     public private(set) var minutes: Int = 120
@@ -1022,6 +1022,7 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
     }
 
     private var preDragMinutes: Int?
+    var isAdjusting: Bool { preDragMinutes != nil }
 
     public override func accessibilityIncrement() {
         let next = min(maximumMinutes, minutes + stepMinutes)
@@ -1241,8 +1242,9 @@ public final class CicadaFluidToggleView: UIControl, UIGestureRecognizerDelegate
 
     public func setOn(_ on: Bool, animated: Bool) {
         isOn = on
-        progress = on ? 1 : 0
         accessibilityValue = on ? "已开启" : "已关闭"
+        guard !isDragging else { return }
+        progress = on ? 1 : 0
         if animated {
             animateThumbTransition(to: progress)
         } else {
@@ -1350,7 +1352,7 @@ public final class CicadaFluidToggleView: UIControl, UIGestureRecognizerDelegate
             layoutToggle(stretch: max(0.35, speed))
         case .ended, .cancelled, .failed:
             isDragging = false
-            let next = progress >= 0.5
+            let next = gesture.state == .ended ? progress >= 0.5 : isOn
             let changed = next != isOn
             isOn = next
             accessibilityValue = next ? "已开启" : "已关闭"

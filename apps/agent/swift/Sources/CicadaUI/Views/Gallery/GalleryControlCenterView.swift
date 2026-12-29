@@ -71,8 +71,6 @@ struct GalleryControlCenterView: View {
     @State private var isDraggingLeaseSlider = false
     @State private var copiedPairCode = false
     @State private var copiedDaemonCmd = false
-    @State private var pendingGrantShieldScope = true
-    @State private var pendingGrantHighRiskScope = true
 
     // 远程连接保存反馈
     @State private var connectionSaveBanner: (ok: Bool, text: String)?
@@ -206,7 +204,6 @@ struct GalleryControlCenterView: View {
                     isDark: isDark,
                     onConfirm: {
                         showLockConfirmSheet = false
-                        appModel.privacyShield.disengage()
                         appModel.privacyShield.onEscalateToSystemLock?()
                     },
                     onCancel: {
@@ -445,20 +442,16 @@ struct GalleryControlCenterView: View {
                         .onDisappear { sleepGuardRequest = nil }
 
                         MicroBentoTile(
-                            title: "离席守护",
+                            title: "锁屏时自动守护",
                             value: appModel.config.sentry.hasTriggerEnabled
-                                ? (appModel.config.sentry.hasNotificationEnabled ? "锁屏即守护" : "未配告警方式")
+                                ? (appModel.config.sentry.hasNotificationEnabled ? "已开启" : "未配告警方式")
                                 : "已关闭",
                             systemImage: "eye",
                             activeSystemImage: "eye.fill",
                             isOn: appModel.config.sentry.hasTriggerEnabled,
                             isDark: isDark
                         ) { newState in
-                            if !hardware.isDesktop {
-                                appModel.config.sentry.sentryTriggersLidEnabled = newState
-                            }
-                            appModel.config.sentry.sentryTriggersPowerEnabled = newState
-                            appModel.config.sentry.sentryTriggersInternetEnabled = newState
+                            appModel.config.sentry.setDefaultTriggers(enabled: newState)
                             if newState && !appModel.config.sentry.hasNotificationEnabled {
                                 appModel.config.sentry.sentryAlarmsSoundsEnabled = true
                                 appModel.localInstrument.toastMessage = "已开启离席守护与本机告警音（可在设置中配置 Bark 手机推送）"
@@ -469,7 +462,8 @@ struct GalleryControlCenterView: View {
                     HStack(spacing: DesignMetrics.Spacing.s4) {
                         MicroBentoTile(
                             title: "同网直连",
-                            value: appModel.localInstrument.bonjourEnabled ? "局域网可发现" : "已关闭",
+                            value: appModel.localInstrument.isLocalNetworkReady ? "局域网可发现"
+                                : (appModel.localInstrument.bonjourEnabled ? "等待后台服务" : "已关闭"),
                             systemImage: "wifi",
                             activeSystemImage: "wifi",
                             isOn: appModel.localInstrument.bonjourEnabled,
@@ -481,7 +475,7 @@ struct GalleryControlCenterView: View {
 
                         MicroBentoTile(
                             title: "到期自动锁屏",
-                            value: appModel.localInstrument.autoLockOnLeaseExpiry ? "租约到期锁屏" : "仅恢复休眠",
+                            value: appModel.localInstrument.autoLockOnLeaseExpiry ? "计时结束后锁屏" : "仅结束计时",
                             systemImage: "lock.rotation",
                             activeSystemImage: "lock.fill",
                             isOn: appModel.localInstrument.autoLockOnLeaseExpiry,
@@ -528,12 +522,6 @@ struct GalleryControlCenterView: View {
                     case .awake:
                         if privacyShield.isEngaged {
                             Task { await privacyShield.requestUnlock() }
-                        }
-                        if appModel.sentinels.state == .running || appModel.sentinels.state == .warning {
-                            Task {
-                                await appModel.sentinels.stop()
-                                await appModel.sentinels.refresh()
-                            }
                         }
                     case .privacyShield:
                         if !privacyShield.isEngaged { privacyShield.toggle() }
@@ -758,11 +746,9 @@ struct GalleryControlCenterView: View {
                                         Text(pending.clientName)
                                             .font(CicadaTypography.cardTitle)
                                             .foregroundStyle(inkPrimary)
-                                        Text("ID: \(pending.clientId)")
-                                            .font(CicadaTypography.code)
+                                        Text("请求控制这台 Mac")
+                                            .font(CicadaTypography.caption)
                                             .foregroundStyle(inkSecondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
                                     }
                                     Spacer()
                                     Button {
@@ -773,22 +759,11 @@ struct GalleryControlCenterView: View {
                                     .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
 
                                     Button {
-                                        var scopes: [ControlScope] = [.readStatus, .controlWorkSession]
-                                        if pendingGrantShieldScope { scopes.append(.controlPrivacyShield) }
-                                        if pendingGrantHighRiskScope { scopes.append(.systemHighRisk) }
-                                        appModel.localInstrument.approvePendingPairing(requestId: pending.requestId, scopes: scopes)
+                                        appModel.localInstrument.approvePendingPairing(requestId: pending.requestId)
                                     } label: {
-                                        Text("允许连接").padding(.horizontal, DesignMetrics.Spacing.s4)
+                                        Text("允许控制").padding(.horizontal, DesignMetrics.Spacing.s4)
                                     }
                                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 30))
-                                }
-
-                                HStack(spacing: 6) {
-                                    Text("允许功能：")
-                                        .font(CicadaTypography.caption)
-                                        .foregroundStyle(inkSecondary)
-                                    scopeToggleChip("隐私幕帘", isOn: $pendingGrantShieldScope)
-                                    scopeToggleChip("锁屏守护", isOn: $pendingGrantHighRiskScope)
                                 }
                             }
                             .padding(DesignMetrics.Spacing.s4)
@@ -1894,10 +1869,7 @@ struct GalleryControlCenterView: View {
     }
 
     private var isSleepGuardActive: Bool {
-        if hardware.isDesktop {
-            return appModel.sleepHold.isActive || appModel.localInstrument.nativePowerAssertionActive
-        }
-        return appModel.sleepHold.isActive
+        appModel.isSleepGuardEnabled
     }
 
     private var sleepGuardSubtitle: String {
@@ -1905,7 +1877,10 @@ struct GalleryControlCenterView: View {
             return "切换中…"
         }
         if isSleepGuardActive {
-            return hardware.sleepTileActiveSubtitle
+            return localInstrument.activeLeaseRemainingSeconds > 0 ? "定时运行中" : "持续开启"
+        }
+        if sentinels.state != .idle && (appModel.isSleepHoldActive || (hardware.isDesktop && localInstrument.nativePowerAssertionActive)) {
+            return "离席守护中"
         }
         if !hardware.isDesktop && !appModel.isSleepHoldReady {
             return "点击开启"
@@ -1934,7 +1909,7 @@ struct GalleryControlCenterView: View {
         switch currentAwayMode {
         case .awake:
             if appModel.localInstrument.activeLeaseRemainingSeconds > 0 {
-                return "\(hostName) · 定时保持唤醒，到时恢复休眠"
+                return "\(hostName) · 定时保持唤醒"
             }
             if isSleepGuardActive {
                 return "\(hostName) · \(hardware.sleepTileActiveSubtitle)"
@@ -1942,31 +1917,12 @@ struct GalleryControlCenterView: View {
             return "\(hostName) · 拖动下方滑块可开启定时唤醒"
         case .privacyShield: return "\(hostName) · \(privacyShield.inputMode.statusText)"
         case .systemLock:
-            return appModel.sentinels.state == .warning
-                ? "\(hostName) · 检测到异常，点击「常亮」可解除守护"
-                : "\(hostName) · 离席守护已开启"
+            switch appModel.sentinels.state {
+            case .warning: return "\(hostName) · 检测到异常"
+            case .running: return "\(hostName) · 离席守护已开启"
+            case .idle: return "\(hostName) · 系统已锁屏"
+            }
         }
-    }
-
-    private func scopeToggleChip(_ title: String, isOn: Binding<Bool>) -> some View {
-        Button {
-            isOn.wrappedValue.toggle()
-        } label: {
-            Text(title)
-                .font(CicadaTypography.caption)
-                .padding(.horizontal, 10)
-                .frame(height: 24)
-                .background(isOn.wrappedValue ? CicadaPalette.jadeMid.opacity(isDark ? 0.22 : 0.13) : elevatedCard)
-                .foregroundStyle(isOn.wrappedValue ? CicadaPalette.jadeAccent(isDark: isDark) : inkSecondary)
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule().strokeBorder(
-                        isOn.wrappedValue ? CicadaPalette.jadeMid.opacity(0.32) : hairline,
-                        lineWidth: 0.8
-                    )
-                )
-        }
-        .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.94, hoverScale: 1.03))
     }
 
     private func makeQRCodeImage(from text: String) -> NSImage? {
@@ -2259,7 +2215,7 @@ private struct SystemLockSlideConfirmModal: View {
                         .font(CicadaTypography.sectionTitle)
                         .tracking(-0.3)
                         .foregroundStyle(CicadaPalette.inkPrimary(isDark: isDark))
-                    Text("锁定屏幕并开启离席守护，暂停桌面操作。")
+                    Text("锁定 Mac，验证身份后才能继续操作。")
                         .font(CicadaTypography.body)
                         .foregroundStyle(CicadaPalette.inkSecondary(isDark: isDark))
                 }

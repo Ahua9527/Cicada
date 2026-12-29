@@ -39,19 +39,12 @@ public struct AuthorizedClientRecord: Identifiable, Codable, Equatable, Sendable
         let expiresDate = Date(timeIntervalSince1970: Double(grant.expiresAt) / 1000.0)
         let createdDate = Date(timeIntervalSince1970: Double(grant.createdAt) / 1000.0)
         let daysLeft = max(0, Int(ceil(expiresDate.timeIntervalSinceNow / 86_400.0)))
-        let hasShield = grant.allowedCommands.contains("privacy_shield_enable")
-        let hasHighRisk = grant.allowedCommands.contains("lock") || grant.allowedCommands.contains("sentry_start")
-        var tags: [String] = [Self.pairedTimeFormatter.string(from: createdDate) + " 配对"]
-        if hasShield { tags.append("隐私幕帘") }
-        if hasHighRisk { tags.append("锁屏守护") }
-        if !hasShield && !hasHighRisk { tags.append("基础控制") }
-        tags.append("剩余 \(daysLeft) 天")
-
+        let paired = Self.pairedTimeFormatter.string(from: createdDate)
         return AuthorizedClientRecord(
             id: grant.grantId,
             name: grant.name,
             kind: kind,
-            scopeSummary: tags.joined(separator: " · "),
+            scopeSummary: "\(paired) 配对 · 剩余 \(daysLeft) 天",
             publicKeyFingerprint: grant.tokenPreview,
             expiresAt: expiresDate
         )
@@ -132,8 +125,8 @@ public final class LocalInstrumentModel: ObservableObject {
     @Published public private(set) var localControlPort: UInt16?
     /// 本机后台守护进程（cicada-agent）通过 UDS 控制通道是否可达。
     @Published public private(set) var isDaemonReachable: Bool = false
-    /// daemon 中是否已激活当前配对码（避免仅前端生成未注册导致扫码 403）。
-    @Published public private(set) var hasActiveDaemonChallenge: Bool = false
+    /// 关闭同网直连不会立刻销毁后台配对码，只有端口可用时才能展示。
+    public var hasActiveDaemonChallenge: Bool { isLocalNetworkReady && !pairingCode.isEmpty }
     /// 当前真实运行中的工作会话剩余秒数（0 表示当前未处于定时租约中）。
     @Published public private(set) var activeLeaseRemainingSeconds: Int = 0
     /// 一次性操作反馈微提示。
@@ -142,6 +135,8 @@ public final class LocalInstrumentModel: ObservableObject {
     @Published public private(set) var isTogglingLidSleepPrevention: Bool = false
     /// 本机原生防空闲休眠断言是否活跃（台式机防休眠无需合盖守护即可独立生效）。
     @Published public private(set) var nativePowerAssertionActive: Bool = false
+    /// 手动开关与离席守护各自持有唤醒请求，守护不能把手动开关重新点亮。
+    @Published private(set) var continuousProtection: Bool?
 
     private let policyStore: LocalPolicyStore?
     private let grantStore: ClientGrantStore?
@@ -211,9 +206,9 @@ public final class LocalInstrumentModel: ObservableObject {
         let grants: [AuthorizedClientRecord]?
         let pendingRequests: [PendingPairingRequest]?
         let activePairingCode: String?
-        let hasActiveChallenge: Bool
         let activeLeaseRemainingSeconds: Int?
         let noSleepActive: Bool?
+        let continuousProtection: Bool?
         let daemonReachable: Bool
     }
 
@@ -271,9 +266,9 @@ public final class LocalInstrumentModel: ObservableObject {
             var grants: [AuthorizedClientRecord]?
             var pendingRequests: [PendingPairingRequest]?
             var activeCode: String?
-            var hasChallenge = false
             var remainingSec: Int?
             var noSleepActive: Bool?
+            var continuous: Bool?
             var responded = false
 
             if let daemonClient {
@@ -300,18 +295,14 @@ public final class LocalInstrumentModel: ObservableObject {
                 {
                     responded = true
                     pendingRequests = pendingResp.pendingPairingRequests
-                    if let code = pendingResp.pairingCode, !code.isEmpty {
-                        activeCode = code
-                        hasChallenge = true
-                    }
-                    if let p = pendingResp.localControlPort {
-                        port = p
-                    }
+                    activeCode = pendingResp.pairingCode
+                    port = pendingResp.localControlPort
                 }
 
                 if let wsResp = try? daemonClient.workSessionStatus(), wsResp.ok {
                     responded = true
                     remainingSec = max(0, wsResp.workSessionRemainingSeconds ?? 0)
+                    continuous = wsResp.commandResult?.data?["continuous"].flatMap(Bool.init)
                     if let rawNoSleep = wsResp.commandResult?.data?["no_sleep_active"] {
                         noSleepActive = (rawNoSleep == "true")
                     }
@@ -337,9 +328,9 @@ public final class LocalInstrumentModel: ObservableObject {
                 grants: grants,
                 pendingRequests: pendingRequests,
                 activePairingCode: activeCode,
-                hasActiveChallenge: responded && hasChallenge,
                 activeLeaseRemainingSeconds: remainingSec,
                 noSleepActive: noSleepActive,
+                continuousProtection: continuous,
                 daemonReachable: responded
             )
         }.value
@@ -380,16 +371,16 @@ public final class LocalInstrumentModel: ObservableObject {
             if let pending = snapshot.pendingRequests {
                 pendingPairingRequests = pending
             }
-            if let activeCode = snapshot.activePairingCode {
-                pairingCode = activeCode
+            if daemonClient != nil {
+                pairingCode = snapshot.activePairingCode ?? ""
             }
-            hasActiveDaemonChallenge = snapshot.hasActiveChallenge
         }
         if daemonClient != nil {
             isDaemonReachable = snapshot.daemonReachable
             localControlPort = snapshot.localControlPort
             if let remaining = snapshot.activeLeaseRemainingSeconds {
                 activeLeaseRemainingSeconds = remaining
+                continuousProtection = snapshot.continuousProtection
             }
             if let liveNoSleep = snapshot.noSleepActive {
                 nativePowerAssertionActive = liveNoSleep
@@ -408,7 +399,7 @@ public final class LocalInstrumentModel: ObservableObject {
     }
 
     public var isLocalNetworkReady: Bool {
-        localControlPort != nil
+        bonjourEnabled && localControlPort != nil
     }
 
     /// 将当前界面开关与租约时长持久化到 `LocalPolicyStore` 并异步同步通知 daemon（启停 Bonjour 与租约策略）。
@@ -444,13 +435,13 @@ public final class LocalInstrumentModel: ObservableObject {
         return String(format: "%02d:%02d", totalMinutes / 60, totalMinutes % 60)
     }
 
-    /// 首页主时钟读数：工作会话运行中优先显示真实剩余倒计时，否则显示滑块目标时长。
+    /// 定时显示剩余时间，持续开启时与 iPhone 一样不显示预设倒计时。
     public var formattedDisplayLeaseDuration: String {
         if activeLeaseRemainingSeconds > 0 {
             let totalMinutes = max(1, Int(ceil(Double(activeLeaseRemainingSeconds) / 60.0)))
             return String(format: "%02d:%02d", totalMinutes / 60, totalMinutes % 60)
         }
-        return formattedLeaseDuration
+        return continuousProtection == true ? "--:--" : formattedLeaseDuration
     }
 
     /// 持久化默认租约并异步驱动 daemon 启动/刷新带到期释放计时器的工作会话。
@@ -471,7 +462,12 @@ public final class LocalInstrumentModel: ObservableObject {
                 self.isDaemonReachable = true
                 self.activeLeaseRemainingSeconds = max(0, resp.workSessionRemainingSeconds ?? minutes * 60)
                 self.nativePowerAssertionActive = true
-                self.toastMessage = "将保持唤醒 \(formatted)，到时自动恢复休眠"
+                self.continuousProtection = false
+                if !MacHardwareProfile.current.isDesktop && resp.commandResult?.data?["sleep_hold_state"] == "unavailable" {
+                    self.toastMessage = "已定时唤醒，防合盖未生效，请先开启防合盖后台服务"
+                } else {
+                    self.toastMessage = "将保持唤醒 \(formatted)"
+                }
             } else {
                 self.toastMessage = "后台服务未响应，未能开启定时唤醒（请先开启服务）"
             }
@@ -499,7 +495,7 @@ public final class LocalInstrumentModel: ObservableObject {
     }
 
     private func preparePairingCode(replace: Bool) async -> Int64? {
-        guard let daemonClient, !isPreparingPairingCode else { return nil }
+        guard isLocalNetworkReady, let daemonClient, !isPreparingPairingCode else { return nil }
         isPreparingPairingCode = true
         defer { isPreparingPairingCode = false }
         let response = await Task.detached(priority: .userInitiated) { () -> DaemonControlResponse? in
@@ -509,12 +505,11 @@ public final class LocalInstrumentModel: ObservableObject {
             return try? daemonClient.pairingChallengeCreate()
         }.value
         guard let response, response.ok, let code = response.pairingCode else {
-            hasActiveDaemonChallenge = false
+            pairingCode = ""
             toastMessage = "暂时无法获取配对码，请重试"
             return nil
         }
         pairingCode = code
-        hasActiveDaemonChallenge = true
         localControlPort = response.localControlPort ?? localControlPort
         return response.pairingExpiresAtMs
     }
@@ -565,9 +560,7 @@ public final class LocalInstrumentModel: ObservableObject {
                 if enabled {
                     return try daemonClient.powerAssertionStart()
                 }
-                if hadActiveLease {
-                    _ = try? daemonClient.workSessionStop()
-                }
+                if hadActiveLease { return try daemonClient.workSessionStop() }
                 return try daemonClient.powerAssertionStop()
             }.value
             if enabled && resp.ok && requireSleepHold && resp.commandResult?.data?["sleep_hold_state"] == "unavailable" {
@@ -579,9 +572,6 @@ public final class LocalInstrumentModel: ObservableObject {
                 let detail = resp.commandResult?.data?["sleep_hold_error"] ?? "唤醒服务未运行"
                 toastMessage = "请先允许后台服务后再开启防合盖"
                 return .sleepHoldUnavailable(detail)
-            }
-            if !enabled && resp.ok {
-                activeLeaseRemainingSeconds = 0
             }
             return interpretLidSleepPreventionResponse(resp, enabled: enabled, requireSleepHold: requireSleepHold)
         } catch {
@@ -621,12 +611,16 @@ public final class LocalInstrumentModel: ObservableObject {
                 return .sleepHoldUnavailable(detail)
             }
             nativePowerAssertionActive = true
+            continuousProtection = true
+            activeLeaseRemainingSeconds = 0
             toastMessage = isDesktop ? "已开启保持常亮防休眠保护" : "已开启防合盖防休眠保护"
             return .activated
         }
 
         let stillActive = resp.commandResult?.data?["no_sleep_state"] == "active"
         nativePowerAssertionActive = stillActive
+        continuousProtection = false
+        activeLeaseRemainingSeconds = 0
         if stillActive {
             toastMessage = "已释放手动防休眠，其他保护仍运行中"
         } else {
@@ -636,8 +630,8 @@ public final class LocalInstrumentModel: ObservableObject {
     }
 
     /// 批准一条等待确认的远程配对请求（异步经 daemon 签发，不阻塞主线程）。
-    public func approvePendingPairing(requestId: String, scopes: [ControlScope]? = nil) {
-        Task { await resolvePendingPairing(requestId: requestId, allow: true, scopes: scopes) }
+    public func approvePendingPairing(requestId: String) {
+        Task { await resolvePendingPairing(requestId: requestId, allow: true) }
     }
 
     /// 拒绝一条等待确认的远程配对请求。
@@ -647,7 +641,7 @@ public final class LocalInstrumentModel: ObservableObject {
 
     /// 灵动岛、引导页和控制中心共用同一条审批路径，收到后台确认后再移除请求。
     @discardableResult
-    public func resolvePendingPairing(requestId: String, allow: Bool, scopes: [ControlScope]? = nil) async -> Bool {
+    public func resolvePendingPairing(requestId: String, allow: Bool) async -> Bool {
         guard let daemonClient else {
             toastMessage = "连接失败，请确认后台服务已开启"
             return false
@@ -656,7 +650,7 @@ public final class LocalInstrumentModel: ObservableObject {
         guard pendingPairingRequests.contains(where: { $0.requestId == requestId && $0.expiresAtMs > now }) else { return false }
         let response = await Task.detached(priority: .userInitiated) {
             if allow {
-                return try? daemonClient.pairingApprove(requestId: requestId, scopes: scopes)
+                return try? daemonClient.pairingApprove(requestId: requestId)
             }
             return try? daemonClient.pairingReject(requestId: requestId)
         }.value
@@ -667,7 +661,7 @@ public final class LocalInstrumentModel: ObservableObject {
         }
         pairingMutationGeneration &+= 1
         if let grant = response.clientGrant {
-            hasActiveDaemonChallenge = false
+            pairingCode = ""
             approveClient(AuthorizedClientRecord.fromGrant(grant))
         } else if !allow {
             toastMessage = "已拒绝连接请求"
@@ -681,13 +675,7 @@ public final class LocalInstrumentModel: ObservableObject {
     public func revokeClient(id: String) {
         let removedName = authorizedClients.first(where: { $0.id == id })?.name
         guard let daemonClient else {
-            if let grantStore {
-                _ = try? grantStore.revoke(grantId: id)
-            }
-            if let removedName {
-                authorizedClients.removeAll { $0.id == id }
-                toastMessage = "已移除 \(removedName)"
-            }
+            finishRevocation(id: id, name: removedName, succeeded: (try? grantStore?.revoke(grantId: id)) != nil)
             return
         }
         let grantStore = self.grantStore
@@ -696,16 +684,20 @@ public final class LocalInstrumentModel: ObservableObject {
                 if let resp = try? daemonClient.grantRevoke(grantId: id), resp.ok {
                     return true
                 }
-                if let grantStore {
-                    _ = try? grantStore.revoke(grantId: id)
-                    return true
-                }
-                return false
+                return (try? grantStore?.revoke(grantId: id)) != nil
             }.value
-            guard let self, ok else { return }
-            self.authorizedClients.removeAll { $0.id == id }
-            self.toastMessage = removedName.map { "已移除 \($0)" } ?? "已移除设备"
+            self?.finishRevocation(id: id, name: removedName, succeeded: ok)
         }
+    }
+
+    private func finishRevocation(id: String, name: String?, succeeded: Bool) {
+        guard succeeded else {
+            toastMessage = "未能移除设备，请重试"
+            return
+        }
+        pairingMutationGeneration &+= 1
+        authorizedClients.removeAll { $0.id == id }
+        toastMessage = name.map { "已移除 \($0)" } ?? "已移除设备"
     }
 
     /// 添加经过本机确认的远程客户端。

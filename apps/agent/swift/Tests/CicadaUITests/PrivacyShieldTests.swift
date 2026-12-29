@@ -120,8 +120,10 @@ final class PrivacyShieldTests: XCTestCase {
         XCTAssertEqual(model.failedUnlockAttempts, 2)
 
         await model.requestUnlock()
-        XCTAssertFalse(model.isEngaged)
         XCTAssertTrue(escalated)
+        XCTAssertTrue(model.isEngaged, "发出锁屏请求时，登录窗口还未确认接管")
+        model.disengage()
+        XCTAssertFalse(model.isEngaged)
     }
 
     func testCancelledUnlockDoesNotIncrementStrikesOrEscalate() async {
@@ -181,8 +183,10 @@ final class PrivacyShieldTests: XCTestCase {
         model.engage(theme: .rainFog)
         model.recordFailedUnlockAttempt(reason: "指纹未匹配")
         model.recordFailedUnlockAttempt(reason: "指纹未匹配")
-        XCTAssertFalse(model.isEngaged)
         XCTAssertTrue(escalated)
+        XCTAssertTrue(model.isEngaged, "被动指纹失败升级锁屏也必须等待确认")
+        model.disengage()
+        XCTAssertFalse(model.isEngaged)
     }
 
     func testRainFogWipePointsAutoRecondenseAfterDelay() async throws {

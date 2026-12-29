@@ -107,6 +107,23 @@ private final class FakeSentinelControlClient: SentinelControlClienting {
 }
 
 final class MacOSCommandGatewayTests: XCTestCase {
+    func testSleepPreparesShieldAndOnlyConfirmedLockReplacesIt() {
+        let fixture = GatewayFixture()
+        XCTAssertTrue(fixture.gateway.execute(command: "sleep_displays").success)
+        XCTAssertEqual(fixture.sentinel.actions, [.privacyShieldEnable])
+        XCTAssertEqual(fixture.lock.callCount, 0)
+        XCTAssertTrue(fixture.gateway.execute(command: "wake").success)
+        fixture.lock.result = .failure(.message("not locked"))
+        XCTAssertFalse(fixture.gateway.execute(command: "lock").success)
+        XCTAssertEqual(fixture.sentinel.actions, [.privacyShieldEnable])
+        fixture.lock.result = .success(())
+        XCTAssertTrue(fixture.gateway.execute(command: "lock").success)
+        XCTAssertEqual(fixture.sentinel.actions, [.privacyShieldEnable, .systemLockConfirmed])
+        fixture.lock.isScreenLocked = true
+        XCTAssertTrue(fixture.gateway.execute(command: "sleep_displays").success)
+        XCTAssertEqual(fixture.sentinel.actions.last, .systemLockConfirmed)
+    }
+
     func testStatusTracksSessionUnlockIndependentlyOfSentry() {
         let fixture = GatewayFixture()
         fixture.lock.isScreenLocked = true

@@ -8,17 +8,17 @@
 <!-- 自动生成，改命令后运行 bun run protocol:generate -->
 | Command | Description | Risk |
 |---|---|---|
-| `lock` | 锁定屏幕 |  |
+| `lock` | 确认系统锁屏后解除幕帘 |  |
 | `ping` | 连接测试 |  |
-| `sleep_displays` | 显示器休眠 |  |
+| `sleep_displays` | 熄灭屏幕，唤醒后保留幕帘 |  |
 | `status` | 获取设备状态 |  |
-| `sentry_start` | 启动哨兵 |  |
-| `sentry_stop` | 停止哨兵 | 高风险 |
-| `sentry_status` | 获取哨兵状态 |  |
-| `sentry_unlock` | 解除哨兵告警 | 高风险 |
+| `sentry_start` | 启动离席守护 |  |
+| `sentry_stop` | 停止离席守护 | 高风险 |
+| `sentry_status` | 获取离席守护状态 |  |
+| `sentry_unlock` | 解除离席告警 | 高风险 |
 | `wake` | 唤醒显示器 |  |
-| `work_session_start` | 开启离开工作会话 |  |
-| `work_session_stop` | 结束离开工作会话 |  |
+| `work_session_start` | 持续或定时保持唤醒 |  |
+| `work_session_stop` | 结束唤醒保护，默认保留幕帘 |  |
 | `privacy_shield_enable` | 启用隐私幕帘 |  |
 | `privacy_shield_disable` | 解除隐私幕帘 |  |
 <!-- commands:end -->
@@ -27,6 +27,23 @@ Commands marked 高风险 (high risk) are listed in `HIGH_RISK_COMMANDS` and in
 `high_risk_commands` of `protocol/command-contract.json`. `cicada grant create --commands all`
 grants every command except these; name a high-risk command explicitly to grant it, for
 example `--commands all,sentry_stop`. Existing grants keep their stored command list.
+Approving a phone on the Mac grants all phone controls, including the two
+high-risk commands. The pairing page, setup guide, and notification use the
+same approval action. Separate CLI and automation grants retain their scopes.
+
+- `lock` releases an existing curtain only after macOS confirms the lock.
+  `sleep_displays` leaves an already locked Mac locked. Otherwise, with curtain
+  control, it prepares the current curtain before sleeping the display.
+  The Mac's own lock policy still applies.
+- `work_session_start` with `continuous=true` replaces the timer with a manual
+  hold. Otherwise `lease_minutes` starts a timer and replaces the manual hold.
+  Mac and iPhone sliders use 30–240 minutes. Automation accepts 15–480 minutes.
+- Expiry uses the Mac's current auto-lock setting unless the command explicitly
+  set `auto_lock`. Manual stop keeps the curtain unless `disable_privacy_shield=true`.
+  Neither action stops independent monitoring.
+- `status` reports effective protection in `lid_guard_active`, a manual hold in
+  `continuous`, and time left in `lease_remaining_sec`. Monitoring can keep the
+  machine awake after the manual switch is turned off.
 
 Mac agent command execution is native Swift/macOS API code. The command path
 does not require installed shell utilities or third-party binaries. No-sleep mode
@@ -36,9 +53,10 @@ helper for lid-close sleep prevention. Permission-sensitive commands fail closed
 with a clear error.
 
 Sentinel commands are routed through the Cicada daemon to the local Sentinel
-app IPC socket. `sentry_start` starts the migrated Sentry runtime, including
-trigger monitoring, Bark notification, recording, and daemon-backed no-sleep
-assertions.
+app IPC socket. `sentry_start` monitors the current session. The iPhone locks
+first, then starts monitoring. If automatic monitoring is off, a manual start
+uses the Mac's default triggers for this session only. Sound, Bark notifications
+and recording follow the existing settings.
 
 ## Mac CLI Flow
 

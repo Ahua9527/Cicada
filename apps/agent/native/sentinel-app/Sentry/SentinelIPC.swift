@@ -9,6 +9,7 @@ enum SentinelIPCAction: String, Codable {
     case unlock = "sentry_unlock"
     case privacyShieldEnable = "privacy_shield_enable"
     case privacyShieldDisable = "privacy_shield_disable"
+    case systemLockConfirmed = "system_lock_confirmed"
 }
 
 struct SentinelIPCRequest: Codable {
@@ -180,7 +181,14 @@ final class SentinelIPCServer {
                     response = controller.statusResponse()
                 case .unlock:
                     response = controller.unlockAlarm()
+                case .systemLockConfirmed:
+                    controller.systemLockConfirmed()
+                    response = controller.statusResponse()
                 case .privacyShieldEnable:
+                    guard DeviceCheck.isMacLocked() == false else {
+                        response = self.errorResult(code: "screen_locked", message: "请先在 Mac 上解锁屏幕")
+                        return
+                    }
                     let theme = request.theme.flatMap(PrivacyShieldTheme.init(rawValue:))
                     let shield = AppModel.shared.privacyShield
                     shield.engage(theme: theme)

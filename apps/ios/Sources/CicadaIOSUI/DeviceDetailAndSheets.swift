@@ -166,12 +166,12 @@ public final class DeviceDetailViewController: UIViewController {
         let isDesktop = (formFactor == .macStudio || formFactor == .macMini)
         let lidRow = makeToggleRow(
             title: isDesktop ? "防休眠" : "防合盖",
-            subtitle: isDesktop ? "熄屏后继续运行任务，不断网" : "合盖后继续运行任务，不断网",
+            subtitle: "手动开启后持续生效，也可在首页定时",
             control: lidGuardSwitch
         )
         let sentryRow = makeToggleRow(
-            title: "离席守护",
-            subtitle: "立即锁屏并监测合盖、断电与断网异常",
+            title: "立即锁屏并守护",
+            subtitle: "本次守护持续到 Mac 解锁",
             control: sentrySwitch
         )
         var unlockConfig = UIButton.Configuration.filled()
@@ -209,10 +209,10 @@ public final class DeviceDetailViewController: UIViewController {
 
         let displayRow = UIStackView(arrangedSubviews: [
             makeActionButton(title: "点亮屏幕", symbol: "sun.max.fill") { [weak self] in
-                self?.triggerCommand("wake")
+                self?.triggerCommand("wake", domain: "protection")
             },
             makeActionButton(title: "熄灭屏幕", symbol: "moon.zzz.fill") { [weak self] in
-                self?.triggerCommand("sleep_displays")
+                self?.triggerCommand("sleep_displays", domain: "protection")
             },
         ])
         displayRow.axis = .horizontal
@@ -261,10 +261,7 @@ public final class DeviceDetailViewController: UIViewController {
         shieldThemeSegment.onSelectionChanged = { [weak self] index in
             self?.themeChanged(index)
         }
-        shieldThemeSegment.onSegmentTapped = { [weak self] index in
-            guard let self, self.client.directory.device(for: self.deviceId)?.protectionMode != .privacyShield else { return }
-            self.themeChanged(index)
-        }
+        shieldThemeSegment.onSegmentTapped = shieldThemeSegment.onSelectionChanged
         slideToLockView.onConfirmed = { [weak self] in
             guard let self else { return }
             let previousMode = self.client.directory.device(for: self.deviceId)?.protectionMode ?? .awake
@@ -395,59 +392,11 @@ public final class DeviceDetailViewController: UIViewController {
     }
 
     private func lidGuardChanged(on: Bool) {
-        let nextEpoch = (domainEpochs["lid"] ?? 0) &+ 1
-        domainEpochs["lid"] = nextEpoch
-        statusSync.stop()
-        let device = client.directory.device(for: deviceId)
-        let previousLeaseMinutes = device?.leaseMinutes ?? 0
-        let targetLeaseMinutes = max(15, previousLeaseMinutes > 0 ? previousLeaseMinutes : 120)
-        client.directory.update(deviceId: deviceId) {
-            $0.lidCloseGuardEnabled = on
-            $0.leaseMinutes = on ? targetLeaseMinutes : 0
-        }
-        let req = ControlCommandRequest(
-            deviceId: deviceId,
-            command: on ? "work_session_start" : "work_session_stop",
-            params: on ? ["lease_minutes": String(targetLeaseMinutes)] : ["disable_privacy_shield": "false"]
+        triggerCommand(
+            on ? "work_session_start" : "work_session_stop",
+            params: on ? ["continuous": "true"] : ["disable_privacy_shield": "false"],
+            domain: "lid"
         )
-        Task { [weak self] in
-            guard let self else { return }
-            let result = await self.client.execute(req)
-            await MainActor.run {
-                defer { self.syncState() }
-                let isLatest = (self.domainEpochs["lid"] == nextEpoch)
-                switch result {
-                case let .success(output):
-                    if output.response.ok {
-                        if on, output.response.data?["sleep_hold_state"] == "unavailable",
-                           device?.formFactor == .macBookPro
-                        {
-                            self.showBanner("原生防休眠已开启，但合盖防休眠服务未就绪（请在电脑端开启）", isError: true)
-                        } else {
-                            self.showBanner(output.response.message ?? "已完成", isError: false)
-                        }
-                    } else {
-                        if isLatest {
-                            self.client.directory.update(deviceId: self.deviceId) {
-                                $0.lidCloseGuardEnabled = !on
-                                $0.leaseMinutes = previousLeaseMinutes
-                            }
-                            self.lidGuardSwitch.setOn(!on, animated: true)
-                        }
-                        self.showBanner(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
-                    }
-                case let .failure(error):
-                    if isLatest {
-                        self.client.directory.update(deviceId: self.deviceId) {
-                            $0.lidCloseGuardEnabled = !on
-                            $0.leaseMinutes = previousLeaseMinutes
-                        }
-                        self.lidGuardSwitch.setOn(!on, animated: true)
-                    }
-                    self.showBanner(error.localizedChineseDescription, isError: true)
-                }
-            }
-        }
     }
 
     private func sentryChanged(on: Bool) {
@@ -501,73 +450,42 @@ public final class DeviceDetailViewController: UIViewController {
         statusSync.stop()
         isSentryTransitionInFlight = true
         sentrySwitch.isUserInteractionEnabled = false
-        client.directory.update(deviceId: deviceId) { $0.sentryArmed = true }
 
-        // 开启「离席守护」前先锁定电脑屏幕，再启动异常监测：
-        // 避免电脑未锁屏时桌面直接弹出锁屏守护浮层，同时确保回到座位 Touch ID 解锁后自动解除守护。
-        let needsLockFirst = client.directory.device(for: deviceId)?.protectionMode != .systemLock
+        // 手机的锁屏状态可能已经过期。由 Mac 确认锁屏后再启动守护。
         Task { [weak self] in
             guard let self else { return }
             defer {
-                Task { @MainActor [weak self] in
-                    self?.isSentryTransitionInFlight = false
-                    self?.sentrySwitch.isUserInteractionEnabled = true
-                    self?.syncState()
-                }
+                isSentryTransitionInFlight = false
+                sentrySwitch.isUserInteractionEnabled = true
+                syncState()
+                syncLiveStatusSilently()
             }
-            var didLockThisStep = false
-            if needsLockFirst {
-                let lockRes = await self.client.execute(
-                    ControlCommandRequest(deviceId: self.deviceId, command: "lock"),
-                    isHighRisk: true
-                )
-                if case let .failure(err) = lockRes {
-                    await MainActor.run {
-                        self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = false }
-                        self.sentrySwitch.setOn(false, animated: true)
-                        self.showBanner(err.localizedChineseDescription, isError: true)
-                    }
+            let lock = await client.execute(
+                ControlCommandRequest(deviceId: deviceId, command: "lock"),
+                isHighRisk: true
+            )
+            switch lock {
+            case let .failure(error):
+                showBanner(error.localizedChineseDescription, isError: true)
+                return
+            case let .success(output):
+                guard output.response.ok else {
+                    showBanner(output.response.error ?? output.response.message ?? "锁屏未成功", isError: true)
                     return
                 }
-                if case let .success(output) = lockRes, !output.response.ok {
-                    await MainActor.run {
-                        self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = false }
-                        self.sentrySwitch.setOn(false, animated: true)
-                        self.showBanner(output.response.error ?? output.response.message ?? "锁屏未成功", isError: true)
-                    }
-                    return
-                }
-                didLockThisStep = true
-                await MainActor.run {
-                    self.client.directory.update(deviceId: self.deviceId) { $0.protectionMode = .systemLock }
-                }
+                client.directory.update(deviceId: deviceId) { $0.protectionMode = .systemLock }
             }
 
-            let armRes = await self.client.execute(
-                ControlCommandRequest(deviceId: self.deviceId, command: "sentry_start"),
-                isHighRisk: false
-            )
-            await MainActor.run {
-                switch armRes {
-                case let .success(output):
-                    if output.response.ok {
-                        self.client.directory.update(deviceId: self.deviceId) {
-                            $0.sentryArmed = true
-                            $0.protectionMode = .systemLock
-                        }
-                        self.showBanner("已锁屏并开启离席守护", isError: false)
-                    } else {
-                        self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = false }
-                        self.sentrySwitch.setOn(false, animated: true)
-                        let baseErr = output.response.error ?? output.response.message ?? "开启离席守护失败"
-                        self.showBanner(didLockThisStep ? "屏幕已锁定，但\(baseErr)" : baseErr, isError: true)
-                    }
-                case let .failure(err):
-                    self.client.directory.update(deviceId: self.deviceId) { $0.sentryArmed = false }
-                    self.sentrySwitch.setOn(false, animated: true)
-                    let baseErr = err.localizedChineseDescription
-                    self.showBanner(didLockThisStep ? "屏幕已锁定，但开启离席守护失败（\(baseErr)）" : baseErr, isError: true)
-                }
+            let arm = await client.execute(ControlCommandRequest(deviceId: deviceId, command: "sentry_start"))
+            switch arm {
+            case let .success(output) where output.response.ok:
+                client.directory.update(deviceId: deviceId) { $0.sentryArmed = true }
+                showBanner("已锁屏并开启离席守护", isError: false)
+            case let .success(output):
+                let reason = output.response.error ?? output.response.message ?? "开启离席守护失败"
+                showBanner("屏幕已锁定，\(reason)", isError: true)
+            case let .failure(error):
+                showBanner("屏幕已锁定，\(error.localizedChineseDescription)", isError: true)
             }
         }
     }
@@ -575,9 +493,10 @@ public final class DeviceDetailViewController: UIViewController {
     private func themeChanged(_ index: Int) {
         let themes = ShieldMaterialTheme.allCases
         guard index >= 0, index < themes.count else { return }
+        let theme = themes[index]
         let previous = client.directory.device(for: deviceId)?.shieldTheme ?? .sheerSilk
         let previousMode = client.directory.device(for: deviceId)?.protectionMode ?? .awake
-        if previousMode == .systemLock {
+        if previousMode == .systemLock || (previousMode == .privacyShield && theme == previous) {
             let prevIdx = themes.firstIndex(of: previous) ?? 0
             shieldThemeSegment.setSelectedIndex(prevIdx, animated: true)
             statusSync.recheckLock(client, deviceId: deviceId) { [weak self] error in
@@ -585,13 +504,12 @@ public final class DeviceDetailViewController: UIViewController {
                 self.syncState()
                 if let error {
                     self.showBanner(error, isError: true)
-                } else if device.protectionMode != .systemLock {
+                } else if device.protectionMode != .privacyShield || device.shieldTheme != theme {
                     self.themeChanged(index)
                 }
             }
             return
         }
-        let theme = themes[index]
         shieldThemeSegment.setSelectedIndex(index, animated: true)
         client.directory.update(deviceId: deviceId) {
             $0.shieldTheme = theme
@@ -645,26 +563,31 @@ public final class DeviceDetailViewController: UIViewController {
             guard let self else { return }
             let result = await self.client.execute(req, isHighRisk: isHighRisk)
             await MainActor.run {
-                let isLatest = (self.domainEpochs[domain] == nextEpoch)
-                defer { self.syncState() }
                 onComplete?()
+                guard self.domainEpochs[domain] == nextEpoch else { return }
+                defer {
+                    self.syncState()
+                    self.syncLiveStatusSilently()
+                }
                 switch result {
                 case let .success(output):
                     if output.response.ok {
-                        if isLatest {
-                            onSuccess?()
+                        onSuccess?()
+                        let device = self.client.directory.device(for: self.deviceId)
+                        if let warning = output.response.lidGuardWarning(for: device) {
+                            self.showBanner(warning, isError: true)
+                        } else if command == "work_session_start", output.response.data?["continuous"] != "true",
+                                  let minutes = device?.leaseMinutes, minutes > 0 {
+                            self.showBanner("这台 Mac 已开启定时保护，剩余 \(minutes) 分钟", isError: false)
+                        } else {
+                            self.showBanner(output.response.message ?? "已完成", isError: false)
                         }
-                        self.showBanner(output.response.message ?? "已完成", isError: false)
                     } else {
-                        if isLatest {
-                            rollback?()
-                        }
+                        rollback?()
                         self.showBanner(output.response.error ?? output.response.message ?? "操作未成功", isError: true)
                     }
                 case let .failure(error):
-                    if isLatest {
-                        rollback?()
-                    }
+                    rollback?()
                     self.showBanner(error.localizedChineseDescription, isError: true)
                 }
             }

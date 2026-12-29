@@ -67,6 +67,7 @@ public enum RemoteCommand: String, CaseIterable {
     case sentryStatus = "sentry_status"
     case sentryUnlock = "sentry_unlock"
     case wake
+    /// continuous=true 持续开启，否则按 lease_minutes 计时。停止时仅显式要求才撤帘。
     case workSessionStart = "work_session_start"
     case workSessionStop = "work_session_stop"
     case privacyShieldEnable = "privacy_shield_enable"

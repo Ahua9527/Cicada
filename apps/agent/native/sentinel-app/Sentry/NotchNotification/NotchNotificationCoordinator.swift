@@ -93,7 +93,7 @@ final class NotchNotificationCoordinator: ObservableObject, SentinelNotification
             render(NotchNotificationPayload(
                 level: .warning,
                 title: "“\(request.clientName)”请求配对",
-                message: "允许后可控制常亮、幕帘和锁屏守护",
+                message: "允许后，这台设备可以控制这台 Mac",
                 durationMs: 20_000,
                 pairingRequest: request
             ))
@@ -117,7 +117,7 @@ final class NotchNotificationCoordinator: ObservableObject, SentinelNotification
         vm.showNotification(.init(level: .info, title: "正在处理配对请求…", message: nil, durationMs: 3000))
         Task {
             let ok = await model.resolvePendingPairing(
-                requestId: request.requestId, allow: allow, scopes: ControlScope.iosDefaultScopes
+                requestId: request.requestId, allow: allow
             )
             guard presentationGeneration == generation, vm.status == .opened else { return }
             defer { vm.dismissNotification() }

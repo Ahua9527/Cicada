@@ -104,6 +104,9 @@ final class HeadlessTestAndControlTests: XCTestCase {
 
         let wsStop = gateway.execute(command: "work_session_stop")
         XCTAssertTrue(wsStop.success)
+        XCTAssertEqual(sentinel.requests.map(\.action), [.privacyShieldEnable], "手动结束计时默认保留幕帘")
+        let explicitStop = gateway.execute(command: "work_session_stop", params: ["disable_privacy_shield": true])
+        XCTAssertTrue(explicitStop.success)
         XCTAssertEqual(sentinel.requests.last, SentinelControlRequest(action: .privacyShieldDisable, theme: nil))
 
         // Rich structured status snapshot includes away_mode & shield_theme.

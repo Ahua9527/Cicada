@@ -193,7 +193,7 @@ struct OnboardingPermissionsSheet: View {
             locationPermission.onAuthorized = { [weak appModel] in
                 appModel?.privacyShield.onRequestWeather?()
             }
-            sleepToggleEnabled = appModel.isSleepHoldActive || (hardware.isDesktop && localInstrument.nativePowerAssertionActive)
+            sleepToggleEnabled = appModel.isSleepGuardEnabled
             sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
         }
         .onChange(of: step) { _ in
@@ -574,14 +574,14 @@ struct OnboardingPermissionsSheet: View {
                     Text("异常抓拍")
                         .font(CicadaTypography.cardTitle)
                         .foregroundStyle(inkPrimary)
-                    Text("锁屏后有人乱动电脑时自动录制现场视频")
+                    Text("允许使用相机后，可在设置中开启异常抓拍")
                         .font(CicadaTypography.caption)
                         .foregroundStyle(inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: DesignMetrics.Spacing.s4)
                 if cameraAuthStatus == .authorized {
-                    readyBadge("已开启")
+                    readyBadge("已授权")
                 } else if cameraAuthStatus == .notDetermined {
                     Button {
                         requestCameraAccess()
@@ -624,11 +624,7 @@ struct OnboardingPermissionsSheet: View {
                     width: 52,
                     height: 28
                 ) { enabled in
-                    if !hardware.isDesktop {
-                        appModel.config.sentry.sentryTriggersLidEnabled = enabled
-                    }
-                    appModel.config.sentry.sentryTriggersPowerEnabled = enabled
-                    appModel.config.sentry.sentryTriggersInternetEnabled = enabled
+                    appModel.config.sentry.setDefaultTriggers(enabled: enabled)
                     if enabled && !appModel.config.sentry.hasNotificationEnabled {
                         appModel.config.sentry.sentryAlarmsSoundsEnabled = true
                     }
@@ -670,7 +666,7 @@ struct OnboardingPermissionsSheet: View {
                                 color: (localInstrument.hasActiveDaemonChallenge ? CicadaPalette.jadeDarkBright : CicadaPalette.amberDark).opacity(0.6),
                                 radius: 4
                             )
-                        Text(localInstrument.hasActiveDaemonChallenge ? "扫码连接" : "等待服务")
+                        Text(localInstrument.hasActiveDaemonChallenge ? "扫码连接" : (isAgentReady ? "等待配对" : "等待服务"))
                             .font(CicadaTypography.caption)
                             .foregroundStyle(Color.white.opacity(0.72))
                     }
@@ -690,7 +686,7 @@ struct OnboardingPermissionsSheet: View {
                                     .font(CicadaTypography.caption)
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
-                                Text("请求访问本机")
+                                Text("请求控制这台 Mac")
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(Color.white.opacity(0.60))
                             }
@@ -703,12 +699,9 @@ struct OnboardingPermissionsSheet: View {
                             .buttonStyle(CicadaSoftPillButtonStyle(isDark: true, height: 28))
 
                             Button {
-                                localInstrument.approvePendingPairing(
-                                    requestId: pending.requestId,
-                                    scopes: ControlScope.iosDefaultScopes
-                                )
+                                localInstrument.approvePendingPairing(requestId: pending.requestId)
                             } label: {
-                                Text("允许连接").padding(.horizontal, DesignMetrics.Spacing.s3)
+                                Text("允许控制").padding(.horizontal, DesignMetrics.Spacing.s3)
                             }
                             .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 28))
                         }
@@ -760,17 +753,23 @@ struct OnboardingPermissionsSheet: View {
                 .buttonStyle(CicadaTactileButtonStyle(pressedScale: 0.96, hoverScale: 1.02))
             } else if isAgentReady {
                 VStack(spacing: DesignMetrics.Spacing.s3) {
-                    Image(systemName: "qrcode")
+                    Image(systemName: localInstrument.bonjourEnabled ? "qrcode" : "wifi.slash")
                         .font(.system(size: 38, weight: .ultraLight))
                         .foregroundStyle(CicadaPalette.jadeDarkBright)
-                    Text("等待配对")
+                    Text(localInstrument.bonjourEnabled ? "等待配对" : "同网直连已关闭")
                         .font(CicadaTypography.body)
                         .foregroundStyle(Color.white.opacity(0.82))
                     Button {
-                        copiedPairCode = false
-                        localInstrument.rotatePairingCode()
+                        if localInstrument.isLocalNetworkReady {
+                            copiedPairCode = false
+                            localInstrument.rotatePairingCode()
+                        } else {
+                            localInstrument.bonjourEnabled = true
+                            localInstrument.persistLocalPolicy()
+                        }
                     } label: {
-                        Text("重试").padding(.horizontal, DesignMetrics.Spacing.s5)
+                        Text(localInstrument.bonjourEnabled ? "重试" : "开启同网直连")
+                            .padding(.horizontal, DesignMetrics.Spacing.s5)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 36))
                 }
@@ -946,11 +945,11 @@ struct OnboardingPermissionsSheet: View {
         if step == .welcome {
             appModel.config.load()
         }
+        await localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
         if !localInstrument.isTogglingLidSleepPrevention {
-            sleepToggleEnabled = appModel.isSleepHoldActive || (hardware.isDesktop && localInstrument.nativePowerAssertionActive)
+            sleepToggleEnabled = appModel.isSleepGuardEnabled
         }
         sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
-        await localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
         isDaemonPortReachable = await probeDaemonHealth(port: Int(localInstrument.localControlPort ?? 18787))
         let candidateSockets = [RuntimePaths.systemSleepHoldSocketPath, RuntimePaths.sleepHoldSocketPath]
         isSleepHoldSocketReady = await Task.detached(priority: .utility) {

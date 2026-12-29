@@ -124,7 +124,6 @@ private struct MenuBarDropdownContent: View {
             // 立即锁屏（⌘⌃Q）
             Button {
                 onDismissPopover?()
-                privacyShield.disengage()
                 privacyShield.onEscalateToSystemLock?()
             } label: {
                 HStack(spacing: DesignMetrics.Spacing.s2) {
@@ -194,7 +193,7 @@ private struct MenuBarDropdownContent: View {
         case .running:
             return CicadaPalette.emberMid
         case .idle:
-            if privacyShield.isEngaged || localInstrument.isRelayConnected || localInstrument.bonjourEnabled {
+            if privacyShield.isEngaged || localInstrument.isRelayConnected || localInstrument.isLocalNetworkReady {
                 return CicadaPalette.jadeAccent(isDark: isDark)
             }
             return CicadaPalette.inkTertiary(isDark: isDark)
@@ -230,7 +229,7 @@ private struct MenuBarDropdownContent: View {
                 }
                 return "远程已连"
             }
-            return localInstrument.bonjourEnabled ? "同网就绪" : "未连接"
+            return localInstrument.isLocalNetworkReady ? "同网就绪" : "未连接"
         }
     }
 }

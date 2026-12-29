@@ -25,17 +25,17 @@ export const COMMAND_COUNT = AUTHORITATIVE_COMMANDS.length;
  * 命令描述映射
  */
 export const COMMAND_DESCRIPTIONS: Readonly<Record<CommandType, string>> = {
-  lock: '锁定屏幕',
+  lock: '确认系统锁屏后解除幕帘',
   ping: '连接测试',
-  sleep_displays: '显示器休眠',
+  sleep_displays: '熄灭屏幕，唤醒后保留幕帘',
   status: '获取设备状态',
-  sentry_start: '启动哨兵',
-  sentry_stop: '停止哨兵',
-  sentry_status: '获取哨兵状态',
-  sentry_unlock: '解除哨兵告警',
+  sentry_start: '启动离席守护',
+  sentry_stop: '停止离席守护',
+  sentry_status: '获取离席守护状态',
+  sentry_unlock: '解除离席告警',
   wake: '唤醒显示器',
-  work_session_start: '开启离开工作会话',
-  work_session_stop: '结束离开工作会话',
+  work_session_start: '持续或定时保持唤醒',
+  work_session_stop: '结束唤醒保护，默认保留幕帘',
   privacy_shield_enable: '启用隐私幕帘',
   privacy_shield_disable: '解除隐私幕帘',
 } as const;

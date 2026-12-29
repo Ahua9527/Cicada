@@ -101,7 +101,7 @@ struct NotchNotificationCardView: View {
                     Button {
                         vm.onPairingDecision?(request, true)
                     } label: {
-                        Text("允许连接").padding(.horizontal, DesignMetrics.Spacing.s4)
+                        Text("允许控制").padding(.horizontal, DesignMetrics.Spacing.s4)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 30))
                 }

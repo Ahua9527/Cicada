@@ -32,7 +32,6 @@ public struct DaemonControlRequest: Codable {
     public let grantId: String?
     public let localPolicy: LocalPolicy?
     public let pairingRequestId: String?
-    public let pairingScopes: [ControlScope]?
     public let leaseMinutes: Int?
     public let enrollmentCode: String?
     public let existingToken: String?
@@ -47,7 +46,6 @@ public struct DaemonControlRequest: Codable {
         grantId: String? = nil,
         localPolicy: LocalPolicy? = nil,
         pairingRequestId: String? = nil,
-        pairingScopes: [ControlScope]? = nil,
         leaseMinutes: Int? = nil,
         enrollmentCode: String? = nil,
         existingToken: String? = nil,
@@ -61,7 +59,6 @@ public struct DaemonControlRequest: Codable {
         self.grantId = grantId
         self.localPolicy = localPolicy
         self.pairingRequestId = pairingRequestId
-        self.pairingScopes = pairingScopes
         self.leaseMinutes = leaseMinutes
         self.enrollmentCode = enrollmentCode
         self.existingToken = existingToken
@@ -218,8 +215,8 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
         try request(DaemonControlRequest(action: .pairingPendingList))
     }
 
-    public func pairingApprove(requestId: String, scopes: [ControlScope]? = nil) throws -> DaemonControlResponse {
-        try request(DaemonControlRequest(action: .pairingApprove, pairingRequestId: requestId, pairingScopes: scopes))
+    public func pairingApprove(requestId: String) throws -> DaemonControlResponse {
+        try request(DaemonControlRequest(action: .pairingApprove, pairingRequestId: requestId))
     }
 
     public func pairingReject(requestId: String) throws -> DaemonControlResponse {

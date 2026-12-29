@@ -275,8 +275,6 @@ public final class PrivacyShieldModel: ObservableObject {
 
     /// 宿主挂载钩子：开启/关闭全屏无边框窗口。
     public var onEngageChanged: ((Bool) -> Void)?
-    /// 只有 Mac 上的主动点击才请求指纹识别焦点，远程指令不打断桌面输入。
-    public var onRequestTouchIDFocus: (() -> Void)?
     /// 缺少本机输入权限时，由宿主提供系统设置入口。
     public var onOpenControlSettings: (() -> Void)?
     /// 宿主挂载钩子：带细粒度结果的 Touch ID / 系统认证（优先于 `onAuthenticateUnlock`，取消不计入失败次数）。
@@ -333,7 +331,6 @@ public final class PrivacyShieldModel: ObservableObject {
             Task { await requestUnlock() }
         } else {
             engage()
-            onRequestTouchIDFocus?()
         }
     }
 
@@ -346,7 +343,7 @@ public final class PrivacyShieldModel: ObservableObject {
     public func recordFailedUnlockAttempt(reason: String? = nil) {
         failedUnlockAttempts += 1
         if failedUnlockAttempts >= maxFailedUnlocksBeforeEscalation, let escalate = onEscalateToSystemLock {
-            disengage()
+            // 只有宿主确认 macOS 已接管屏幕后才能撤帘。
             escalate()
         } else {
             let left = max(0, maxFailedUnlocksBeforeEscalation - failedUnlockAttempts)

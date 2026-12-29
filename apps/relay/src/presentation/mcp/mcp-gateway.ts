@@ -113,7 +113,7 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: 'work_session.start',
-    description: '为指定 Mac 开启防休眠工作会话（可附带隐私幕帘与租约时长）',
+    description: '让指定 Mac 持续或定时保持唤醒，可同时开启幕帘',
     requiredScope: 'control:work_session',
     annotations: {
       title: 'Start Work Session',
@@ -127,6 +127,7 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       required: ['device_id'],
       properties: {
         device_id: { type: 'string' },
+        continuous: { type: 'boolean', description: '设为 true 时持续保持唤醒，忽略计时时长' },
         lease_minutes: { type: 'integer', minimum: 15, maximum: 480 },
         privacy_shield: { type: 'boolean' },
         theme: { type: 'string', enum: [...PRIVACY_SHIELD_THEMES] },
@@ -136,7 +137,7 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: 'work_session.stop',
-    description: '结束指定 Mac 的防休眠工作会话（可选同步关闭隐私幕帘）',
+    description: '结束指定 Mac 的唤醒保护，默认保留幕帘',
     requiredScope: 'control:work_session',
     annotations: {
       title: 'Stop Work Session',
@@ -542,7 +543,7 @@ async function handleToolsCall(
 const ALLOWED_TOOL_ARGUMENT_KEYS: Record<Exclude<McpToolName, 'device.list'>, readonly string[]> = {
   'device.status': ['device_id'],
   'privacy_shield.disable': ['device_id'],
-  'work_session.start': ['device_id', 'lease_minutes', 'privacy_shield', 'theme'],
+  'work_session.start': ['device_id', 'lease_minutes', 'continuous', 'privacy_shield', 'theme'],
   'work_session.stop': ['device_id', 'disable_privacy_shield'],
   'privacy_shield.enable': ['device_id', 'theme'],
 };
@@ -569,7 +570,13 @@ function validateToolArguments(
 
     case 'work_session.start': {
       const commandParams: Record<string, unknown> = {};
-      if (args.lease_minutes !== undefined) {
+      if (args.continuous !== undefined) {
+        if (typeof args.continuous !== 'boolean') {
+          return { ok: false, code: 'invalid_param', error: 'continuous must be a boolean.' };
+        }
+        commandParams.continuous = args.continuous;
+      }
+      if (!args.continuous && args.lease_minutes !== undefined) {
         if (
           typeof args.lease_minutes !== 'number' ||
           !Number.isInteger(args.lease_minutes) ||
