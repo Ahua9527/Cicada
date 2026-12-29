@@ -19,8 +19,8 @@ import {
 import type { Env, MiddlewareContext } from '../../types';
 import { SESSION_CONSTANTS } from '../../config/constants';
 import {
+  copyDurableObjectResponse,
   toDurableObjectRequest,
-  toWorkerResponse,
 } from '../../infrastructure/cloudflare/worker-fetch-adapter';
 import { parseContextJsonBody } from '../../infrastructure/middleware/types';
 import {

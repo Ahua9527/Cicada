@@ -744,7 +744,10 @@ describe('PR-11: 1-hop direct Room DO routing, grant_update storm elimination, a
     expect(offValid.status).toBe(503);
     expect(await offValid.json()).toMatchObject({ code: 'agent_unavailable', request_id: 'off-503' });
     await tick(10);
-    expect(h.registryStorage[SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY][0].connected).toBe(false);
+    expect(
+      h.registryStorage[`${SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY_PREFIX}${deviceIdA}`]
+        .connected
+    ).toBe(false);
 
     // 4. Non-reset /room/disconnect preserves room_grants; admin-reset-device (clearGrants: true) clears them!
     await evictedOfflineRoom.fetch(
@@ -985,7 +988,9 @@ describe('PR-11: 1-hop direct Room DO routing, grant_update storm elimination, a
 
     // Alarm fires once and marks device offline cleanly
     await room.alarm();
-    expect(regStorage[SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY][0].connected).toBe(false);
+    expect(
+      regStorage[`${SESSION_CONSTANTS.STORAGE_KEYS.DEVICE_REGISTRY_PREFIX}${deviceIdB}`].connected
+    ).toBe(false);
     expect(roomStorage.pending_agent_offline).toBeUndefined();
 
     // Bug A (Non-Hibernation mock runtime): setTimeout fallback calls deleteAlarm() to prevent double wakeup
