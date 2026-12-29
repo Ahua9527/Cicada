@@ -22,6 +22,98 @@ public enum DaemonControlAction: String, Codable {
     case workSessionStop = "work_session_stop"
     case workSessionStatus = "work_session_status"
     case relayConfigReload = "relay_config_reload"
+    case uiSnapshot = "ui_snapshot"
+}
+
+public struct PairingCodeState: Codable, Equatable, Sendable {
+    public let code: String
+    public let expiresAtMs: Int64?
+
+    public init(code: String, expiresAtMs: Int64? = nil) {
+        self.code = code
+        self.expiresAtMs = expiresAtMs
+    }
+}
+
+public struct DaemonWorkSessionSnapshot: Codable, Equatable, Sendable {
+    public let remainingSeconds: Int
+    public let sessionId: String?
+    public let leaseMinutes: Int?
+    public let noSleepActive: Bool
+    public let sleepHoldActive: Bool
+    public let continuous: Bool
+
+    public init(
+        remainingSeconds: Int = 0,
+        sessionId: String? = nil,
+        leaseMinutes: Int? = nil,
+        noSleepActive: Bool = false,
+        sleepHoldActive: Bool = false,
+        continuous: Bool = false
+    ) {
+        self.remainingSeconds = remainingSeconds
+        self.sessionId = sessionId
+        self.leaseMinutes = leaseMinutes
+        self.noSleepActive = noSleepActive
+        self.sleepHoldActive = sleepHoldActive
+        self.continuous = continuous
+    }
+}
+
+public struct DaemonRuntimeSnapshot: Codable, Equatable, Sendable {
+    public let mode: String?
+    public let connectionState: String
+    public let updatedAt: Int64?
+    public let lastRttMs: Int?
+    public let lastHttpStatus: Int?
+    public let lastError: String?
+    public let publicKeyFingerprint: String?
+
+    public init(
+        mode: String? = nil,
+        connectionState: String,
+        updatedAt: Int64? = nil,
+        lastRttMs: Int? = nil,
+        lastHttpStatus: Int? = nil,
+        lastError: String? = nil,
+        publicKeyFingerprint: String? = nil
+    ) {
+        self.mode = mode
+        self.connectionState = connectionState
+        self.updatedAt = updatedAt
+        self.lastRttMs = lastRttMs
+        self.lastHttpStatus = lastHttpStatus
+        self.lastError = lastError
+        self.publicKeyFingerprint = publicKeyFingerprint
+    }
+}
+
+public struct DaemonUISnapshotPayload: Codable, Equatable, Sendable {
+    public let localPolicy: LocalPolicy
+    public let localControlPort: UInt16?
+    public let activeGrants: [ClientGrant]
+    public let pendingRequests: [PendingPairingRequest]
+    public let pairingCode: PairingCodeState?
+    public let workSession: DaemonWorkSessionSnapshot
+    public let runtimeState: DaemonRuntimeSnapshot?
+
+    public init(
+        localPolicy: LocalPolicy,
+        localControlPort: UInt16? = nil,
+        activeGrants: [ClientGrant],
+        pendingRequests: [PendingPairingRequest],
+        pairingCode: PairingCodeState? = nil,
+        workSession: DaemonWorkSessionSnapshot,
+        runtimeState: DaemonRuntimeSnapshot? = nil
+    ) {
+        self.localPolicy = localPolicy
+        self.localControlPort = localControlPort
+        self.activeGrants = activeGrants
+        self.pendingRequests = pendingRequests
+        self.pairingCode = pairingCode
+        self.workSession = workSession
+        self.runtimeState = runtimeState
+    }
 }
 
 public struct DaemonControlRequest: Codable {
@@ -88,6 +180,7 @@ public struct DaemonControlResponse: Codable {
     public let pendingPairingRequests: [PendingPairingRequest]?
     public let localControlPort: UInt16?
     public let workSessionRemainingSeconds: Int?
+    public let uiSnapshot: DaemonUISnapshotPayload?
 
     public init(
         ok: Bool,
@@ -102,7 +195,8 @@ public struct DaemonControlResponse: Codable {
         pairingExpiresAtMs: Int64? = nil,
         pendingPairingRequests: [PendingPairingRequest]? = nil,
         localControlPort: UInt16? = nil,
-        workSessionRemainingSeconds: Int? = nil
+        workSessionRemainingSeconds: Int? = nil,
+        uiSnapshot: DaemonUISnapshotPayload? = nil
     ) {
         self.ok = ok
         self.code = code
@@ -117,13 +211,16 @@ public struct DaemonControlResponse: Codable {
         self.pendingPairingRequests = pendingPairingRequests
         self.localControlPort = localControlPort
         self.workSessionRemainingSeconds = workSessionRemainingSeconds
+        self.uiSnapshot = uiSnapshot
     }
 }
 
-public enum DaemonControlError: Error, CustomStringConvertible {
+public enum DaemonControlError: Error, CustomStringConvertible, Equatable {
     case unavailable(String)
     case invalidPayload
     case socketPathTooLong
+    case unsupportedAction(String)
+    case rejected(code: String?, message: String)
 
     public var description: String {
         switch self {
@@ -133,6 +230,13 @@ public enum DaemonControlError: Error, CustomStringConvertible {
             return "invalid daemon control payload"
         case .socketPathTooLong:
             return "daemon control socket path is too long"
+        case let .unsupportedAction(code):
+            return "daemon control action unsupported (\(code))"
+        case let .rejected(code, message):
+            if let code, !code.isEmpty {
+                return "\(code): \(message)"
+            }
+            return message
         }
     }
 }
@@ -254,6 +358,25 @@ public final class UdsDaemonControlClient: @unchecked Sendable {
         let trimmed = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
         let code = (trimmed?.isEmpty == false) ? trimmed : nil
         return try request(DaemonControlRequest(action: .relayConfigReload, enrollmentCode: code))
+    }
+
+    /// 单次聚合快照 RPC（仅返回活跃授权），用于外部 daemon 场景替代 4 次顺序 UDS 查询。
+    public func uiSnapshot(timeoutMs: Int? = nil) throws -> DaemonUISnapshotPayload {
+        let response = try request(DaemonControlRequest(action: .uiSnapshot), timeoutOverrideMs: timeoutMs)
+        if !response.ok {
+            let code = response.code ?? ""
+            if code == "unknown_action" || code == "invalid_request" || code == "unsupported_action" {
+                throw DaemonControlError.unsupportedAction(code)
+            }
+            throw DaemonControlError.rejected(
+                code: response.code,
+                message: response.error ?? "daemon ui_snapshot failed"
+            )
+        }
+        guard let snapshot = response.uiSnapshot else {
+            throw DaemonControlError.unsupportedAction("missing_ui_snapshot")
+        }
+        return snapshot
     }
 
     public func request(_ request: DaemonControlRequest, timeoutOverrideMs: Int? = nil) throws -> DaemonControlResponse {

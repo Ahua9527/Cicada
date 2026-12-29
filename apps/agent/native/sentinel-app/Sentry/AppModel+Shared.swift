@@ -27,6 +27,12 @@ extension AppModel {
         sleepHoldClient: .init(),
         configStore: .init(path: CicadaSentinelPaths.configPath()),
         sentryConfigStore: .init(path: CicadaSentinelPaths.sentryConfigPath()),
-        daemonClient: .init(socketPath: CicadaSentinelPaths.daemonSocketPath())
+        daemonClient: .init(socketPath: CicadaSentinelPaths.daemonSocketPath()),
+        inProcessDaemonSnapshotProvider: {
+            EmbeddedDaemonHost.shared.currentUISnapshot()
+        },
+        inProcessSentinelStatusProvider: {
+            SentinelController.shared.currentStatusPayload()
+        }
     )
 }

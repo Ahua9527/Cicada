@@ -77,6 +77,7 @@ public final class RelayDaemonService: NSObject {
     private var pendingEnrollmentCode: String?
     private var lastHttpStatus: Int?
     private var lastError: String?
+    private var lastSnapshotUpdatedAtMs: Int64?
     private var pingTimer: DispatchSourceTimer?
     private var healthTimer: DispatchSourceTimer?
     private var reconnectWorkItem: DispatchWorkItem?
@@ -804,12 +805,28 @@ public final class RelayDaemonService: NSObject {
         persistRuntimeSnapshot()
     }
 
-    private func persistRuntimeSnapshot() {
-        let snapshot: DaemonRuntimeSnapshot = stateLock.withLock {
-            DaemonRuntimeSnapshot(
+    public func currentRuntimeSnapshot() -> CicadaIPC.DaemonRuntimeSnapshot {
+        stateLock.withLock {
+            CicadaIPC.DaemonRuntimeSnapshot(
                 mode: config.activeRelayURL == nil ? "idle" : "connected",
                 connectionState: connectionState.rawValue,
-                updatedAt: Int64(Date().timeIntervalSince1970 * 1000),
+                updatedAt: lastSnapshotUpdatedAtMs,
+                lastRttMs: lastRttMs,
+                lastHttpStatus: lastHttpStatus,
+                lastError: lastError,
+                publicKeyFingerprint: identity?.publicKeyFingerprint
+            )
+        }
+    }
+
+    private func persistRuntimeSnapshot() {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let snapshot: DaemonRuntimeSnapshot = stateLock.withLock {
+            lastSnapshotUpdatedAtMs = nowMs
+            return DaemonRuntimeSnapshot(
+                mode: config.activeRelayURL == nil ? "idle" : "connected",
+                connectionState: connectionState.rawValue,
+                updatedAt: nowMs,
                 lastRttMs: lastRttMs,
                 lastHttpStatus: lastHttpStatus,
                 lastError: lastError,
