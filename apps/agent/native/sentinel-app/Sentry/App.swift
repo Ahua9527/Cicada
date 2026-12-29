@@ -11,15 +11,25 @@ import SwiftUI
 
 struct CicadaApp: SwiftUI.App {
     @NSApplicationDelegateAdaptor var appDelegate: AppDelegate
+    // 只在启动时决定首屏。授权状态在引导中变化时，仍由用户决定何时进入主界面。
+    @State private var showInitialSetup = !isRunningTests && OnboardingCompletionPolicy.shouldAutoPresent()
 
     var body: some Scene {
         WindowGroup(id: "main") {
-            ControlCenterRoot()
-                .environmentObject(appDelegate)
-                .environmentObject(AppModel.shared)
-                .environmentObject(ControlCenterRouter.shared)
-                .hostMaintenanceInjections(appDelegate: appDelegate)
-                .background(MainWindowOpenBridge().frame(width: 0, height: 0))
+            Group {
+                if showInitialSetup {
+                    OnboardingPermissionsSheet(appModel: .shared) {
+                        showInitialSetup = false
+                    }
+                } else {
+                    ControlCenterRoot()
+                }
+            }
+            .environmentObject(appDelegate)
+            .environmentObject(AppModel.shared)
+            .environmentObject(ControlCenterRouter.shared)
+            .hostMaintenanceInjections(appDelegate: appDelegate)
+            .background(MainWindowOpenBridge().frame(width: 0, height: 0))
         }
         .commands {
             CommandGroup(replacing: .newItem) {}

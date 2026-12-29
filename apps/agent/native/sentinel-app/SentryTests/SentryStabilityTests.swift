@@ -1104,29 +1104,9 @@ final class SentryStabilityTests: XCTestCase {
 
         XCTAssertFalse(OnboardingCompletionPolicy.isCompleted(defaults: defaults))
 
-        // 首次启动且后台服务未就绪：应当自动展示引导
-        XCTAssertTrue(
-            OnboardingCompletionPolicy.shouldAutoPresent(
-                hasCompletedOnboarding: false,
-                isDaemonReady: false,
-                isDesktop: false,
-                isSleepHoldReady: false,
-                isLocationAuthorized: false,
-                isCameraAuthorized: false
-            )
-        )
-
-        // 一旦后台服务已就绪或所有授权已给齐：永不再自动弹出
-        XCTAssertFalse(
-            OnboardingCompletionPolicy.shouldAutoPresent(
-                hasCompletedOnboarding: false,
-                isDaemonReady: true,
-                isDesktop: false,
-                isSleepHoldReady: true,
-                isLocationAuthorized: true,
-                isCameraAuthorized: true
-            )
-        )
+        // 同一份空偏好下，新装直接进引导，已配置过后台服务的旧版本用户直接进主界面。
+        XCTAssertTrue(OnboardingCompletionPolicy.shouldAutoPresent(defaults: defaults, hasConfiguredAgent: { false }))
+        XCTAssertFalse(OnboardingCompletionPolicy.shouldAutoPresent(defaults: defaults, hasConfiguredAgent: { true }))
         XCTAssertTrue(
             OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
                 isDaemonReady: true,
@@ -1149,16 +1129,10 @@ final class SentryStabilityTests: XCTestCase {
         // 持久化标记完成后，即使某次冷启动 daemon 尚未拉起，也绝不再自动弹出
         OnboardingCompletionPolicy.markCompleted(defaults: defaults)
         XCTAssertTrue(OnboardingCompletionPolicy.isCompleted(defaults: defaults))
-        XCTAssertFalse(
-            OnboardingCompletionPolicy.shouldAutoPresent(
-                hasCompletedOnboarding: true,
-                isDaemonReady: false,
-                isDesktop: false,
-                isSleepHoldReady: false,
-                isLocationAuthorized: false,
-                isCameraAuthorized: false
-            )
-        )
+        XCTAssertFalse(OnboardingCompletionPolicy.shouldAutoPresent(defaults: defaults) {
+            XCTFail("已完成引导的用户无需等待后台服务检查")
+            return false
+        })
     }
 }
 

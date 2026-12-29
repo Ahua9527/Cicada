@@ -17,15 +17,12 @@ import AppKit
 import AVFoundation
 import CicadaCore
 import CicadaUI
-import CoreLocation
 import Darwin
 import LaunchAtLogin
 import ServiceManagement
 import SwiftUI
 
-/// 首启引导自动弹出与持久化策略（可单测纯逻辑）：
-/// - 用户完成引导或所有核心授权均已就绪后持久化标记，后续开机/重启永不再自动弹出；
-/// - 仍可通过「设置 → 系统 → 权限与初始引导」手动重新打开。
+/// 首屏只看用户是否已结束引导或配置过后台服务。权限与服务实时状态由引导页刷新。
 enum OnboardingCompletionPolicy {
     static let completedDefaultsKey = "cicada.onboarding.completed.v1"
 
@@ -50,26 +47,13 @@ enum OnboardingCompletionPolicy {
     }
 
     static func shouldAutoPresent(
-        hasCompletedOnboarding: Bool,
-        isDaemonReady: Bool,
-        isDesktop: Bool,
-        isSleepHoldReady: Bool,
-        isLocationAuthorized: Bool,
-        isCameraAuthorized: Bool
+        defaults: UserDefaults = .standard,
+        hasConfiguredAgent: () -> Bool = {
+            SMAppService.agent(plistName: "com.cicada.agent.plist").status == .enabled
+                || FileManager.default.fileExists(atPath: RuntimePaths.daemonPlistPath)
+        }
     ) -> Bool {
-        if hasCompletedOnboarding {
-            return false
-        }
-        if hasAllRequiredAuthorizations(
-            isDaemonReady: isDaemonReady,
-            isDesktop: isDesktop,
-            isSleepHoldReady: isSleepHoldReady,
-            isLocationAuthorized: isLocationAuthorized,
-            isCameraAuthorized: isCameraAuthorized
-        ) {
-            return false
-        }
-        return !isDaemonReady
+        !isCompleted(defaults: defaults) && !hasConfiguredAgent()
     }
 }
 
@@ -434,14 +418,15 @@ enum MaintenanceHostInjections {
 struct HostMaintenanceInjectionsModifier: ViewModifier {
     @ObservedObject var appDelegate: AppDelegate
     @State private var showSetupGuide = false
-    @State private var didEvaluateAutoOnboarding = false
 
-    private var isRunningTests: Bool {
-        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-    }
-
-    private func applyingHostEnvironment<V: View>(to view: V) -> some View {
-        view
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $showSetupGuide) {
+                OnboardingPermissionsSheet(appModel: .shared) {
+                    showSetupGuide = false
+                }
+                .frame(width: 920, height: 600)
+            }
             .environment(\.folderActions, MaintenanceHostInjections.makeFolderActions())
             .environment(\.launchAtLoginToggle, MaintenanceHostInjections.makeLaunchAtLoginToggle())
             .environment(\.cameraAuthorizationStatus, MaintenanceHostInjections.cameraAuthorizationStatus)
@@ -476,69 +461,6 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
                     AppModel.shared.setStartupDiagnostic(message: messages.isEmpty ? nil : messages)
                 }
             }
-    }
-
-    func body(content: Content) -> some View {
-        applyingHostEnvironment(
-            to: content
-                .sheet(isPresented: $showSetupGuide) {
-                    applyingHostEnvironment(
-                        to: OnboardingPermissionsSheet(appModel: AppModel.shared) { didComplete in
-                            if didComplete {
-                                OnboardingCompletionPolicy.markCompleted()
-                            }
-                            showSetupGuide = false
-                        }
-                    )
-                }
-                .task {
-                    guard !isRunningTests, !didEvaluateAutoOnboarding else { return }
-                    didEvaluateAutoOnboarding = true
-                    guard !OnboardingCompletionPolicy.isCompleted() else { return }
-
-                    // 仅在轮询前加载一次配置，避免重试窗口内反复覆写用户已开始编辑的草稿；并真正 await 首轮探测结果。
-                    AppModel.shared.config.load()
-                    var isDaemonReady = false
-                    for attempt in 0 ..< 8 {
-                        await AppModel.shared.localInstrument.refreshFromHostAsync(deviceId: AppModel.shared.config.draft.deviceId)
-                        if AppModel.shared.localInstrument.isLocalDaemonReady {
-                            isDaemonReady = true
-                            break
-                        }
-                        if attempt < 7 {
-                            try? await Task.sleep(nanoseconds: 350_000_000)
-                        }
-                    }
-
-                    await AppModel.shared.refreshSleepHold()
-                    let isDesktop = MacHardwareProfile.current.isDesktop
-                    let isSleepHoldReady = AppModel.shared.isSleepHoldReady
-                    let isLocationAuthorized = (CLLocationManager().authorizationStatus == .authorizedAlways)
-                    let isCameraAuthorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
-
-                    if OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
-                        isDaemonReady: isDaemonReady,
-                        isDesktop: isDesktop,
-                        isSleepHoldReady: isSleepHoldReady,
-                        isLocationAuthorized: isLocationAuthorized,
-                        isCameraAuthorized: isCameraAuthorized
-                    ) || (isDaemonReady && (isDesktop || isSleepHoldReady)) {
-                        OnboardingCompletionPolicy.markCompleted()
-                        return
-                    }
-
-                    if OnboardingCompletionPolicy.shouldAutoPresent(
-                        hasCompletedOnboarding: OnboardingCompletionPolicy.isCompleted(),
-                        isDaemonReady: isDaemonReady,
-                        isDesktop: isDesktop,
-                        isSleepHoldReady: isSleepHoldReady,
-                        isLocationAuthorized: isLocationAuthorized,
-                        isCameraAuthorized: isCameraAuthorized
-                    ) {
-                        showSetupGuide = true
-                    }
-                }
-        )
     }
 }
 

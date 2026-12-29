@@ -88,7 +88,7 @@ private enum OnboardingStep: Int, CaseIterable, Identifiable {
 struct OnboardingPermissionsSheet: View {
     @ObservedObject var appModel: AppModel
     @ObservedObject private var localInstrument: LocalInstrumentModel
-    let onClose: (Bool) -> Void
+    let onClose: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -115,7 +115,7 @@ struct OnboardingPermissionsSheet: View {
     @State private var sentryToggleEnabled = false
     @StateObject private var locationPermission = OnboardingLocationPermissionController()
 
-    init(appModel: AppModel, onClose: @escaping (Bool) -> Void) {
+    init(appModel: AppModel, onClose: @escaping () -> Void) {
         self.appModel = appModel
         self._localInstrument = ObservedObject(wrappedValue: appModel.localInstrument)
         self.onClose = onClose
@@ -137,14 +137,10 @@ struct OnboardingPermissionsSheet: View {
         isSleepHoldSocketReady
     }
 
-    private var hasCompletedCoreSetup: Bool {
-        OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
-            isDaemonReady: isAgentReady,
-            isDesktop: hardware.isDesktop,
-            isSleepHoldReady: isSleepHoldReady,
-            isLocationAuthorized: locationPermission.isAuthorized,
-            isCameraAuthorized: cameraAuthStatus == .authorized
-        ) || (isAgentReady && (hardware.isDesktop || isSleepHoldReady))
+    private func finishSetup() {
+        // 「稍后设置」也结束首次引导，用户仍可从设置中手动打开。
+        OnboardingCompletionPolicy.markCompleted()
+        onClose()
     }
 
     var body: some View {
@@ -192,7 +188,7 @@ struct OnboardingPermissionsSheet: View {
                 }
             }
         }
-        .frame(width: 920, height: 600)
+        .frame(minWidth: 920, maxWidth: .infinity, minHeight: 600, maxHeight: .infinity)
         .onAppear {
             locationPermission.onAuthorized = { [weak appModel] in
                 appModel?.privacyShield.onRequestWeather?()
@@ -207,10 +203,9 @@ struct OnboardingPermissionsSheet: View {
             controlAuthorized = PrivacyShieldInputFilter.isAuthorized
         }
         .task {
-            await refreshAllStatuses()
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
                 await refreshAllStatuses()
+                try? await Task.sleep(for: .seconds(2))
             }
         }
     }
@@ -253,7 +248,7 @@ struct OnboardingPermissionsSheet: View {
             HStack {
                 Spacer()
                 Button {
-                    onClose(step == .pair || hasCompletedCoreSetup)
+                    finishSetup()
                 } label: {
                     Text(step == .pair ? "完成" : "稍后设置")
                         .padding(.horizontal, DesignMetrics.Spacing.s3)
@@ -877,7 +872,7 @@ struct OnboardingPermissionsSheet: View {
                         }
                     } else {
                         CicadaHaptics.confirm()
-                        onClose(true)
+                        finishSetup()
                     }
                 } label: {
                     HStack(spacing: 7) {
