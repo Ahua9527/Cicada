@@ -65,27 +65,59 @@ struct CicadaApp: SwiftUI.App {
     }
 }
 
+@MainActor
+final class MenuBarPopoverHostState: ObservableObject {
+    @Published var isVisible = false
+}
+
+struct MenuBarPopoverHostView<Content: View>: View {
+    @ObservedObject var state: MenuBarPopoverHostState
+    let content: () -> Content
+
+    var body: some View {
+        if state.isVisible {
+            content()
+        } else {
+            EmptyView()
+        }
+    }
+}
+
 /// 原生 AppKit 菜单栏眼睛图标控制器（替代 `MenuBarExtra(isInserted:)`，避免 SwiftUI 场景图在 macOS 27 下重建主菜单崩溃，并支持彻底隐藏/恢复顶部图标）。
 @MainActor
 final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
     static let shared = MenuBarStatusItemController()
 
     private var statusItem: NSStatusItem?
-    private let popover: NSPopover = {
-        let pop = NSPopover()
-        pop.behavior = .transient
-        pop.animates = true
-        return pop
-    }()
+    let popover: NSPopover
+    let popoverHostState = MenuBarPopoverHostState()
+    private(set) var reusableHostingController: NSViewController?
+    private let hostingControllerFactory: ((MenuBarPopoverHostState) -> NSViewController)?
 
-    private override init() {
+    init(
+        popover: NSPopover? = nil,
+        hostingControllerFactory: ((MenuBarPopoverHostState) -> NSViewController)? = nil
+    ) {
+        let resolvedPopover = popover ?? {
+            let pop = NSPopover()
+            pop.behavior = .transient
+            pop.animates = true
+            return pop
+        }()
+        self.popover = resolvedPopover
+        self.hostingControllerFactory = hostingControllerFactory
         super.init()
-        popover.delegate = self
+        self.popover.delegate = self
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        popoverHostState.isVisible = true
     }
 
     func popoverDidClose(_ notification: Notification) {
-        // 释放关闭后的 SwiftUI hosting 树，避免弹窗隐藏期间仍订阅 5 个模型每 3s 轮询重算。
-        popover.contentViewController = nil
+        // 保持单个 NSHostingController 复用，仅在关闭后卸载内容子树：
+        // 既避免弹窗隐藏期间继续订阅 5 个模型每 3s 轮询重算，又消除每次点击重建 NSHostingController 的开销。
+        popoverHostState.isVisible = false
     }
 
     func setVisible(_ visible: Bool) {
@@ -110,10 +142,61 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
 
     private func remove() {
         popover.performClose(nil)
+        popoverHostState.isVisible = false
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
+    }
+
+    @discardableResult
+    func preparePopoverForPresentation() -> NSViewController {
+        let hosting = ensureHostingController()
+        popoverHostState.isVisible = true
+        hosting.view.layoutSubtreeIfNeeded()
+        let preferredSize = hosting.preferredContentSize
+        if preferredSize.width > 0, preferredSize.height > 0 {
+            popover.contentSize = preferredSize
+        }
+        return hosting
+    }
+
+    private func ensureHostingController() -> NSViewController {
+        if let reusableHostingController {
+            if popover.contentViewController !== reusableHostingController {
+                popover.contentViewController = reusableHostingController
+            }
+            return reusableHostingController
+        }
+
+        let hosting: NSViewController
+        if let hostingControllerFactory {
+            hosting = hostingControllerFactory(popoverHostState)
+        } else {
+            let rootView = MenuBarPopoverHostView(state: popoverHostState) { [weak self] in
+                MenuBarDropdown(
+                    onDismissPopover: { [weak self] in
+                        self?.popover.performClose(nil)
+                    },
+                    onQuit: { NSApp.terminate(nil) }
+                )
+                .environmentObject(AppModel.shared)
+                .environmentObject(ControlCenterRouter.shared)
+                .environment(\.openControlCenter) { [weak self] section in
+                    Task { @MainActor in
+                        self?.popover.performClose(nil)
+                        _ = ControlCenterRouter.shared.open(section)
+                    }
+                }
+            }
+            let controller = NSHostingController(rootView: rootView)
+            controller.sizingOptions = [.preferredContentSize]
+            hosting = controller
+        }
+
+        reusableHostingController = hosting
+        popover.contentViewController = hosting
+        return hosting
     }
 
     @objc private func togglePopover(_ sender: Any?) {
@@ -122,23 +205,7 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
             popover.performClose(sender)
             return
         }
-        let dropdown = MenuBarDropdown(
-            onDismissPopover: { [weak self] in
-                self?.popover.performClose(nil)
-            },
-            onQuit: { NSApp.terminate(nil) }
-        )
-            .environmentObject(AppModel.shared)
-            .environmentObject(ControlCenterRouter.shared)
-            .environment(\.openControlCenter) { [weak self] section in
-                Task { @MainActor in
-                    self?.popover.performClose(nil)
-                    _ = ControlCenterRouter.shared.open(section)
-                }
-            }
-        let hosting = NSHostingController(rootView: dropdown)
-        hosting.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = hosting
+        _ = preparePopoverForPresentation()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
     }
