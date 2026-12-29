@@ -1206,7 +1206,7 @@ public final class PairingRadarSheetViewController: UIViewController {
                     guard !Task.isCancelled else { return }
                 }
             }
-            let result = await self.pairingManager.completePairingWithMetadata(pass: pass) { payload in
+            let result = await self.pairingManager.completePairingWithMetadata(pass: pass) { [resolvedFallback] payload in
                 await self.pairingClient.confirmWithMetadata(pass: payload, fallbackEndpoint: resolvedFallback)
             }
             guard !Task.isCancelled else { return }
@@ -1314,7 +1314,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
         probeStatusLabel.numberOfLines = 0
         stack.addArrangedSubview(probeStatusLabel)
 
-        if let active = client.directory.activeDevice {
+        if let active = client.directory.activeDevice, !active.relayManagedByMac {
             let relayCard = UIView()
             GalleryStyle.applyCardElevation(relayCard, cornerRadius: GalleryMetrics.Radius.lg)
 
@@ -1476,6 +1476,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             return
         }
 
+        relayCardView?.isHidden = device.relayManagedByMac
         var channels: [(title: String, endpoint: String, active: Bool, rtt: String)] = [
             ("同网直连", device.lanEndpoint?.host ?? "未发现", device.activeRoute == .lan && device.isOnline, (device.activeRoute == .lan && device.isOnline) ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命"),
         ]
@@ -1484,8 +1485,9 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
                 ("专网直连", vpnHost, device.activeRoute == .vpn && device.isOnline, (device.activeRoute == .vpn && device.isOnline) ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命")
             )
         }
+        let unsetRelay = device.relayManagedByMac ? "可在 Mac 上设置" : "未设置"
         channels.append(
-            ("远程连接", device.relayEndpoint?.host ?? "未设置", device.activeRoute == .relay && device.isOnline, (device.activeRoute == .relay && device.isOnline) ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命")
+            ("远程连接", device.relayEndpoint?.host ?? unsetRelay, device.activeRoute == .relay && device.isOnline, (device.activeRoute == .relay && device.isOnline) ? (device.latencyMs.map { "\($0)ms" } ?? "在线") : "待命")
         )
 
         for ch in channels {

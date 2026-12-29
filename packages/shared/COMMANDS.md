@@ -81,7 +81,8 @@ the request headers:
 | `x-agent-registration-timestamp` | Unix time in milliseconds; Relay accepts ±90 seconds |
 | `x-agent-registration-nonce` | Random string; each value is accepted once per device |
 | `x-agent-registration-signature` | Ed25519 signature over the transcript below, standard base64 |
-| `x-agent-enrollment-code` | One-time enrollment code; only while the device ID is not bound yet |
+| `x-agent-pairing` | Mac-signed pairing statement, only with v1 |
+| `x-agent-enrollment-code` | One-time code for managed CLI enrollment with v2 |
 
 The signed transcript is the fields below in this order, each encoded as UTF-8 and preceded by its
 byte length as a 4-byte big-endian unsigned integer:
@@ -96,15 +97,22 @@ byte length as a 4-byte big-endian unsigned integer:
 | 6 | nonce | nonce |
 | 7 | — | enrollment code, exactly as issued |
 
-1. A device ID with no bound key must send `x-agent-enrollment-code` and sign v2. Relay verifies
-   the signature with the presented key, consumes the code, and binds the device ID to that key
-   permanently.
-2. A bound device without the code header signs v1, unchanged from before enrollment codes.
-3. A bound device that still sends the code header signs v2 with its bound key. Relay does not
-   check or consume the code again, so a reconnect after a lost success response still works. The
-   agent should stop sending the code after its first successful connection.
-4. A replaced or reinstalled Mac has a new key: clear the binding with
-   `POST /v1/admin/device-reset`, then enroll again with a new code.
+1. With `CICADA_PAIRED_ENROLLMENT = "true"`, an unbound device can send a signed v1 registration
+   and `x-agent-pairing: <grantId>.<expiresAtMs>.<signatureBase64>`. The agent uses an active
+   pairing approved on this Mac. The grant ID is `grant-` followed by a lowercase UUID and the
+   expiry is in the future, at most 180 days away.
+2. The Mac signs four length-prefixed UTF-8 fields with the same Ed25519 key, in order:
+   `cicada-agent-pairing-v1`, the exact base64 v1 registration signature, the grant ID, and the
+   decimal expiry. This binds the Mac's statement to the current handshake. Relay does not
+   independently attest the phone. The statement contains no phone token or token hash and
+   creates no grant. The agent publishes current grants after the WebSocket opens.
+3. An unbound device using the managed CLI flow signs v2. Relay verifies and consumes the code.
+   A supplied code takes precedence over a pairing statement.
+4. Either path binds the device ID to the first key. Reconnects require that key and a fresh
+   registration signature. A v1 reconnect needs no pairing statement. A v2 retry after a lost
+   success response does not consume the code again.
+5. Use a new ID for a reinstalled Mac with a new key. An administrator reset releases the ID for
+   first registration under the deployment's current policy.
 
 The administrator issues codes with `POST /v1/admin/enrollment-codes` and
 `Authorization: Bearer <CICADA_ADMIN_TOKEN>`. The response
@@ -120,7 +128,8 @@ and `{"ok":false,"success":false,"error":"...","code":"..."}`:
 
 | Code | Meaning |
 |---|---|
-| `agent_enrollment_code_required` | Unbound device ID without `x-agent-enrollment-code` |
+| `agent_enrollment_code_required` | Unbound device without a code or enabled pairing statement |
+| `invalid_pairing_approval` | Invalid, expired or mismatched pairing statement (403) |
 | `agent_enrollment_code_invalid` | Code was never issued, or was already pruned |
 | `agent_enrollment_code_expired` | Code is older than 10 minutes |
 | `agent_enrollment_code_used` | Code already enrolled a device |
@@ -135,6 +144,15 @@ ordered v2 transcript fields, and the transcript bytes in base64. Its key pair w
 for the fixture and the private key was discarded. Relay tests check that the fields, bytes, and
 signature agree and that Relay accepts the request; a Swift transcript builder must reproduce the
 same bytes from the same fields.
+
+### Local Relay address synchronization
+
+An approved local pairing response and the `data` of an authorized local `status` response carry
+`relay_url`, `relay_public_key` and `relay_signature`. The Mac signs the UTF-8 string
+`cicada-relay-url-v1|<device_id>|<request_id>|<relay_url>` with its Ed25519 identity. The request ID
+comes from the pairing request or the iPhone's current command. iOS checks the paired fingerprint
+and signature before saving an HTTPS origin. A signed empty string clears the address. Missing
+or invalid metadata cannot change an existing endpoint during a refresh.
 
 ## Agent WebSocket Messages
 

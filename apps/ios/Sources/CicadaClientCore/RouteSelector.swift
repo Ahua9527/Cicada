@@ -401,6 +401,20 @@ public enum HTTPHealthRouteProber {
         expectedFingerprint: String,
         signatureBase64: String
     ) -> Bool {
+        verifyMacSignature(
+            message: "cicada-local-health-v1|\(deviceId)|\(nonce)|\(timestampMs)",
+            publicKeyBase64: publicKeyBase64,
+            expectedFingerprint: expectedFingerprint,
+            signatureBase64: signatureBase64
+        )
+    }
+
+    static func verifyMacSignature(
+        message: String,
+        publicKeyBase64: String,
+        expectedFingerprint: String,
+        signatureBase64: String
+    ) -> Bool {
         guard let rawPub = Data(base64Encoded: publicKeyBase64),
               let sig = Data(base64Encoded: signatureBase64),
               let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: rawPub)
@@ -410,7 +424,6 @@ public enum HTTPHealthRouteProber {
         guard RouteSelector.fingerprintMatches(expected: expectedFingerprint, observed: computedFp) else {
             return false
         }
-        let challenge = "cicada-local-health-v1|\(deviceId)|\(nonce)|\(timestampMs)"
-        return pubKey.isValidSignature(sig, for: Data(challenge.utf8))
+        return pubKey.isValidSignature(sig, for: Data(message.utf8))
     }
 }

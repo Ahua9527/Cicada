@@ -159,6 +159,7 @@ export class SessionController {
         ['x-agent-registration-nonce', 'X-Agent-Registration-Nonce'],
         ['x-agent-registration-signature', 'X-Agent-Registration-Signature'],
         ['x-agent-enrollment-code', 'X-Agent-Enrollment-Code'],
+        ['x-agent-pairing', 'X-Agent-Pairing'],
       ]) {
         const value = request.headers.get(source);
         if (value) {

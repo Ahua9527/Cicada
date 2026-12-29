@@ -654,9 +654,7 @@ public final class LocalControlServer: @unchecked Sendable {
                 "expires_at": expiresAtMs,
                 "public_key_fingerprint": metadata.publicKeyFingerprint,
             ]
-            if let relayURL = relayURLProvider?(), !relayURL.isEmpty {
-                payload["relay_url"] = relayURL
-            }
+            payload.merge(relayMetadata(requestId: requestId)) { _, value in value }
             if let modelTag, !modelTag.isEmpty {
                 payload["model"] = modelTag
             }
@@ -687,6 +685,19 @@ public final class LocalControlServer: @unchecked Sendable {
                 "error": "Pairing request not found or token already claimed.",
             ])
         }
+    }
+
+    /// 只在配对获批或已授权的状态查询中下发。空地址表示 Mac 已关闭远程连接。
+    private func relayMetadata(requestId: String) -> [String: String] {
+        guard let identity, let relayURLProvider else { return [:] }
+        let address = relayURLProvider() ?? ""
+        let message = "cicada-relay-url-v1|\(metadata.deviceId)|\(requestId)|\(address)"
+        guard let signature = try? identity.signBase64(Data(message.utf8)) else { return [:] }
+        return [
+            "relay_url": address,
+            "relay_public_key": identity.signingPublicKeyBase64,
+            "relay_signature": signature,
+        ]
     }
 
     private func handleLocalCommand(_ request: LocalControlHTTPRequest) -> LocalControlHTTPResponse {
@@ -804,7 +815,9 @@ public final class LocalControlServer: @unchecked Sendable {
             "message": result.message,
             "latency_ms": latencyMs,
         ]
-        if let data = result.data {
+        if command == "status", result.success, let requestId = obj["request_id"] as? String, !requestId.isEmpty {
+            payload["data"] = (result.data ?? [:]).merging(relayMetadata(requestId: requestId)) { _, value in value }
+        } else if let data = result.data {
             payload["data"] = data
         }
         return LocalControlHTTPResponse.json(result.success ? 200 : 400, object: payload)

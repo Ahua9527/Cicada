@@ -27,6 +27,7 @@ public enum Logger {
         "secret",
         "password",
         "enrollment",
+        "x-agent-pairing",
         "nonce",
         "signature",
         "private_key",

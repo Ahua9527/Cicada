@@ -124,7 +124,7 @@ public final class LocalInstrumentModel: ObservableObject {
     /// 来自 daemon-runtime 的真实 Relay 连接状态与实测 RTT。
     @Published public private(set) var daemonConnectionState: String = "idle"
     @Published public private(set) var relayRttMs: Int?
-    /// 最近一次 Relay 握手或连接错误（如 HTTP 401/403/409 注册码失效提示）。
+    /// 最近一次 Relay 握手或连接错误。
     @Published public private(set) var relayLastError: String?
     /// 最近 12 次真实测得的 Relay RTT 历史（毫秒），供转发页曲线展示。
     @Published public private(set) var rttHistory: [Int] = []

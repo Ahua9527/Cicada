@@ -176,7 +176,11 @@ CicadaClientCore
 5. 双方保存对方的公钥和端点信息。
 6. 以后只在已配对路径上自动连接。
 
-自动发现可以开启。自动配对和自动授权保持关闭。
+自动发现可以开启。配对仍需 Mac 本机确认。
+
+远程地址留空时，Mac 只提供直连。已填写地址时，配对获批、保存地址或后台启动都会使用有效配对自动登记。iPhone 在配对或同网查询状态时核对 Mac 签名，再同步远程地址或关闭状态。
+
+仓库配置允许任何人登记自己的新设备。Relay 验证 Mac 对配对的签名声明，不单独验证手机硬件。登记只绑定设备公钥，已有绑定不能换密钥，控制命令仍需有效的客户端授权。
 
 ### 路径优先级
 
@@ -198,7 +202,7 @@ MCP 请求通常直接进入 Relay。iOS App 可以优先使用局域网或 VPN�
 
 1. 共享协议已补齐 `device_id`、`client_id`、`scope`、`request_id` 与 `deadline`（见 [control.types.ts](../packages/shared/src/types/control.types.ts) 与 [Models.swift](../apps/agent/swift/Sources/CicadaCore/Models.swift)）。
 2. Relay 已提供统一控制入口 `POST /v1/control/command`（[control.route.ts](../apps/relay/src/presentation/routes/control.route.ts)）与 Streamable HTTP MCP 网关 `POST /mcp`（[mcp.route.ts](../apps/relay/src/presentation/routes/mcp.route.ts)），并完成 [architecture.md](./architecture.md) 信任模型同步。
-3. Mac Agent 已落地原生 `LocalControlServer`（LAN/VPN `/v1/local/*`）、`LocalPairingCoordinator`（两步显式确认）、`LocalPolicyStore`（本机策略门禁）与 v1/v2 首次注册绑定验签。
+3. Mac Agent 已落地原生 `LocalControlServer`（LAN/VPN `/v1/local/*`）、`LocalPairingCoordinator`（两步显式确认）、`LocalPolicyStore`（本机策略门禁）与配对自助登记、受管 CLI 登记及重连验签。
 4. iOS UIKit 端（`apps/ios`）已落地 `BonjourDeviceBrowser`、`LocalHTTPPairingClient`、`HTTPHealthRouteProber`、`RouteSelector` 与统一 `/v1/control/command` 传输。
 5. 旧 `/v1/shortcuts/command` 路由、Shortcuts 命名与 Headless Test 已彻底移除，全链路统一为 `POST /v1/control/command`、`POST /mcp` 与 `cicada_tk_*` 客户端能力令牌（共 13 条收敛命令）。
 

@@ -184,15 +184,6 @@ public struct CicadaConfig: Codable {
         )
     }
 
-    /// 邀请链接只把服务地址写入配置，一次性凭据由设置页或命令行交给后台。
-    public static func parseRelayAddress(_ input: String) -> (address: String, code: String?) {
-        let address = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard var url = URLComponents(string: address),
-              let code = url.fragment, code.hasPrefix("cicada_enroll_") else { return (address, nil) }
-        url.fragment = nil
-        return (url.string ?? "", url.scheme == "https" ? code : nil)
-    }
-
     /// 是否为未配置的占位 Relay 地址（空值或 example.com），避免后台无效重连与二维码泄露占位域名。
     public var isPlaceholderRelayURL: Bool {
         let trimmed = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -206,14 +197,19 @@ public struct CicadaConfig: Codable {
         return host == "example.com"
     }
 
+    public var activeRelayURL: String? {
+        autoConnect && !isPlaceholderRelayURL ? relayURL : nil
+    }
+
     public static func generateDeviceId() -> String {
         let raw = UUID().uuidString.replacingOccurrences(of: "-", with: "").uppercased()
         return "MAC_\(raw)"
     }
 
     public func validate() throws {
-        guard let url = URL(string: relayURL), let scheme = url.scheme, ["http", "https"].contains(scheme) else {
-            throw CicadaError.validation("relayURL 必须是 http/https URL")
+        guard let url = URL(string: relayURL), let scheme = url.scheme, ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil, url.fragment == nil else {
+            throw CicadaError.validation("请填写完整的远程服务地址，例如 https://relay.example.org")
         }
         let normalizedDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedDeviceId.isEmpty else {

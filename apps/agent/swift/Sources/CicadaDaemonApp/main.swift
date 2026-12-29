@@ -105,12 +105,7 @@ final class DaemonRuntime {
             identity: identity,
             grantStore: grantStore,
             pairingCoordinator: coordinator,
-            relayURLProvider: {
-                guard let latest = try? ConfigStore().load(),
-                      !latest.isPlaceholderRelayURL
-                else { return nil }
-                return latest.relayURL
-            },
+            relayURLProvider: { [service] in service?.activeRelayURL },
             modelTag: Self.detectPairingModelTag(),
             commandExecutor: { command, params in
                 gateway.execute(command: command, params: params)

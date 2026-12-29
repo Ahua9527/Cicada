@@ -282,6 +282,41 @@ describe('SessionManagerDO real entry points', () => {
   });
 
   describe('registry agent-online', () => {
+    it('binds a paired Mac once, without issuing control grants or allowing a key change', async () => {
+      const stored: Record<string, any> = {};
+      const registry = createRegistry(stored, { CICADA_PAIRED_ENROLLMENT: 'true' } as Env);
+      const registration = await signedRegistration('paired', randomUUID());
+      const grantId = `grant-${randomUUID()}`;
+      const approve = (expires: number) => {
+        const signature = signBytes(
+          null,
+          transcript(['cicada-agent-pairing-v1', registration.registrationSignature, grantId, String(expires)]),
+          identity.privateKey
+        );
+        return `${grantId}.${expires}.${signature.toString('base64')}`;
+      };
+      const paired = { ...registration, pairingApproval: approve(Date.now() + 60_000) };
+      expect((await registerOnline(createRegistry(), paired)).status).toBe(401);
+      expect((await registerOnline(registry, registration)).status).toBe(401);
+      for (const invalid of [
+        { ...registration, pairingApproval: approve(Date.now() - 1) },
+        { ...paired, ...await signedRegistration('other', randomUUID()) },
+      ]) {
+        const rejected = await registerOnline(registry, invalid);
+        expect(rejected.status).toBe(403);
+        expect(await rejected.json()).toMatchObject({ code: 'invalid_pairing_approval' });
+      }
+      expect(stored[registryKey]).toBeUndefined();
+      expect((await registerOnline(registry, paired)).status).toBe(200);
+      expect(stored[registryKey][0].agentIdentityPublicKey).toBe(publicKey);
+      expect(stored[registryKey][0].clientGrants).toBeUndefined();
+      expect((await registerOnline(registry, paired)).status).toBe(409);
+      const reconnect = await signedRegistration('reconnect', randomUUID());
+      expect((await registerOnline(registry, reconnect)).status).toBe(200);
+      const mismatch = await registerOnline(registry, { ...paired, agentIdentityPublicKey: createIdentity().publicKey });
+      expect(await mismatch.json()).toMatchObject({ code: 'agent_identity_mismatch' });
+    });
+
     it('binds the identity key with an enrollment code and consumes the code', async () => {
       const storedValues: Record<string, any> = {};
       const registry = createRegistry(storedValues);

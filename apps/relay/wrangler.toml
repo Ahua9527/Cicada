@@ -3,6 +3,10 @@ main = "src/index.ts"
 compatibility_date = "2024-04-03"
 compatibility_flags = ["nodejs_compat"]
 
+[vars]
+# 允许已在 Mac 确认配对的设备自行登记。私有部署可关闭。
+CICADA_PAIRED_ENROLLMENT = "true"
+
 # Durable Objects for session management
 [[durable_objects.bindings]]
 name = "CICADA_SESSIONS"

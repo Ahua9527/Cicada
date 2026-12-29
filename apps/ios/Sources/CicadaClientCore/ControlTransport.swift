@@ -420,6 +420,14 @@ public final class CicadaControlClient: @unchecked Sendable {
                     record.latencyMs = response.latencyMs ?? route.latencyMs
                     record.lastSeenAt = Date()
                     if command.command == "status", let data = response.data {
+                        if route.channel != .relay,
+                           let update = RelayEndpointNormalizer.SignedUpdate(
+                               data, deviceId: device.deviceId, requestId: command.requestId,
+                               fingerprint: grant.publicKeyFingerprint
+                           ) {
+                            record.relayEndpoint = update.endpoint
+                            record.relayManagedByMac = true
+                        }
                         if let awayRaw = data["away_mode"], let mode = ProtectionVisualMode(rawValue: awayRaw) {
                             record.protectionMode = mode
                         }

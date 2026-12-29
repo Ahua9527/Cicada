@@ -76,7 +76,6 @@ struct GalleryControlCenterView: View {
     // 远程连接保存反馈
     @State private var connectionSaveBanner: (ok: Bool, text: String)?
     @State private var relayURLDraft: String = ""
-    @State private var invitationCode: String?
     @FocusState private var relayURLFocused: Bool
 
     // Bark 推送测试状态
@@ -136,17 +135,7 @@ struct GalleryControlCenterView: View {
         return error
     }
 
-    // 邀请链接中的一次性凭据只交给本机后台，输入框和配置中只保留服务地址。
-    private var relayAddress: Binding<String> {
-        Binding(get: { relayURLDraft }, set: { value in
-            let invitation = CicadaConfig.parseRelayAddress(value)
-            relayURLDraft = invitation.address
-            invitationCode = invitation.code
-        })
-    }
-
     private func syncRelayURLDraftFromConfig() {
-        invitationCode = nil
         let raw = config.draft.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
         relayURLDraft = (raw.lowercased() == "https://example.com") ? "" : raw
     }
@@ -592,7 +581,7 @@ struct GalleryControlCenterView: View {
                     if let qrImage = makeQRCodeImage(
                         from: appModel.localInstrument.pairingQRPayload(
                             deviceId: appModel.config.draft.deviceId,
-                            relayURL: appModel.config.draft.relayURL
+                            relayURL: appModel.config.draft.activeRelayURL ?? ""
                         )
                     ) {
                         Image(nsImage: qrImage)
@@ -966,14 +955,14 @@ struct GalleryControlCenterView: View {
                         .font(CicadaTypography.sectionTitle)
                         .tracking(-0.3)
                         .foregroundStyle(inkPrimary)
-                    Text("仅在跨网络控制时需要。同一 Wi-Fi 下直接配对即可。")
+                    Text("填好地址后，已配对的手机就能远程连接。留空则仅同网直连。")
                         .font(CicadaTypography.body)
                         .foregroundStyle(inkSecondary)
                 }
 
                 VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
                     HStack(spacing: DesignMetrics.Spacing.s3) {
-                        TextField("服务地址或邀请链接", text: relayAddress)
+                        TextField("远程服务地址", text: $relayURLDraft)
                             .textFieldStyle(.plain)
                             .font(CicadaTypography.code)
                             .foregroundStyle(inkPrimary)
@@ -998,14 +987,13 @@ struct GalleryControlCenterView: View {
                         Button {
                             guard !isSavingConnection else { return }
                             Task {
-                                config.draft.relayURL = relayURLDraft
-                                await appModel.config.saveConnection(enrollmentCode: invitationCode)
+                                await appModel.config.saveConnection(relayURL: relayURLDraft)
                                 switch appModel.config.connectionSaveState {
                                 case .ok:
                                     syncRelayURLDraftFromConfig()
                                     let message = appModel.config.draft.isPlaceholderRelayURL
                                         ? "已关闭远程转发，仅使用同网直连"
-                                        : "远程地址已保存，正在自动连接"
+                                        : "远程地址已保存"
                                     connectionSaveBanner = (true, message)
                                     appModel.localInstrument.toastMessage = message
                                     appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
@@ -1022,7 +1010,7 @@ struct GalleryControlCenterView: View {
                                         .controlSize(.small)
                                         .tint(.white)
                                 }
-                                Text(isSavingConnection ? "连接中…" : "保存并连接")
+                                Text(isSavingConnection ? "保存中…" : "保存")
                             }
                             .padding(.horizontal, DesignMetrics.Spacing.s5)
                         }
@@ -1053,18 +1041,14 @@ struct GalleryControlCenterView: View {
                                 )
                                 .frame(width: 7, height: 7)
                                 .shadow(color: relayConnected ? CicadaPalette.jadeBright.opacity(0.60) : .clear, radius: 4)
-                            Text(
-                                relayConnected
-                                    ? "远程通道正常，随时可连"
-                                    : (localInstrument.relayLastError ?? "未连接远程服务（仅使用同网直连）")
-                            )
-                            .font(CicadaTypography.caption)
-                            .foregroundStyle(
-                                !relayConnected && localInstrument.relayLastError != nil
-                                    ? CicadaPalette.crimsonAccent(isDark: isDark)
-                                    : inkSecondary
-                            )
-                            .lineLimit(2)
+                            Text(relayStatusText)
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(
+                                    !relayConnected && localInstrument.relayLastError != nil
+                                        ? CicadaPalette.crimsonAccent(isDark: isDark)
+                                        : inkSecondary
+                                )
+                                .lineLimit(2)
                         }
                         Spacer()
                         Text(relayLatencyLabel)
@@ -1864,6 +1848,17 @@ struct GalleryControlCenterView: View {
 
     private var relayConnected: Bool {
         appModel.localInstrument.isRelayConnected
+    }
+
+    private var relayStatusText: String {
+        if relayConnected { return "远程通道正常，随时可连" }
+        if let error = localInstrument.relayLastError { return error }
+        switch localInstrument.daemonConnectionState {
+        case "waiting_for_pairing": return "手机配对后将自动连接远程服务"
+        case "connecting": return "正在连接远程服务…"
+        case "reconnect_wait": return "正在等待重新连接"
+        default: return "未连接远程服务（仅使用同网直连）"
+        }
     }
 
     private var headerStatusDotColor: Color {
