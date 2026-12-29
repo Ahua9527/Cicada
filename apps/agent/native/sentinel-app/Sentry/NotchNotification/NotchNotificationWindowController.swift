@@ -81,6 +81,17 @@ final class NotchNotificationWindowController: NSWindowController {
         )
     }
 
+    static func resolveNotchRect(for screen: NSScreen) -> CGRect {
+        let measuredNotch = screen.notchSize
+        let notchSize = measuredNotch == .zero ? CGSize(width: 150, height: 28) : measuredNotch
+        return CGRect(
+            x: screen.frame.origin.x + (screen.frame.width - notchSize.width) / 2,
+            y: screen.frame.origin.y + screen.frame.height - notchSize.height,
+            width: notchSize.width,
+            height: notchSize.height
+        )
+    }
+
     init(window: NSWindow, screen: NSScreen) {
         self.screen = screen
         super.init(window: window)
@@ -92,20 +103,13 @@ final class NotchNotificationWindowController: NSWindowController {
         host.sizingOptions = []
         window.contentView = host
 
-        let measuredNotch = screen.notchSize
-        let notchSize = measuredNotch == .zero ? CGSize(width: 150, height: 28) : measuredNotch
-        vm.deviceNotchRect = CGRect(
-            x: screen.frame.origin.x + (screen.frame.width - notchSize.width) / 2,
-            y: screen.frame.origin.y + screen.frame.height - notchSize.height,
-            width: notchSize.width,
-            height: notchSize.height
-        )
+        vm.deviceNotchRect = Self.resolveNotchRect(for: screen)
         vm.screenRect = screen.frame
 
-        window.setFrame(
-            Self.compactFrame(screenFrame: screen.frame, notchRect: vm.deviceNotchRect),
-            display: false
-        )
+        let compact = Self.compactFrame(screenFrame: screen.frame, notchRect: vm.deviceNotchRect)
+        if window.frame != compact {
+            window.setFrame(compact, display: false)
+        }
         window.ignoresMouseEvents = true
         window.orderOut(nil)
 
@@ -161,8 +165,10 @@ final class NotchNotificationWindowController: NSWindowController {
     }
 
     convenience init(screen: NSScreen) {
+        let notchRect = Self.resolveNotchRect(for: screen)
+        let compact = Self.compactFrame(screenFrame: screen.frame, notchRect: notchRect)
         let window = NotchNotificationWindow(
-            contentRect: screen.frame,
+            contentRect: compact,
             styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered,
             defer: false,

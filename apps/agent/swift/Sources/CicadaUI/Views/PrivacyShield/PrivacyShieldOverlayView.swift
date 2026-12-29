@@ -69,6 +69,53 @@ private final class ShieldPointerRouter {
     }
 }
 
+/// 生物识别能力异步缓存：将 `LAContext.canEvaluatePolicy` XPC 移出主线程视图构造与开帘热路径。
+public enum BiometrySupportCache {
+    private static let lock = NSLock()
+    private static var cachedSupported: Bool?
+    private static var cachedAt: CFTimeInterval = 0
+    private static let ttl: CFTimeInterval = 30
+
+    public static var cachedValue: Bool? {
+        let now = CACurrentMediaTime()
+        return lock.withLock {
+            guard let cachedSupported, now - cachedAt < ttl else { return nil }
+            return cachedSupported
+        }
+    }
+
+    public static func invalidate() {
+        lock.withLock {
+            cachedSupported = nil
+            cachedAt = 0
+        }
+    }
+
+    public static func warmUpAsync() {
+        if cachedValue != nil { return }
+        Task.detached(priority: .utility) {
+            _ = await refreshIfNeeded()
+        }
+    }
+
+    public static func refreshIfNeeded() async -> Bool {
+        if let cached = cachedValue {
+            return cached
+        }
+        let supported = await Task.detached(priority: .utility) { () -> Bool in
+            let context = LAContext()
+            var error: NSError?
+            return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        }.value
+        let now = CACurrentMediaTime()
+        lock.withLock {
+            cachedSupported = supported
+            cachedAt = now
+        }
+        return supported
+    }
+}
+
 /// 幕帘只接收本机手势，指针由系统显示，远程桌面保留键盘焦点。
 public struct PrivacyShieldOverlayView: View {
     @ObservedObject public var model: PrivacyShieldModel
@@ -81,7 +128,7 @@ public struct PrivacyShieldOverlayView: View {
     @State private var controlHintDismissed = false
     @State private var recondenseNonce: Int = 0
     @State private var passiveTouchIDArmed: Bool = false
-    @State private var supportsBiometry: Bool = Self.detectBiometrySupport()
+    @State private var supportsBiometry: Bool = BiometrySupportCache.cachedValue ?? false
     @State private var clockScheduleAnchor: Date = Self.alignedMinuteStart()
 
     public init(
@@ -97,12 +144,6 @@ public struct PrivacyShieldOverlayView: View {
     private static func alignedMinuteStart(from date: Date = Date()) -> Date {
         let minuteFloor = floor(date.timeIntervalSinceReferenceDate / 60.0) * 60.0
         return Date(timeIntervalSinceReferenceDate: minuteFloor)
-    }
-
-    private static func detectBiometrySupport() -> Bool {
-        let context = LAContext()
-        var error: NSError?
-        return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
     }
 
     private var captionFade: Animation {
@@ -210,6 +251,9 @@ public struct PrivacyShieldOverlayView: View {
                     }
             }
             .ignoresSafeArea()
+            .task {
+                supportsBiometry = await BiometrySupportCache.refreshIfNeeded()
+            }
         }
     }
 
@@ -381,7 +425,7 @@ public struct PrivacyShieldOverlayView: View {
 
     private func bottomRightActionOrbs(isDark: Bool) -> some View {
         HStack(spacing: 10) {
-            if model.activeTheme == .rainFog && !model.wipePoints.isEmpty {
+            if model.activeTheme == .rainFog && model.hasActiveWipes {
                 shieldButton {
                     model.clearWipes()
                     recondenseNonce += 1
@@ -417,7 +461,7 @@ public struct PrivacyShieldOverlayView: View {
             .help("立即锁屏")
             .accessibilityLabel("立即锁屏")
         }
-        .animation(.spring(response: 0.30, dampingFraction: 0.80), value: model.wipePoints.isEmpty)
+        .animation(.spring(response: 0.30, dampingFraction: 0.80), value: model.hasActiveWipes)
     }
 
     // MARK: - Helpers
@@ -451,7 +495,7 @@ public struct PrivacyShieldOverlayView: View {
         case .flutedGlass:
             return "长虹玻璃 · 屏幕防窥中"
         case .rainFog:
-            return model.wipePoints.isEmpty ? "擦雾雨窗 · 屏幕防窥中" : "水雾正在自动恢复"
+            return model.hasActiveWipes ? "水雾正在自动恢复" : "擦雾雨窗 · 屏幕防窥中"
         }
     }
 

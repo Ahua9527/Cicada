@@ -306,6 +306,8 @@ struct ShieldUniforms {
 };
 
 constexpr sampler windowSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+constexpr sampler windowSamplerH(coord::normalized, address::clamp_to_edge, filter::linear);
+constexpr sampler silkLutSampler(coord::normalized, s_address::repeat, t_address::mirrored_repeat, filter::linear);
 
 struct PhysicsDroplet {
     float2 position;
@@ -451,199 +453,278 @@ kernel void fogStepKernel(
     fogOut.write(float4(history, 0, 1), gid);
 }
 
-// MARK: - 日照白纱
+// MARK: - 日照白纱（预烘焙可平铺织纹 LUT + FP16 高效片元）
+
+static float periodicNoise2D(float2 p, float2 period) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float2 i0 = fmod(fmod(i, period) + period, period);
+    float2 i1 = fmod(i0 + 1.0, period);
+    float a = hash21(i0);
+    float b = hash21(float2(i1.x, i0.y));
+    float c = hash21(float2(i0.x, i1.y));
+    float d = hash21(i1);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+static float periodicFbmX(float2 uv, float basePeriodX, float scaleY) {
+    float sum = 0.0;
+    float amp = 0.5;
+    float px = basePeriodX;
+    float sy = scaleY;
+    float oy = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float2 p = float2(uv.x * px, uv.y * sy + oy);
+        float2 iCell = floor(p);
+        float2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float ix0 = fmod(fmod(iCell.x, px) + px, px);
+        float ix1 = fmod(ix0 + 1.0, px);
+        float iy0 = iCell.y;
+        float iy1 = iy0 + 1.0;
+        float a = hash21(float2(ix0, iy0));
+        float b = hash21(float2(ix1, iy0));
+        float c = hash21(float2(ix0, iy1));
+        float d = hash21(float2(ix1, iy1));
+        sum += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        px *= 2.0;
+        sy *= 2.03;
+        oy += 7.3;
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+// 每个 MTLDevice 启动时一次性烘焙 512×512 可横向无缝平铺的白纱织纹与挂钩褶皱 LUT，替代每像素 28× noise2D。
+kernel void bakeSilkFabricLUT(
+    texture2d<half, access::write> outTex [[texture(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint2 size = uint2(outTex.get_width(), outTex.get_height());
+    if (any(gid >= size)) return;
+    float2 uv = (float2(gid) + 0.5) / float2(size);
+    float warpHi = periodicNoise2D(float2(uv.x * 230.0, uv.y * 9.5), float2(230.0, 4096.0));
+    float warp = periodicFbmX(uv, 115.0, 5.2) * 0.68 + warpHi * 0.32;
+    float weft = periodicFbmX(uv, 8.0, 82.0);
+    float silkFiber = warp * 0.68 + weft * 0.32;
+    float hook = periodicFbmX(uv, 2.0, 0.32);
+    float cluster = periodicNoise2D(float2(uv.x * 3.0, uv.y * 0.34), float2(3.0, 4096.0));
+    outTex.write(half4(half(silkFiber), half(hook), half(cluster), 1.0h), gid);
+}
+
+static inline half wrapPhase(float t, float freq) {
+    return half(fract(t * (freq * 0.159154943f)) * 6.2831853f);
+}
 
 // 2D 流体微风场：顶部滑轨锚定垂直，中下段随窗外吹入的微风优雅向侧方大弧度飘扬、鼓荡浮动
-static float2 curtainBreezeOffset(float2 uv, float t, float motionScale, float2 cursorPos, float layerPhase, float pull) {
-    float tm = t;
-    float y = clamp(uv.y, 0.0, 1.0);
+static half2 curtainBreezeOffset(half2 uv, float tm, half motionScale, half2 cursorPos, half layerPhase, half pull) {
+    half y = clamp(uv.y, 0.0h, 1.0h);
     // 顶部 (y=0) 严格锚定，y > 0.12 后如柔软轻纱般顺风弯出优美大弧线
-    float hang = pow(y, 1.35);
+    half hang = pow(y, 1.35h);
+
+    half p48 = wrapPhase(tm, 0.48f);
+    half p82 = wrapPhase(tm, 0.82f);
+    half p112 = wrapPhase(tm, 1.12f);
+    half p42 = wrapPhase(tm, 0.42f);
+    half p88 = wrapPhase(tm, 0.88f);
+    half p146 = wrapPhase(tm, 1.46f);
+    half p90 = wrapPhase(tm, 0.90f);
 
     // 阵风呼吸节奏（微风一阵阵吹入室内，既有整体向一侧飘扬的主风向，又有柔和回落与涟漪）
-    float breezeBreath = 0.62 + 0.38 * sin(tm * 0.48 - uv.x * 1.15 + layerPhase * 0.5);
-    float gustFront = 0.64
-        + 0.36 * sin(uv.x * 2.20 + y * 1.35 - tm * 0.82 + layerPhase)
-        + 0.22 * cos(uv.x * 3.70 - y * 1.70 + tm * 1.12 + layerPhase * 0.7);
+    half breezeBreath = 0.62h + 0.38h * sin(p48 - uv.x * 1.15h + layerPhase * 0.5h);
+    half gustFront = 0.64h
+        + 0.36h * sin(uv.x * 2.20h + y * 1.35h - p82 + layerPhase)
+        + 0.22h * cos(uv.x * 3.70h - y * 1.70h + p112 + layerPhase * 0.7h);
 
     // 核心“随风飘扬”弧线：主风力将纱帘中下部吹出柔和舒展的斜向大弯弧 (~0.18..0.26 屏幕宽度)，叠加灵动 S 形风波
-    float mainWindArc = (0.145 + 0.065 * sin(tm * 0.42 - uv.x * 1.1 + layerPhase)) * breezeBreath;
-    float flowingSCurve = sin(y * 2.15 - tm * 0.88 - uv.x * 1.75 + layerPhase) * 0.105
-        + sin(y * 4.10 - tm * 1.46 + uv.x * 2.90 - layerPhase * 0.8) * 0.036;
-    float swayX = (mainWindArc + flowingSCurve * gustFront) * hang;
+    half mainWindArc = (0.145h + 0.065h * sin(p42 - uv.x * 1.1h + layerPhase)) * breezeBreath;
+    half flowingSCurve = sin(y * 2.15h - p88 - uv.x * 1.75h + layerPhase) * 0.105h
+        + sin(y * 4.10h - p146 + uv.x * 2.90h - layerPhase * 0.8h) * 0.036h;
+    half swayX = (mainWindArc + flowingSCurve * gustFront) * hang;
 
     // 微风从背后充盈托起白纱的轻盈上浮感
-    float liftY = (0.5 + 0.5 * sin(uv.x * 2.60 - tm * 0.90 + y * 2.20 + layerPhase))
-        * 0.054 * pow(y, 1.42) * gustFront;
+    half liftY = (0.5h + 0.5h * sin(uv.x * 2.60h - p90 + y * 2.20h + layerPhase))
+        * 0.054h * pow(y, 1.42h) * gustFront;
 
     // 鼠标轻拂白纱的连续丝柔推波
-    float2 dc = uv - cursorPos;
-    float cursorWave = dc.x * 13.0 * exp(-dot(dc, dc) * 14.5) * 0.032 * hang;
-    float contact = cursorWave * smoothstep(0.0, 0.12, pull);
-    return float2(swayX * motionScale + contact, liftY * abs(motionScale));
+    half2 dc = uv - cursorPos;
+    half cursorWave = dc.x * 13.0h * exp(-dot(dc, dc) * 14.5h) * 0.032h * hang;
+    half contact = cursorWave * smoothstep(0.0h, 0.12h, pull);
+    return half2(swayX * motionScale + contact, liftY * abs(motionScale));
 }
 
 // 3D 落地轻纱曲面：顶部挂钩自然捏褶 + 顺风斜飘扇形散开 + S 折回叠切边 + 斜向风帆涟漪
-static float3 evaluateCurtainCloth(
-    float2 clothUV,
-    float t,
-    float2 disp,
-    float freqScale,
-    float layerPhase
+static half3 evaluateCurtainCloth(
+    half2 clothUV,
+    float tm,
+    half2 disp,
+    half freqScale,
+    half layerPhase,
+    texture2d<half> lut
 ) {
-    float tm = t;
-    float2 p = float2(clothUV.x - disp.x, clamp(clothUV.y - disp.y, 0.0, 1.0));
-
-    float y = p.y;
-    float hang = smoothstep(0.0, 0.14, y) * (0.18 + 0.82 * pow(y, 1.04));
+    half2 p = half2(clothUV.x - disp.x, clamp(clothUV.y - disp.y, 0.0h, 1.0h));
+    half y = p.y;
+    half hang = smoothstep(0.0h, 0.14h, y) * (0.18h + 0.82h * pow(y, 1.04h));
 
     // 随风扬起时纱裙向下方自然扇形舒展散开
-    float fanSpread = 1.0 / (1.0 + 0.22 * pow(y, 1.30));
-    float fannedX = (p.x - 0.46) * fanSpread + 0.46;
+    half fanSpread = 1.0h / (1.0h + 0.22h * pow(y, 1.30h));
+    half fannedX = (p.x - 0.46h) * fanSpread + 0.46h;
 
-    float hookWarp = (fbm(float2(fannedX * 2.30 + layerPhase, y * 0.32)) - 0.5) * 0.16;
-    float clusterEnv = 0.62 + 0.52 * noise2D(float2(fannedX * 3.0 + layerPhase * 0.7, y * 0.34));
-    float xCoord = fannedX + hookWarp;
+    half4 sv = lut.sample(silkLutSampler, float2(float(fannedX) + float(layerPhase) * 0.13f, float(y)));
+    half hookWarp = (sv.g - 0.5h) * 0.16h;
+    half clusterEnv = 0.62h + 0.52h * sv.b;
+    half xCoord = fannedX + hookWarp;
 
-    // 1. 顶部挂钩精致收褶（仅在 y < 0.16 紧密，向下自然化入随风斜飘的大垂褶）
-    float topPinchEnv = exp(-y * 12.5);
-    float pinch1 = sin(xCoord * (102.0 * freqScale) + sin(xCoord * 24.0) * 0.65);
-    float pinch2 = sin(xCoord * (158.0 * freqScale) + 1.2) * 0.48;
-    float headerPinchZ = (pinch1 + pinch2) * 0.20 * topPinchEnv;
+    // 1. 顶部挂钩精致收褶（仅在 y < 0.48 有贡献，下方跳过高频三角计算）
+    half topPinchEnv = exp(-y * 12.5h);
+    half pinch1 = 0.0h;
+    half headerPinchZ = 0.0h;
+    if (topPinchEnv > 0.002h) {
+        float xF = float(xCoord);
+        float fS = float(freqScale);
+        pinch1 = half(sin(xF * (102.0f * fS) + sin(xF * 24.0f) * 0.65f));
+        half pinch2 = half(sin(xF * (158.0f * fS) + 1.2f)) * 0.48h;
+        headerPinchZ = (pinch1 + pinch2) * 0.20h * topPinchEnv;
+    }
 
-    // 2. 随风弯曲的主垂褶 S 形回折（褶线随风呈优美斜弧线流动，不再垂直僵立！）
-    float swayPhase = sin(y * 2.40 - tm * 0.96 + p.x * 2.25 + layerPhase) * 1.55 * hang;
-    float th1 = xCoord * (35.0 * freqScale) + swayPhase;
-    float th2 = xCoord * (59.0 * freqScale) + swayPhase * 1.18 + 1.40;
+    // 2. 随风弯曲的主垂褶 S 形回折
+    half swayPhase = sin(y * 2.40h - wrapPhase(tm, 0.96f) + p.x * 2.25h + layerPhase) * 1.55h * hang;
+    half th1 = xCoord * (35.0h * freqScale) + swayPhase;
+    half th2 = xCoord * (59.0h * freqScale) + swayPhase * 1.18h + 1.40h;
 
-    float sFold1 = sin(th1 - 0.58 * sin(th1));
-    float sFold2 = sin(th2 - 0.40 * sin(th2)) * 0.46;
-    float mainDrapeZ = (sFold1 + sFold2) * (0.34 + 0.46 * smoothstep(0.02, 0.24, y)) * clusterEnv;
+    half sFold1 = sin(th1 - 0.58h * sin(th1));
+    half sFold2 = sin(th2 - 0.40h * sin(th2)) * 0.46h;
+    half mainDrapeZ = (sFold1 + sFold2) * (0.34h + 0.46h * smoothstep(0.02h, 0.24h, y)) * clusterEnv;
 
-    float foldTurn1 = smoothstep(0.36, 0.93, sFold1);
-    float foldTurn2 = smoothstep(0.32, 0.88, sFold2 * 2.0) * 0.52;
-    float overlapLayers = clamp((foldTurn1 * 0.80 + foldTurn2 + topPinchEnv * smoothstep(0.25, 0.9, pinch1) * 0.40) * clusterEnv, 0.0, 1.0);
+    half foldTurn1 = smoothstep(0.36h, 0.93h, sFold1);
+    half foldTurn2 = smoothstep(0.32h, 0.88h, sFold2 * 2.0h) * 0.52h;
+    half overlapLayers = clamp((foldTurn1 * 0.80h + foldTurn2 + topPinchEnv * smoothstep(0.25h, 0.9h, pinch1) * 0.40h) * clusterEnv, 0.0h, 1.0h);
 
-    // 3. 饱满风帆鼓荡 + 斜向悬链风纹（风从侧面吹起薄纱时特有的斜向飘逸波浪！）
-    float windSail = sin(p.x * 4.6 + y * 2.1 - tm * 1.08 + layerPhase) * 0.96 * hang
-        + cos(p.x * 8.2 - y * 3.4 - tm * 1.52 - layerPhase) * 0.42 * hang;
-    float catenaryRipple = sin(xCoord * (22.0 * freqScale) - y * 7.6 + tm * 2.05 + layerPhase) * 0.28 * hang
-        + sin(xCoord * (50.0 * freqScale) + y * 4.6 - tm * 1.58) * 0.12 * hang;
-    float skirtBillow = sin(xCoord * (13.5 * freqScale) - tm * 1.80 + y * 4.6 + layerPhase) * 0.38 * pow(y, 1.55);
+    // 3. 饱满风帆鼓荡 + 斜向悬链风纹
+    half windSail = sin(p.x * 4.6h + y * 2.1h - wrapPhase(tm, 1.08f) + layerPhase) * 0.96h * hang
+        + cos(p.x * 8.2h - y * 3.4h - wrapPhase(tm, 1.52f) - layerPhase) * 0.42h * hang;
+    half catenaryRipple = sin(xCoord * (22.0h * freqScale) - y * 7.6h + wrapPhase(tm, 2.05f) + layerPhase) * 0.28h * hang
+        + sin(xCoord * (50.0h * freqScale) + y * 4.6h - wrapPhase(tm, 1.58f)) * 0.12h * hang;
+    half skirtBillow = sin(xCoord * (13.5h * freqScale) - wrapPhase(tm, 1.80f) + y * 4.6h + layerPhase) * 0.38h * pow(y, 1.55h);
 
-    float totalZ = headerPinchZ + mainDrapeZ + windSail + catenaryRipple + skirtBillow;
-    float billow = clamp((windSail + skirtBillow) * 0.42 + 0.50, 0.0, 1.0);
-    return float3(totalZ, overlapLayers, billow);
+    half totalZ = headerPinchZ + mainDrapeZ + windSail + catenaryRipple + skirtBillow;
+    half billow = clamp((windSail + skirtBillow) * 0.42h + 0.50h, 0.0h, 1.0h);
+    return half3(totalZ, overlapLayers, billow);
 }
 
 // 双层纱分别计算折面、经纬纹理和背光。
-static float4 shadeSheerLayer(
-    float2 clothUV,
+static half4 shadeSheerLayer(
+    half2 clothUV,
     constant ShieldUniforms& u,
-    float motionScale,
-    float freqScale,
-    float layerPhase,
-    float singlePlyAlpha,
-    float foldedPlyAlpha
+    half motionScale,
+    half freqScale,
+    half layerPhase,
+    half singlePlyAlpha,
+    half foldedPlyAlpha,
+    half3 L,
+    half3 H,
+    half3 sCol,
+    half3 mCol,
+    half3 lCol,
+    half3 rimTint,
+    texture2d<half> lut
 ) {
-    float2 disp = curtainBreezeOffset(clothUV, u.clothTime, motionScale, u.cursorPos, layerPhase, u.peekFraction);
-    float3 cC = evaluateCurtainCloth(clothUV, u.clothTime, disp, freqScale, layerPhase);
-    float dHdx = dfdx(cC.x) / max(0.00001, abs(dfdx(clothUV.x)));
-    float dHdy = dfdy(cC.x) * u.resolution.y;
-    float3 N = normalize(float3(-dHdx * 0.038, -dHdy * 0.030, 1.0));
-    float3 V = float3(0.0, 0.0, 1.0);
-    float3 L = normalize(float3((u.lightPos.x - 0.5) * 2.5, u.lightPos.y - 0.6, 0.61));
-    float3 H = normalize(L + V);
+    half2 disp = curtainBreezeOffset(clothUV, u.clothTime, motionScale, half2(u.cursorPos), layerPhase, half(u.peekFraction));
+    half3 cC = evaluateCurtainCloth(clothUV, u.clothTime, disp, freqScale, layerPhase, lut);
+    float dHdx = dfdx(float(cC.x)) / max(0.00001f, abs(dfdx(float(clothUV.x))));
+    float dHdy = dfdy(float(cC.x)) * u.resolution.y;
+    half3 N = normalize(half3(half(-dHdx * 0.038f), half(-dHdy * 0.030f), 1.0h));
 
-    float ndl = dot(N, L);
-    float smoothLight = clamp(ndl * 0.5 + 0.5, 0.0, 1.0);
-    float grazing = clamp(1.0 - N.z, 0.0, 1.0);
-    float grazingTurnback = smoothstep(0.08, 0.56, grazing);
+    half ndl = dot(N, L);
+    half smoothLight = clamp(ndl * 0.5h + 0.5h, 0.0h, 1.0h);
+    half grazing = clamp(1.0h - N.z, 0.0h, 1.0h);
+    half grazingTurnback = smoothstep(0.08h, 0.56h, grazing);
 
-    float2 fabricP = float2(clothUV.x - disp.x, clothUV.y - disp.y);
-    float warpFiber = fbm(float2(fabricP.x * 115.0, fabricP.y * 5.2)) * 0.68
-        + noise2D(float2(fabricP.x * 230.0, fabricP.y * 9.5)) * 0.32;
-    float weftSlub = fbm(float2(fabricP.x * 7.5, fabricP.y * 82.0));
-    float silkFiberTex = warpFiber * 0.68 + weftSlub * 0.32;
-
-    float3 dayShadow = mix(float3(0.36, 0.39, 0.46), float3(0.50, 0.36, 0.30), u.goldenFactor * 0.82);
-    float3 dayMid    = mix(float3(0.74, 0.74, 0.75), float3(0.80, 0.68, 0.59), u.goldenFactor * 0.78);
-    float3 dayLight  = mix(float3(0.92, 0.90, 0.87), float3(0.94, 0.86, 0.76), u.goldenFactor * 0.76);
-
-    float3 nightShadow = float3(0.09, 0.14, 0.23);
-    float3 nightMid    = float3(0.28, 0.38, 0.53);
-    float3 nightLight  = float3(0.68, 0.79, 0.94);
-
-    float3 sCol = mix(nightShadow, dayShadow, u.dayFactor);
-    float3 mCol = mix(nightMid, dayMid, u.dayFactor);
-    float3 lCol = mix(nightLight, dayLight, u.dayFactor);
+    half silkFiberTex = lut.sample(silkLutSampler, float2(float(clothUV.x - disp.x), float(clothUV.y - disp.y))).r;
 
     // 折叠处有更多层纱，降低透射并加深折槽的自遮挡。
-    float shadowTuck = clamp((1.0 - smoothLight) * (0.50 + 0.50 * grazingTurnback), 0.0, 1.0);
-    float shade = saturate(smoothLight * 0.62 + cC.z * 0.14 + 0.04 - shadowTuck * 0.46 - 0.11 * cC.y);
-    float3 col = mix(sCol, mCol, smoothstep(0.10, 0.56, shade));
-    col = mix(col, lCol, smoothstep(0.50, 0.90, shade));
+    half shadowTuck = clamp((1.0h - smoothLight) * (0.50h + 0.50h * grazingTurnback), 0.0h, 1.0h);
+    half shade = saturate(smoothLight * 0.62h + cC.z * 0.14h + 0.04h - shadowTuck * 0.46h - 0.11h * cC.y);
+    half3 col = mix(sCol, mCol, smoothstep(0.10h, 0.56h, shade));
+    col = mix(col, lCol, smoothstep(0.50h, 0.90h, shade));
 
     // 高光跟随直射光。厚云和雾中只保留微弱的漫反射。
-    float anisoSpec = pow(max(0.0, 1.0 - abs(dot(normalize(float3(N.x, N.y * 0.22, N.z)), L))), 4.0) * 0.12;
-    float silkSpec = pow(max(0.0, dot(N, H)), 16.0) * 0.15 + anisoSpec;
-    float3 rimTint = mix(float3(0.78, 0.88, 0.99), mix(float3(1.0, 0.997, 0.993), u.sunColor.rgb, u.goldenFactor * 0.50), u.dayFactor);
-    float litRim = grazingTurnback * smoothstep(0.28, 0.88, smoothLight) * (0.28 + 0.26 * u.direct);
+    half anisoSpec = pow(max(0.0h, 1.0h - abs(dot(normalize(half3(N.x, N.y * 0.22h, N.z)), L))), 4.0h) * 0.12h;
+    half silkSpec = pow(max(0.0h, dot(N, H)), 16.0h) * 0.15h + anisoSpec;
+    half directH = half(u.direct);
+    half litRim = grazingTurnback * smoothstep(0.28h, 0.88h, smoothLight) * (0.28h + 0.26h * directH);
     col = mix(col, rimTint, litRim);
-    col += u.sunColor.rgb * silkSpec * (0.16 + 0.40 * u.direct);
+    col += half3(u.sunColor.rgb) * silkSpec * (0.16h + 0.40h * directH);
 
-    col *= mix(0.955, 1.045, silkFiberTex);
+    col *= mix(0.955h, 1.045h, silkFiberTex);
 
     // 这里的 alpha 只用于两层纱与天光的混合，桌面仅从两片纱之间露出。
-    float clothPly = clamp(cC.y * 0.54 + grazingTurnback * 0.72 + shadowTuck * 0.24 + (silkFiberTex - 0.5) * 0.05, 0.0, 1.0);
-    float layerAlpha = mix(singlePlyAlpha, foldedPlyAlpha, clothPly);
-    layerAlpha = mix(layerAlpha, min(0.82, layerAlpha + 0.12 * cC.y), 1.0 - smoothstep(0.0, 0.07, clothUV.y));
+    half clothPly = clamp(cC.y * 0.54h + grazingTurnback * 0.72h + shadowTuck * 0.24h + (silkFiberTex - 0.5h) * 0.05h, 0.0h, 1.0h);
+    half layerAlpha = mix(singlePlyAlpha, foldedPlyAlpha, clothPly);
+    layerAlpha = mix(layerAlpha, min(0.82h, layerAlpha + 0.12h * cC.y), 1.0h - smoothstep(0.0h, 0.07h, clothUV.y));
 
-    return float4(col, clamp(layerAlpha, 0.0, 0.85));
+    return half4(col, clamp(layerAlpha, 0.0h, 0.85h));
 }
 
-fragment float4 sheerSilkFragment(
+fragment half4 sheerSilkFragment(
     VertexOut in [[stage_in]],
     constant ShieldUniforms& u [[buffer(0)]],
-    texture2d<float> sky [[texture(1)]]
+    texture2d<half> sky [[texture(1)]],
+    texture2d<half> lut [[texture(2)]]
 ) {
     float2 uv = in.uv;
-    float motionScale = 0.86 * u.crosswind + 0.11 * u.wind * sin(u.clothTime * 0.54);
 
     // 两侧顶端仍挂在滑轨上。内缘羽化向开口内收，任意高度的开口都不超过半屏。
-    float sweep = 0.74 + 0.26 * smoothstep(0.0, 0.66, uv.y);
-    float halfGap = min(0.25, u.peekFraction * 0.5) * sweep * u.reveal;
-    float centerDist = abs(uv.x - 0.5);
+    float sweep = 0.74f + 0.26f * smoothstep(0.0f, 0.66f, uv.y);
+    float halfGap = min(0.25f, u.peekFraction * 0.5f) * sweep * u.reveal;
+    float centerDist = abs(uv.x - 0.5f);
+    // 幕帘中央已完全拉开的透视缝直接早退，避免双层布料计算。
+    if (halfGap > 0.016f && centerDist < halfGap - 0.015f) {
+        half3 light = sky.sample(windowSamplerH, uv).rgb;
+        return half4(light * 0.03h, 0.03h);
+    }
 
-    float wing = max(0.0, centerDist - halfGap) / (1.0 - 2.0 * halfGap);
-    float2 clothUV = float2(0.5 + sign(uv.x - 0.5) * wing, uv.y);
+    half motionScale = half(0.86f * u.crosswind + 0.11f * u.wind * sin(float(wrapPhase(u.clothTime, 0.54f))));
+    float wing = max(0.0f, centerDist - halfGap) / (1.0f - 2.0f * halfGap);
+    half2 clothUV = half2(0.5h + half(sign(uv.x - 0.5f) * wing), half(uv.y));
+
+    half3 L = normalize(half3(half((u.lightPos.x - 0.5f) * 2.5f), half(u.lightPos.y - 0.6f), 0.61h));
+    half3 H = normalize(L + half3(0.0h, 0.0h, 1.0h));
+    half gold = half(u.goldenFactor);
+    half day = half(u.dayFactor);
+    half3 sCol = mix(half3(0.09h, 0.14h, 0.23h), mix(half3(0.36h, 0.39h, 0.46h), half3(0.50h, 0.36h, 0.30h), gold * 0.82h), day);
+    half3 mCol = mix(half3(0.28h, 0.38h, 0.53h), mix(half3(0.74h, 0.74h, 0.75h), half3(0.80h, 0.68h, 0.59h), gold * 0.78h), day);
+    half3 lCol = mix(half3(0.68h, 0.79h, 0.94h), mix(half3(0.92h, 0.90h, 0.87h), half3(0.94h, 0.86h, 0.76h), gold * 0.76h), day);
+    half3 rimTint = mix(half3(0.78h, 0.88h, 0.99h), mix(half3(1.0h, 0.997h, 0.993h), half3(u.sunColor.rgb), gold * 0.50h), day);
 
     // 经纬纹理随纱帘收拢，纱后天光保持在原来的屏幕坐标。
-    float4 backLayer = shadeSheerLayer(clothUV, u, motionScale, 0.72, 2.40, 0.22, 0.52);
-    float4 frontLayer = shadeSheerLayer(clothUV, u, motionScale, 1.0, 0.0, 0.30, 0.72);
+    half4 backLayer = shadeSheerLayer(clothUV, u, motionScale, 0.72h, 2.40h, 0.22h, 0.52h, L, H, sCol, mCol, lCol, rimTint, lut);
+    half4 frontLayer = shadeSheerLayer(clothUV, u, motionScale, 1.0h, 0.0h, 0.30h, 0.72h, L, H, sCol, mCol, lCol, rimTint, lut);
 
-    float outAlpha = frontLayer.a + backLayer.a * (1.0 - frontLayer.a);
-    float3 outRGB = (frontLayer.rgb * frontLayer.a + backLayer.rgb * backLayer.a * (1.0 - frontLayer.a)) / max(0.001, outAlpha);
+    half outAlpha = frontLayer.a + backLayer.a * (1.0h - frontLayer.a);
+    half3 outRGB = (frontLayer.rgb * frontLayer.a + backLayer.rgb * backLayer.a * (1.0h - frontLayer.a)) / max(0.001h, outAlpha);
     // 云量增厚时白纱漫射柔和微凉
-    float3 overcastTint = mix(float3(0.14, 0.19, 0.28), float3(0.59, 0.65, 0.72), u.dayFactor);
-    outRGB = mix(outRGB, overcastTint, smoothstep(0.45, 1.0, u.clouds) * 0.18);
+    half3 overcastTint = mix(half3(0.14h, 0.19h, 0.28h), half3(0.59h, 0.65h, 0.72h), day);
+    outRGB = mix(outRGB, overcastTint, smoothstep(0.45h, 1.0h, half(u.clouds)) * 0.18h);
     // 顶部暗装窗帘槽柔和微影
-    outRGB *= mix(0.76, 1.0, smoothstep(0.0, 0.06, uv.y));
-    float3 light = sky.sample(windowSampler, uv).rgb;
-    float3 silk = mix(light, outRGB, 0.32 + outAlpha * 0.54);
-    silk *= 0.91 + u.dayFactor * (0.055 - 0.055 * u.direct) - 0.10 * outAlpha * outAlpha;
+    outRGB *= mix(0.76h, 1.0h, smoothstep(0.0h, 0.06h, half(uv.y)));
+    half3 light = sky.sample(windowSamplerH, uv).rgb;
+    half3 silk = mix(light, outRGB, 0.32h + outAlpha * 0.54h);
+    silk *= 0.91h + day * (0.055h - 0.055h * half(u.direct)) - 0.10h * outAlpha * outAlpha;
     // 直射光固定在窗外，拉动白纱只改变经过的织物厚度。
-    float2 toSun = (uv - u.lightPos) * float2(u.resolution.x / u.resolution.y, 1.0);
-    float diffuseSun = exp(-dot(toSun, toSun) * 4.5) * u.direct * (1.0 - outAlpha);
-    silk += float3(1.0, 0.77, 0.46) * u.sunColor.rgb * diffuseSun * 0.28;
-    float opening = 1.0 - smoothstep(halfGap - 0.007, halfGap, centerDist);
-    float hem = exp(-abs(centerDist - halfGap) * 235.0) * smoothstep(0.001, 0.02, halfGap);
-    silk = silk * (1.0 - hem * 0.17) + u.sunColor.rgb * hem * 0.074;
+    float2 toSun = (uv - u.lightPos) * float2(u.resolution.x / u.resolution.y, 1.0f);
+    half diffuseSun = half(exp(-dot(toSun, toSun) * 4.5f)) * half(u.direct) * (1.0h - outAlpha);
+    silk += half3(1.0h, 0.77h, 0.46h) * half3(u.sunColor.rgb) * diffuseSun * 0.28h;
+    half opening = half(1.0f - smoothstep(halfGap - 0.007f, halfGap, centerDist));
+    half hem = half(exp(-abs(centerDist - halfGap) * 235.0f) * smoothstep(0.001f, 0.02f, halfGap));
+    silk = silk * (1.0h - hem * 0.17h) + half3(u.sunColor.rgb) * hem * 0.074h;
     // 按亮度压缩高光，避免正午透射光把受光面的织纹抹平。
-    float peak = max(silk.r, max(silk.g, silk.b));
-    float shoulder = max(0.0, peak - 0.66);
-    silk *= (peak - shoulder + 0.22 * (1.0 - exp(-shoulder / 0.22))) / max(0.001, peak);
-    return float4(saturate(silk), 1.0 - 0.97 * opening);
+    half peak = max(silk.r, max(silk.g, silk.b));
+    half shoulder = max(0.0h, peak - 0.66h);
+    silk *= (peak - shoulder + 0.22h * (1.0h - exp(-shoulder / 0.22h))) / max(0.001h, peak);
+    half a = 1.0h - 0.97h * opening;
+    return half4(saturate(silk) * a, a);
 }
 
 // 每片长虹玻璃绕竖直中轴旋转。正面投影为 cos θ，侧壁投影随 sin θ 显露。
@@ -693,28 +774,249 @@ fragment float4 flutedGlassFragment(
     col = mix(col, tint * 0.39 + reflected * 0.13, side);
     col += reflection * abs(sn) * exp(-abs(abs(x) - edge) * 26.0) * 0.64;
     col += (hash21(floor(in.position.xy)) - 0.5) * 0.008;
-    return float4(softHighlightRolloff(col), 1.0 - 0.97 * gap * u.reveal);
+    float a = 1.0 - 0.97 * gap * u.reveal;
+    return float4(softHighlightRolloff(col) * a, a);
 }
 """# + rainWindowOptics
 }
 
-// MARK: - Metal 着色器库缓存（按 GPU 设备复用编译结果，避免多屏或重复开启时在主线程同步重编译 MSL）
+// MARK: - Metal 设备资源缓存（按 GPU 设备复用 MTLLibrary、CommandQueue、管线、白纱 LUT 与共享天空贴图）
+
+private struct SkyRenderSnapshot {
+    let dayFactor: Float
+    let goldenFactor: Float
+    let clouds: Float
+    let fog: Float
+    let direct: Float
+    let rain: Float
+    let snowfall: Float
+    let lightPos: SIMD2<Float>
+    let sunColor: SIMD3<Float>
+    let ambient: SIMD3<Float>
+    let drift: Float
+
+    init(from u: ShieldUniforms) {
+        dayFactor = u.dayFactor
+        goldenFactor = u.goldenFactor
+        clouds = u.clouds
+        fog = u.fog
+        direct = u.direct
+        rain = u.rain
+        snowfall = u.snowfall
+        lightPos = u.lightPos
+        sunColor = SIMD3(u.sunColor.x, u.sunColor.y, u.sunColor.z)
+        ambient = SIMD3(u.ambient.x, u.ambient.y, u.ambient.z)
+        drift = u.drift
+    }
+
+    func matches(_ other: SkyRenderSnapshot) -> Bool {
+        abs(dayFactor - other.dayFactor) < 0.003 &&
+            abs(goldenFactor - other.goldenFactor) < 0.003 &&
+            abs(clouds - other.clouds) < 0.004 &&
+            abs(fog - other.fog) < 0.004 &&
+            abs(direct - other.direct) < 0.004 &&
+            abs(rain - other.rain) < 0.001 &&
+            abs(snowfall - other.snowfall) < 0.001 &&
+            simd_length_squared(lightPos - other.lightPos) < 0.00001 &&
+            simd_length_squared(sunColor - other.sunColor) < 0.000025 &&
+            simd_length_squared(ambient - other.ambient) < 0.000025 &&
+            abs(drift - other.drift) < 0.08
+    }
+}
+
+private final class SharedSkyState: @unchecked Sendable {
+    static let width = 720
+    static let height = 450
+
+    let texture: MTLTexture
+    private let lock = NSLock()
+    private var lastSnapshot: SkyRenderSnapshot?
+    private var lastShaderTime: Float = -.greatestFiniteMagnitude
+    private var lastWallTime: CFTimeInterval = 0
+
+    init?(device: MTLDevice, pixelFormat: MTLPixelFormat) {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: pixelFormat,
+            width: Self.width,
+            height: Self.height,
+            mipmapped: false
+        )
+        desc.storageMode = .private
+        desc.usage = [.shaderRead, .renderTarget]
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        texture = tex
+    }
+
+    /// 晴朗/无降水时限频至 5 FPS 并在多屏间共享同一张 720×450 天空贴图；雨雪天保持实时更新。
+    func shouldRenderAndClaim(uniforms u: ShieldUniforms, now: CFTimeInterval) -> Bool {
+        let snapshot = SkyRenderSnapshot(from: u)
+        let isDrySky = u.rain <= 0.001 && u.snowfall <= 0.001
+        return lock.withLock {
+            if let last = lastSnapshot, snapshot.matches(last) {
+                let shaderDelta = abs(u.time - lastShaderTime)
+                let wallDelta = now - lastWallTime
+                if isDrySky {
+                    if shaderDelta < 0.20 && wallDelta < 0.20 {
+                        return false
+                    }
+                } else {
+                    // 多屏同帧共享雨雪天空，单屏连续渲染（包括离屏测试）不跳过
+                    if shaderDelta < 0.008 && wallDelta < 0.012 {
+                        return false
+                    }
+                }
+            }
+            lastSnapshot = snapshot
+            lastShaderTime = u.time
+            lastWallTime = now
+            return true
+        }
+    }
+}
+
+private final class MetalDeviceBaseResources: @unchecked Sendable {
+    let library: MTLLibrary
+    let commandQueue: MTLCommandQueue
+    let fogComputePipeline: MTLComputePipelineState
+    let bakeSilkLUTPipeline: MTLComputePipelineState
+    let bakeRainStaticPipeline: MTLComputePipelineState
+    let silkLUT: MTLTexture
+
+    init(device: MTLDevice) throws {
+        guard let queue = device.makeCommandQueue() else {
+            throw NSError(domain: "CicadaMetal", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create MTLCommandQueue"])
+        }
+        let lib = try device.makeLibrary(source: MetalPrivacyShieldShaders.source, options: nil)
+        guard let fogFn = lib.makeFunction(name: "fogStepKernel"),
+              let bakeSilkFn = lib.makeFunction(name: "bakeSilkFabricLUT"),
+              let bakeRainFn = lib.makeFunction(name: "bakeRainStaticMap")
+        else {
+            throw NSError(domain: "CicadaMetal", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing required Metal compute kernel"])
+        }
+        let fogPipe = try device.makeComputePipelineState(function: fogFn)
+        let bakeSilkPipe = try device.makeComputePipelineState(function: bakeSilkFn)
+        let bakeRainPipe = try device.makeComputePipelineState(function: bakeRainFn)
+
+        let lutDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: 512,
+            height: 512,
+            mipmapped: false
+        )
+        lutDesc.storageMode = .private
+        lutDesc.usage = [.shaderRead, .shaderWrite]
+        guard let lut = device.makeTexture(descriptor: lutDesc),
+              let cmd = queue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder()
+        else {
+            throw NSError(domain: "CicadaMetal", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate or bake silk LUT"])
+        }
+        enc.setComputePipelineState(bakeSilkPipe)
+        enc.setTexture(lut, index: 0)
+        enc.dispatchThreadgroups(
+            MTLSize(width: 512 / 16, height: 512 / 16, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+        )
+        enc.endEncoding()
+        cmd.commit()
+
+        library = lib
+        commandQueue = queue
+        fogComputePipeline = fogPipe
+        bakeSilkLUTPipeline = bakeSilkPipe
+        bakeRainStaticPipeline = bakeRainPipe
+        silkLUT = lut
+    }
+}
+
+private final class MetalFormatPipelines: @unchecked Sendable {
+    let skyPipeline: MTLRenderPipelineState
+    let snowPipeline: MTLRenderPipelineState
+    let sheerPipeline: MTLRenderPipelineState
+    let flutedPipeline: MTLRenderPipelineState
+    let rainPipeline: MTLRenderPipelineState
+    let beadPipeline: MTLRenderPipelineState
+    let sharedSky: SharedSkyState
+
+    init(device: MTLDevice, library: MTLLibrary, pixelFormat: MTLPixelFormat) throws {
+        func pipeline(_ fragment: String, vertex: String = "fullscreenVertex", blending: Bool) throws -> MTLRenderPipelineState {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = library.makeFunction(name: vertex)
+            desc.fragmentFunction = library.makeFunction(name: fragment)
+            let target = desc.colorAttachments[0]!
+            target.pixelFormat = pixelFormat
+            target.isBlendingEnabled = blending
+            if blending {
+                target.rgbBlendOperation = .add
+                target.alphaBlendOperation = .add
+                target.sourceRGBBlendFactor = .sourceAlpha
+                target.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                target.sourceAlphaBlendFactor = .one
+                target.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            }
+            return try device.makeRenderPipelineState(descriptor: desc)
+        }
+
+        skyPipeline = try pipeline("skyFragment", blending: false)
+        snowPipeline = try pipeline("snowFragment", vertex: "snowVertex", blending: true)
+        sheerPipeline = try pipeline("sheerSilkFragment", blending: false)
+        flutedPipeline = try pipeline("flutedGlassFragment", blending: false)
+        rainPipeline = try pipeline("rainFogFragment", blending: false)
+        beadPipeline = try pipeline("beadFragment", vertex: "beadVertex", blending: true)
+        guard let sky = SharedSkyState(device: device, pixelFormat: pixelFormat) else {
+            throw NSError(domain: "CicadaMetal", code: 4, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate shared sky texture"])
+        }
+        sharedSky = sky
+    }
+}
+
+private struct MetalPipelineBundle: @unchecked Sendable {
+    let base: MetalDeviceBaseResources
+    let format: MetalFormatPipelines
+}
 
 private final class MetalShaderLibraryCache: @unchecked Sendable {
+    private struct FormatKey: Hashable {
+        let registryID: UInt64
+        let pixelFormatRawValue: UInt
+    }
+
     static let shared = MetalShaderLibraryCache()
     private let lock = NSLock()
-    private var libraries: [UInt64: MTLLibrary] = [:]
+    private var baseByDevice: [UInt64: MetalDeviceBaseResources] = [:]
+    private var formatPipelines: [FormatKey: MetalFormatPipelines] = [:]
 
-    func library(for device: MTLDevice) throws -> MTLLibrary {
-        let key = device.registryID
-        if let cached = lock.withLock({ libraries[key] }) {
-            return cached
+    func isWarmedUp(for device: MTLDevice, pixelFormat: MTLPixelFormat) -> Bool {
+        let fKey = FormatKey(registryID: device.registryID, pixelFormatRawValue: pixelFormat.rawValue)
+        return lock.withLock {
+            baseByDevice[device.registryID] != nil && formatPipelines[fKey] != nil
         }
-        let compiled = try device.makeLibrary(source: MetalPrivacyShieldShaders.source, options: nil)
-        lock.withLock {
-            libraries[key] = compiled
+    }
+
+    func resources(for device: MTLDevice, pixelFormat: MTLPixelFormat) throws -> MetalPipelineBundle {
+        let devKey = device.registryID
+        let fKey = FormatKey(registryID: devKey, pixelFormatRawValue: pixelFormat.rawValue)
+        // 串行化单设备首次编译与管线构建，确保后台预热与主线程首次开帘不会重复编译同一份 MSL。
+        return try lock.withLock {
+            let base: MetalDeviceBaseResources
+            if let cachedBase = baseByDevice[devKey] {
+                base = cachedBase
+            } else {
+                let created = try MetalDeviceBaseResources(device: device)
+                baseByDevice[devKey] = created
+                base = created
+            }
+
+            let format: MetalFormatPipelines
+            if let cachedFormat = formatPipelines[fKey] {
+                format = cachedFormat
+            } else {
+                let created = try MetalFormatPipelines(device: device, library: base.library, pixelFormat: pixelFormat)
+                formatPipelines[fKey] = created
+                format = created
+            }
+            return MetalPipelineBundle(base: base, format: format)
         }
-        return compiled
     }
 }
 
@@ -725,18 +1027,30 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
     private let commandQueue: MTLCommandQueue
     private let skyPipeline: MTLRenderPipelineState
     private let snowPipeline: MTLRenderPipelineState
-    private var skyTexture: MTLTexture?
+    private let sharedSky: SharedSkyState
     private let sheerPipeline: MTLRenderPipelineState
     private let flutedPipeline: MTLRenderPipelineState
     private let rainPipeline: MTLRenderPipelineState
     private let beadPipeline: MTLRenderPipelineState
     private let fogComputePipeline: MTLComputePipelineState
-    private var fogTexA: MTLTexture
-    private var fogTexB: MTLTexture
+    private let bakeRainStaticPipeline: MTLComputePipelineState
+    private let silkLUT: MTLTexture
+    private var fogTexA: MTLTexture?
+    private var fogTexB: MTLTexture?
+    private var rainStaticMap: MTLTexture?
+    private var rainStaticAspect: Float = 0
+    private var liveDroplets: [PhysicsDroplet] = []
 
     public let physicsWorld = PrivacyShieldPhysicsWorld(dropletCount: 310, snowCount: 360)
     public var activeTheme: PrivacyShieldTheme = .sheerSilk {
-        didSet { if activeTheme != oldValue { resetInteraction() } }
+        didSet {
+            if activeTheme != oldValue {
+                resetInteraction()
+                if activeTheme != .rainFog {
+                    releaseRainFogResources()
+                }
+            }
+        }
     }
     public var solarSlot: SolarSlot = .auto
     public var environment = ShieldEnvironment(.clock)
@@ -754,16 +1068,20 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
     }
     private var pendingMotion = false
     public var reduceMotion = false
+    public var isDisplayPaused = false
 
     fileprivate var slats = GlassSlats()
     private var opening: Float = 0
     private var openingVelocity: Float = 0
     private var atmosphere: CircadianAtmosphere?
+    private var atmosphereTransitioning = false
     private var drift: Float = 0
     private var clothTime: Float = 0
     private var pendingWipes: [SIMD4<Float>] = []
     private let recondenseDuration: Float = 4.2
     private var wipeRemaining: Float = 0
+    private var trailFadeRemaining: Float = 0
+    private var fogSettled = false
     private var isRestoringMist = false
     private var pendingClearWipes = false
     private var pendingClearAllFog = true
@@ -772,6 +1090,52 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
     private var elapsedTime: Float = 0
     fileprivate var onRevealChanged: ((Bool) -> Void)?
     private var revealing = false
+    private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var powerStateObserver: NSObjectProtocol?
+
+    // 测试可观测状态
+    var hasAllocatedFogTextures: Bool { fogTexA != nil && fogTexB != nil }
+    var hasAllocatedRainStaticMap: Bool { rainStaticMap != nil }
+    private(set) var lastFrameSkippedFogCompute = false
+
+    /// 在应用启动后于低优先级后台队列预编译 MSL 着色器、创建管线并烘焙白纱 LUT，避免首次开帘阻塞主线程。
+    public static func warmUpAsync(pixelFormat: MTLPixelFormat = .bgra8Unorm) {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        if MetalShaderLibraryCache.shared.isWarmedUp(for: device, pixelFormat: pixelFormat) { return }
+        DispatchQueue.global(qos: .utility).async {
+            _ = try? MetalShaderLibraryCache.shared.resources(for: device, pixelFormat: pixelFormat)
+        }
+    }
+
+    static func isWarmedUp(for device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) -> Bool {
+        MetalShaderLibraryCache.shared.isWarmedUp(for: device, pixelFormat: pixelFormat)
+    }
+
+    /// 按材质光学特性选择自适应渲染分辨率：长虹玻璃保持原生 Retina 锐利竖纹；柔光白纱与雾面雨窗使用逻辑 1x（上限 2560×1440）。
+    public static func targetDrawableSize(
+        forBoundsSize boundsSize: CGSize,
+        backingScaleFactor: CGFloat,
+        theme: PrivacyShieldTheme
+    ) -> CGSize {
+        let safeW = max(1, boundsSize.width)
+        let safeH = max(1, boundsSize.height)
+        let scale = max(1, backingScaleFactor)
+        switch theme {
+        case .flutedGlass:
+            return CGSize(
+                width: max(1, (safeW * scale).rounded()),
+                height: max(1, (safeH * scale).rounded())
+            )
+        case .sheerSilk, .rainFog:
+            let maxWidth: CGFloat = 2560
+            let maxHeight: CGFloat = 1440
+            let fit = min(1, min(maxWidth / safeW, maxHeight / safeH))
+            return CGSize(
+                width: max(1, (safeW * fit).rounded()),
+                height: max(1, (safeH * fit).rounded())
+            )
+        }
+    }
 
     private func resetInteraction() {
         revealing = false
@@ -784,12 +1148,27 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         triggerFullRecondense()
     }
 
+    private func releaseRainFogResources() {
+        fogTexA = nil
+        fogTexB = nil
+        rainStaticMap = nil
+        rainStaticAspect = 0
+        trailFadeRemaining = 0
+        fogSettled = false
+        pendingClearAllFog = true
+        needsPrime = true
+    }
+
+    func resetFrameClock() {
+        lastFrameTimestamp = CACurrentMediaTime()
+    }
+
     fileprivate var needsAnimation: Bool {
         !reduceMotion || slats.moving || wipeRemaining > 0 || (opening > 0 && peekFraction == 0)
     }
 
-    fileprivate var preferredFPS: Int {
-        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    var preferredFPS: Int {
+        let lowPower = isLowPowerMode
         if pendingMotion || slats.moving || peekFraction > 0 || opening > 0 || !pendingWipes.isEmpty || isRestoringMist {
             return lowPower ? 30 : 60
         }
@@ -797,51 +1176,48 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
             return lowPower ? 15 : 30
         }
         if activeTheme == .rainFog { return lowPower ? 10 : 24 }
-        return lowPower ? 5 : 10
+        if atmosphereTransitioning { return lowPower ? 10 : 24 }
+        return 1
     }
 
     public init?(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) {
         self.device = device
-        guard let queue = device.makeCommandQueue() else { return nil }
-        commandQueue = queue
         do {
-            let library = try MetalShaderLibraryCache.shared.library(for: device)
-            func pipeline(_ fragment: String, vertex: String = "fullscreenVertex") throws -> MTLRenderPipelineState {
-                let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = library.makeFunction(name: vertex)
-                desc.fragmentFunction = library.makeFunction(name: fragment)
-                let target = desc.colorAttachments[0]!
-                target.pixelFormat = pixelFormat
-                target.isBlendingEnabled = true
-                target.rgbBlendOperation = .add
-                target.alphaBlendOperation = .add
-                target.sourceRGBBlendFactor = .sourceAlpha
-                target.destinationRGBBlendFactor = .oneMinusSourceAlpha
-                target.sourceAlphaBlendFactor = .one
-                target.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-                return try device.makeRenderPipelineState(descriptor: desc)
-            }
-            skyPipeline = try pipeline("skyFragment")
-            snowPipeline = try pipeline("snowFragment", vertex: "snowVertex")
-            sheerPipeline = try pipeline("sheerSilkFragment")
-            flutedPipeline = try pipeline("flutedGlassFragment")
-            rainPipeline = try pipeline("rainFogFragment")
-            beadPipeline = try pipeline("beadFragment", vertex: "beadVertex")
-            guard let kernel = library.makeFunction(name: "fogStepKernel") else { return nil }
-            fogComputePipeline = try device.makeComputePipelineState(function: kernel)
+            let bundle = try MetalShaderLibraryCache.shared.resources(for: device, pixelFormat: pixelFormat)
+            commandQueue = bundle.base.commandQueue
+            fogComputePipeline = bundle.base.fogComputePipeline
+            bakeRainStaticPipeline = bundle.base.bakeRainStaticPipeline
+            silkLUT = bundle.base.silkLUT
+            skyPipeline = bundle.format.skyPipeline
+            snowPipeline = bundle.format.snowPipeline
+            sharedSky = bundle.format.sharedSky
+            sheerPipeline = bundle.format.sheerPipeline
+            flutedPipeline = bundle.format.flutedPipeline
+            rainPipeline = bundle.format.rainPipeline
+            beadPipeline = bundle.format.beadPipeline
         } catch {
             NSLog("Cicada Metal: %@", String(describing: error))
             return nil
         }
 
-        // 两个通道都是 0...1 的水膜厚度。等距量化让高帧率下很小的凝结步长也能保留下来。
-        let fog = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg16Unorm, width: 1024, height: 640, mipmapped: false)
-        fog.usage = [.shaderRead, .shaderWrite]
-        fog.storageMode = .private
-        guard let a = device.makeTexture(descriptor: fog), let b = device.makeTexture(descriptor: fog) else { return nil }
-        fogTexA = a
-        fogTexB = b
         super.init()
+        liveDroplets.reserveCapacity(320)
+        powerStateObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            let enabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+            DispatchQueue.main.async { [weak self] in
+                self?.isLowPowerMode = enabled
+            }
+        }
+    }
+
+    deinit {
+        if let powerStateObserver {
+            NotificationCenter.default.removeObserver(powerStateObserver)
+        }
     }
 
     public func stampWipe(from prev: SIMD2<Float>, to curr: SIMD2<Float>) {
@@ -864,6 +1240,7 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
             pendingWipes.remove(at: remove)
         }
         wipeRemaining = recondenseDuration
+        fogSettled = false
         isRestoringMist = false
     }
 
@@ -871,25 +1248,34 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         // 主动恢复时加快凝结。身份验证、会话中断和材质切换必须在下一帧立即收起。
         if animated && wipeRemaining > 0 {
             isRestoringMist = true
+            fogSettled = false
             return
         }
         isRestoringMist = false
         pendingWipes.removeAll()
         wipeRemaining = 0
         pendingClearWipes = true
+        fogSettled = false
     }
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     public func draw(in view: MTKView) {
-        guard view.isPaused || view.window?.occlusionState.contains(.visible) == true,
-              let command = commandQueue.makeCommandBuffer(),
-              let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable else { return }
+        let isOccluded = view.window.map { !$0.occlusionState.contains(.visible) } ?? false
+        if isDisplayPaused || isOccluded {
+            if !view.isPaused {
+                view.isPaused = true
+            }
+            return
+        }
+        guard let command = commandQueue.makeCommandBuffer(),
+              let pass = view.currentRenderPassDescriptor,
+              let drawable = view.currentDrawable else { return }
         let now = CACurrentMediaTime()
         let dt = Float(min(now - lastFrameTimestamp, 5))
         lastFrameTimestamp = now
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        pass.colorAttachments[0].loadAction = .clear
+        // 全部三套主题直接输出预乘结果，无需先清空整张离屏缓冲再执行源混合。
+        pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
         guard encodeFrame(into: command, pass: pass, dt: dt, width: Float(view.bounds.width)) else { return }
         let glassOpen = slats.hasGap || (revealing && slats.moving)
@@ -925,7 +1311,7 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
         pass.colorAttachments[0].clearColor = clearColor
-        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
         guard encodeFrame(into: command, pass: pass, dt: dt, width: Float(texture.width)) else { return false }
         command.commit()
@@ -942,6 +1328,14 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         let date = Date()
         let sample = CircadianAtmosphere.compute(date: date, slotOverride: solarSlot, environment: environment, elapsed: elapsedTime)
         let sky = reduceMotion ? sample : (atmosphere?.interpolated(toward: sample, dt: delta) ?? sample)
+        atmosphereTransitioning = !reduceMotion && (
+            abs(sky.dayFactor - sample.dayFactor) > 0.002 ||
+            abs(sky.goldenFactor - sample.goldenFactor) > 0.002 ||
+            abs(sky.clouds - sample.clouds) > 0.003 ||
+            abs(sky.fog - sample.fog) > 0.003 ||
+            abs(sky.frost - sample.frost) > 0.003 ||
+            abs(sky.direct - sample.direct) > 0.003
+        )
         atmosphere = sky
         // 积分风速，观测更新不改变之前累积的云层位置和布料相位。
         drift += delta * sky.crosswind
@@ -964,6 +1358,7 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
             fog: sky.fog, slatCount: UInt32(slats.angles.count), reveal: allowsDesktopReveal ? 1 : 0, clothTime: clothTime
         )
         let uniformSize = MemoryLayout<ShieldUniforms>.stride
+        lastFrameSkippedFogCompute = false
         if activeTheme == .rainFog || sky.snowfall > 0.001 {
             if activeTheme == .rainFog && needsPrime && sky.wetness > 0.12 {
                 physicsWorld.prime(aspect: aspect, rain: sky.rain, wetness: sky.wetness, crosswind: sky.crosswind)
@@ -974,32 +1369,95 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
                                   snowfall: sky.snowfall > 0.001, crosswind: sky.crosswind)
             }
             if activeTheme == .rainFog {
-                guard encodeHistory(into: command, dt: dt, aspect: aspect, sky: sky) else { return false }
+                guard ensureRainFogTextures(into: command, targetWidth: target.width, targetHeight: target.height, aspect: aspect),
+                      encodeHistory(into: command, dt: dt, aspect: aspect, sky: sky) else { return false }
             }
         }
 
-        guard encodeSky(into: command, uniforms: &u, target: target),
+        guard encodeSky(into: command, uniforms: &u),
               let enc = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
         enc.setFragmentBytes(&u, length: uniformSize, index: 0)
-        enc.setFragmentTexture(skyTexture, index: 1)
+        enc.setFragmentTexture(sharedSky.texture, index: 1)
         switch activeTheme {
         case .sheerSilk:
             enc.setRenderPipelineState(sheerPipeline)
+            enc.setFragmentTexture(silkLUT, index: 2)
         case .flutedGlass:
             enc.setRenderPipelineState(flutedPipeline)
             slats.angles.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
         case .rainFog:
+            guard let fogTexA, let rainStaticMap else {
+                enc.endEncoding()
+                return false
+            }
             enc.setRenderPipelineState(rainPipeline)
             enc.setFragmentTexture(fogTexA, index: 0)
+            enc.setFragmentTexture(rainStaticMap, index: 2)
         }
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
         if activeTheme == .rainFog && sky.wetness > 0.01 {
-            enc.setRenderPipelineState(beadPipeline)
-            enc.setVertexBytes(&u, length: uniformSize, index: 0)
-            drawParticles(physicsWorld.droplets, encoder: enc)
+            liveDroplets.removeAll(keepingCapacity: true)
+            for droplet in physicsWorld.droplets where droplet.radius > 0 {
+                liveDroplets.append(droplet)
+            }
+            if !liveDroplets.isEmpty {
+                enc.setRenderPipelineState(beadPipeline)
+                enc.setVertexBytes(&u, length: uniformSize, index: 0)
+                drawParticles(liveDroplets, encoder: enc)
+            }
         }
         enc.endEncoding()
+        return true
+    }
+
+    private func ensureRainFogTextures(
+        into command: MTLCommandBuffer,
+        targetWidth: Int,
+        targetHeight: Int,
+        aspect: Float
+    ) -> Bool {
+        if fogTexA == nil || fogTexB == nil {
+            // 两个通道都是 0...1 的水膜厚度。仅在进入雨窗主题时按需分配，切出即释放。
+            let fog = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg16Unorm, width: 1024, height: 640, mipmapped: false)
+            fog.usage = [.shaderRead, .shaderWrite]
+            fog.storageMode = .private
+            guard let a = device.makeTexture(descriptor: fog), let b = device.makeTexture(descriptor: fog) else { return false }
+            fogTexA = a
+            fogTexB = b
+            pendingClearAllFog = true
+            fogSettled = false
+        }
+
+        let staticW = min(960, max(256, targetWidth / 2))
+        let staticH = min(600, max(160, targetHeight / 2))
+        let needsBake = rainStaticMap == nil
+            || rainStaticMap?.width != staticW
+            || rainStaticMap?.height != staticH
+            || abs(rainStaticAspect - aspect) > 0.01
+        if needsBake {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm,
+                width: staticW,
+                height: staticH,
+                mipmapped: false
+            )
+            desc.storageMode = .private
+            desc.usage = [.shaderRead, .shaderWrite]
+            guard let tex = device.makeTexture(descriptor: desc),
+                  let enc = command.makeComputeCommandEncoder() else { return false }
+            var aspectUniform = aspect
+            enc.setComputePipelineState(bakeRainStaticPipeline)
+            enc.setTexture(tex, index: 0)
+            enc.setBytes(&aspectUniform, length: MemoryLayout<Float>.stride, index: 0)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (staticW + 15) / 16, height: (staticH + 15) / 16, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+            )
+            enc.endEncoding()
+            rainStaticMap = tex
+            rainStaticAspect = aspect
+        }
         return true
     }
 
@@ -1021,20 +1479,14 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    // 天空只绘制一次，三种材质都能按各自的法线采样。雪花只覆盖自己的小矩形。
-    private func encodeSky(into command: MTLCommandBuffer, uniforms u: inout ShieldUniforms, target: MTLTexture) -> Bool {
-        let scale = min(1, 1440 / u.resolution.x, 900 / u.resolution.y)
-        let width = max(1, Int(u.resolution.x * scale))
-        let height = max(1, Int(u.resolution.y * scale))
-        if skyTexture?.width != width || skyTexture?.height != height {
-            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: target.pixelFormat, width: width, height: height, mipmapped: false)
-            desc.storageMode = .private
-            desc.usage = [.shaderRead, .renderTarget]
-            skyTexture = device.makeTexture(descriptor: desc)
+    // 天空只绘制一次并按设备共享（720×450），晴朗无降水时限频至 5 FPS。雪花只覆盖自己的小矩形。
+    private func encodeSky(into command: MTLCommandBuffer, uniforms u: inout ShieldUniforms) -> Bool {
+        let now = CACurrentMediaTime()
+        guard sharedSky.shouldRenderAndClaim(uniforms: u, now: now) else {
+            return true
         }
-        guard let skyTexture else { return false }
         let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = skyTexture
+        pass.colorAttachments[0].texture = sharedSky.texture
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
         guard let enc = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
@@ -1062,20 +1514,37 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
     }
 
     private func encodeHistory(into command: MTLCommandBuffer, dt: Float, aspect: Float, sky: CircadianAtmosphere) -> Bool {
+        guard let texA = fogTexA, let texB = fogTexB else { return false }
+        let hasTrails = !physicsWorld.trails.isEmpty
+        if hasTrails {
+            trailFadeRemaining = 8.0
+            fogSettled = false
+        }
+        // 无待处理擦拭、无水珠尾迹、无需清零且水雾已稳定时，直接跳过 1024×640 Compute Kernel。
+        if fogSettled && !pendingClearAllFog && !pendingClearWipes && pendingWipes.isEmpty && !hasTrails && wipeRemaining <= 0 && trailFadeRemaining <= 0 {
+            lastFrameSkippedFogCompute = true
+            return true
+        }
+
         guard let enc = command.makeComputeCommandEncoder() else { return false }
         enc.setComputePipelineState(fogComputePipeline)
-        enc.setTexture(fogTexA, index: 0)
-        enc.setTexture(fogTexB, index: 1)
+        enc.setTexture(texA, index: 0)
+        enc.setTexture(texB, index: 1)
         // 减少动态效果时仅在擦拭后短暂刷新内侧水汽。手动复雾也保留外侧湿道。
         // 冷湿玻璃上水汽凝结更快，太阳直晒时更慢。各段按自己被擦过的时间恢复。
         let condensation = 1 + sky.mist * 0.12 * (1 - sky.direct) + sky.frost * 0.06
         let elapsed = dt * (isRestoringMist ? 5 : condensation)
         if pendingWipes.isEmpty { wipeRemaining = max(0, wipeRemaining - elapsed) }
         if wipeRemaining == 0 { isRestoringMist = false }
+        let trailDecay = reduceMotion ? 0 : dt * (1 + 0.60 * sky.direct + 0.32 * sky.wind) / 7.5
+        if !hasTrails && trailDecay > 0 {
+            trailFadeRemaining = max(0, trailFadeRemaining - dt * (1 + 0.60 * sky.direct + 0.32 * sky.wind))
+        }
+        let clearingAll = pendingClearAllFog
         var step = FogStepUniforms(
             aspect: aspect, wipeDecay: pendingClearWipes || wipeRemaining == 0 ? 1 : elapsed / recondenseDuration,
-            trailDecay: reduceMotion ? 0 : dt * (1 + 0.60 * sky.direct + 0.32 * sky.wind) / 7.5,
-            clearAll: pendingClearAllFog ? 1 : 0, wipeCount: UInt32(pendingWipes.count),
+            trailDecay: trailDecay,
+            clearAll: clearingAll ? 1 : 0, wipeCount: UInt32(pendingWipes.count),
             trailCount: UInt32(physicsWorld.trails.count)
         )
         enc.setBytes(&step, length: MemoryLayout<FogStepUniforms>.stride, index: 0)
@@ -1092,15 +1561,175 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         bind(pendingWipes, at: 1)
         bind(physicsWorld.trails, at: 2)
         enc.dispatchThreadgroups(
-            MTLSize(width: fogTexB.width / 16, height: fogTexB.height / 16, depth: 1),
+            MTLSize(width: texB.width / 16, height: texB.height / 16, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
         )
         enc.endEncoding()
         swap(&fogTexA, &fogTexB)
+        let hadPendingWipes = !pendingWipes.isEmpty
         pendingWipes.removeAll(keepingCapacity: true)
         pendingClearWipes = false
         pendingClearAllFog = false
+        if clearingAll && !hadPendingWipes && !hasTrails {
+            trailFadeRemaining = 0
+            fogSettled = true
+        } else if !hadPendingWipes && !hasTrails && wipeRemaining <= 0 && (trailFadeRemaining <= 0 || reduceMotion) {
+            fogSettled = true
+        }
         return true
+    }
+}
+
+fileprivate final class AdaptivePrivacyShieldMTKView: MTKView {
+    weak var shieldRenderer: MetalPrivacyShieldRenderer?
+    var activeTheme: PrivacyShieldTheme = .sheerSilk {
+        didSet {
+            if activeTheme != oldValue {
+                updateAdaptiveDrawableSize()
+            }
+        }
+    }
+    var isSuspended = false {
+        didSet {
+            if isSuspended != oldValue {
+                syncPlaybackState()
+            }
+        }
+    }
+
+    private var isScreensAsleep = false
+    private var windowObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    override init(frame frameRect: CGRect, device: MTLDevice?) {
+        super.init(frame: frameRect, device: device)
+        autoResizeDrawable = false
+        installWorkspaceObservers()
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let windowObserver {
+            NotificationCenter.default.removeObserver(windowObserver)
+        }
+        let ws = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            ws.removeObserver(observer)
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateAdaptiveDrawableSize()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateAdaptiveDrawableSize()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let windowObserver {
+            NotificationCenter.default.removeObserver(windowObserver)
+            self.windowObserver = nil
+        }
+        if let window {
+            windowObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncPlaybackState()
+                }
+            }
+        }
+        updateAdaptiveDrawableSize()
+        syncPlaybackState()
+    }
+
+    func updateAdaptiveDrawableSize() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let target = MetalPrivacyShieldRenderer.targetDrawableSize(
+            forBoundsSize: bounds.size,
+            backingScaleFactor: scale,
+            theme: activeTheme
+        )
+        if drawableSize != target {
+            drawableSize = target
+            if isPaused && !shouldPauseForVisibility {
+                needsDisplay = true
+            }
+        }
+    }
+
+    private var shouldPauseForVisibility: Bool {
+        let occluded = window.map { !$0.occlusionState.contains(.visible) } ?? false
+        return isScreensAsleep || isSuspended || occluded
+    }
+
+    func syncPlaybackState() {
+        guard let renderer = shieldRenderer else { return }
+        let forcePause = shouldPauseForVisibility
+        let wasDisplayPaused = renderer.isDisplayPaused
+        renderer.isDisplayPaused = forcePause
+        if forcePause {
+            enableSetNeedsDisplay = false
+            isPaused = true
+            return
+        }
+        if wasDisplayPaused {
+            renderer.resetFrameClock()
+        }
+        let still = !renderer.needsAnimation
+        preferredFramesPerSecond = renderer.preferredFPS
+        enableSetNeedsDisplay = still
+        isPaused = still
+        if still || wasDisplayPaused {
+            needsDisplay = true
+        }
+    }
+
+    func stopObservers() {
+        if let windowObserver {
+            NotificationCenter.default.removeObserver(windowObserver)
+            self.windowObserver = nil
+        }
+        let ws = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            ws.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    private func installWorkspaceObservers() {
+        let ws = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(ws.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isScreensAsleep = true
+                self?.syncPlaybackState()
+            }
+        })
+        workspaceObservers.append(ws.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isScreensAsleep = false
+                self?.syncPlaybackState()
+            }
+        })
     }
 }
 
@@ -1121,7 +1750,7 @@ struct MetalPrivacyShieldView: NSViewRepresentable {
         var lastWipe: SIMD2<Float>?
 
         // 逐笔交给渲染器，避免 SwiftUI 合并同一帧内的多次移动，导致快速擦拭时断线。
-        func handle(_ event: ShieldPointerEvent, in view: MTKView, model: PrivacyShieldModel) {
+        fileprivate func handle(_ event: ShieldPointerEvent, in view: AdaptivePrivacyShieldMTKView, model: PrivacyShieldModel) {
             guard let renderer, renderer.allowsDesktopReveal, model.allowsDesktopReveal,
                   model.inputMode == inputMode, renderer.activeTheme == model.activeTheme else { return }
             let size = view.bounds.size
@@ -1158,9 +1787,11 @@ struct MetalPrivacyShieldView: NSViewRepresentable {
                 renderer.peekFraction = 0
                 if case .exited = event { renderer.cursorPos = [-1, -1] }
             }
-            if view.isPaused { view.needsDisplay = true }
-            if view.preferredFramesPerSecond != renderer.preferredFPS {
-                view.preferredFramesPerSecond = renderer.preferredFPS
+            if !renderer.isDisplayPaused {
+                if view.isPaused { view.needsDisplay = true }
+                if view.preferredFramesPerSecond != renderer.preferredFPS {
+                    view.preferredFramesPerSecond = renderer.preferredFPS
+                }
             }
         }
     }
@@ -1180,11 +1811,12 @@ struct MetalPrivacyShieldView: NSViewRepresentable {
             return fallback
         }
 
-        let mtkView = MTKView(frame: .zero, device: device)
+        let mtkView = AdaptivePrivacyShieldMTKView(frame: .zero, device: device)
         mtkView.colorPixelFormat = .bgra8Unorm
         mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         mtkView.wantsLayer = true
         mtkView.layer?.isOpaque = false
+        mtkView.shieldRenderer = renderer
         mtkView.delegate = renderer
         renderer.onRevealChanged = { [binding = $isRevealing] in binding.wrappedValue = $0 }
         let coordinator = context.coordinator
@@ -1198,19 +1830,19 @@ struct MetalPrivacyShieldView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        guard let renderer = context.coordinator.renderer, let view = nsView as? MTKView else { return }
+        guard let renderer = context.coordinator.renderer, let view = nsView as? AdaptivePrivacyShieldMTKView else { return }
         syncRenderer(renderer, coordinator: context.coordinator)
-        let still = !renderer.needsAnimation
-        view.preferredFramesPerSecond = renderer.preferredFPS
-        view.enableSetNeedsDisplay = still
-        view.isPaused = still
-        if still { view.needsDisplay = true }
+        view.activeTheme = model.activeTheme
+        view.isSuspended = model.inputMode == .suspended
+        view.syncPlaybackState()
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        guard let view = nsView as? MTKView else { return }
+        guard let view = nsView as? AdaptivePrivacyShieldMTKView else { return }
+        view.stopObservers()
         view.isPaused = true
         view.delegate = nil
+        view.shieldRenderer = nil
         coordinator.subscription = nil
         coordinator.renderer = nil
     }
