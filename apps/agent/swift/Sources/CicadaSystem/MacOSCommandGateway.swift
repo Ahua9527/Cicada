@@ -3,17 +3,33 @@ import CicadaCore
 import CicadaIPC
 
 public final class MacOSCommandGateway {
+    public static let defaultPassiveSentinelTimeoutMs = 250
+    public static let defaultPassiveCircuitBreakerCooldown: TimeInterval = 5.0
+    private static let passiveTimeoutSlowThreshold: TimeInterval = 0.15
+    private static let maxPendingLockConfirmNotifications = 8
+
     private let lockController: any NativeLockControlling
     private let powerController: any NativePowerControlling
     private let displayController: any NativeDisplayControlling
     private let sleepHoldLeaseController: any SleepHoldLeasing
     private let sentinelControlClient: any SentinelControlClienting
     private let passiveSentinelClient: any SentinelControlClienting
+    private let passiveStatusClient: any SentinelControlClienting
     private let localPolicyStore: LocalPolicyStore
     public let workSessionManager: WorkSessionManager
     private let holdLock = NSLock()
     /// 按持有人隔离的独立电源防休眠租约集合（如 `"manual"` 与 `"sentry"`），避免离席守护解锁时误关用户的手动防合盖/常亮。
     private var activePowerHoldOwners: Set<String> = []
+    /// 被动 Sentinel 查询熔断状态（防 UI 卡死拖垮 `status` 轮询与锁屏确认）。
+    private let passiveCircuitLock = NSLock()
+    private var passiveCircuitOpenUntil: TimeInterval?
+    private let passiveCircuitBreakerCooldown: TimeInterval
+    private let monotonicClock: () -> TimeInterval
+    private let passiveNotifyQueue = DispatchQueue(
+        label: "com.cicada.agent.gateway.sentinel-notify",
+        qos: .utility
+    )
+    private var pendingLockConfirmCount = 0
 
     public convenience init(
         sentinelSocketPath: String = RuntimePaths.sentinelSocketPath,
@@ -27,6 +43,11 @@ public final class MacOSCommandGateway {
             sleepHoldLeaseController: SleepHoldLeaseController(),
             sentinelControlClient: UdsSentinelControlClient(socketPath: sentinelSocketPath, autoStart: autoStartSentinel),
             passiveSentinelClient: UdsSentinelControlClient(socketPath: sentinelSocketPath, autoStart: false),
+            passiveStatusClient: UdsSentinelControlClient(
+                socketPath: sentinelSocketPath,
+                timeoutMs: Self.defaultPassiveSentinelTimeoutMs,
+                autoStart: false
+            ),
             localPolicyStore: localPolicyStore,
             workSessionManager: WorkSessionManager()
         )
@@ -39,17 +60,24 @@ public final class MacOSCommandGateway {
         sleepHoldLeaseController: any SleepHoldLeasing,
         sentinelControlClient: any SentinelControlClienting = UdsSentinelControlClient(),
         passiveSentinelClient: (any SentinelControlClienting)? = nil,
+        passiveStatusClient: (any SentinelControlClienting)? = nil,
         localPolicyStore: LocalPolicyStore = LocalPolicyStore(),
-        workSessionManager: WorkSessionManager = WorkSessionManager()
+        workSessionManager: WorkSessionManager = WorkSessionManager(),
+        passiveCircuitBreakerCooldown: TimeInterval = MacOSCommandGateway.defaultPassiveCircuitBreakerCooldown,
+        monotonicClock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.lockController = lockController
         self.powerController = powerController
         self.displayController = displayController
         self.sleepHoldLeaseController = sleepHoldLeaseController
         self.sentinelControlClient = sentinelControlClient
-        self.passiveSentinelClient = passiveSentinelClient ?? sentinelControlClient
+        let resolvedPassive = passiveSentinelClient ?? sentinelControlClient
+        self.passiveSentinelClient = resolvedPassive
+        self.passiveStatusClient = passiveStatusClient ?? resolvedPassive
         self.localPolicyStore = localPolicyStore
         self.workSessionManager = workSessionManager
+        self.passiveCircuitBreakerCooldown = passiveCircuitBreakerCooldown
+        self.monotonicClock = monotonicClock
     }
 
     public func execute(command rawCommand: String) -> CommandExecutionResult {
@@ -135,10 +163,121 @@ public final class MacOSCommandGateway {
     private func lockScreen() -> CommandExecutionResult {
         let result = Self.lockScreen(using: lockController)
         if result.success {
-            // 未运行 Cicada.app 时没有幕帘可撤。宿主收到通知后还会核对当前会话。
-            _ = try? passiveSentinelClient.request(SentinelControlRequest(action: .systemLockConfirmed))
+            // 未运行 Cicada.app 时没有幕帘可撤；异步通知宿主避免锁屏指令被 UI 阻塞。
+            dispatchSystemLockConfirmedAsync()
         }
         return result
+    }
+
+    private func dispatchSystemLockConfirmedAsync() {
+        let shouldEnqueue: Bool = passiveCircuitLock.withLock {
+            if let openUntil = passiveCircuitOpenUntil, monotonicClock() < openUntil {
+                return false
+            }
+            if pendingLockConfirmCount >= Self.maxPendingLockConfirmNotifications {
+                return false
+            }
+            pendingLockConfirmCount += 1
+            return true
+        }
+        guard shouldEnqueue else { return }
+
+        let client = passiveStatusClient
+        passiveNotifyQueue.async { [weak self] in
+            defer {
+                self?.passiveCircuitLock.withLock {
+                    guard let self else { return }
+                    self.pendingLockConfirmCount = max(0, self.pendingLockConfirmCount - 1)
+                }
+            }
+            guard let self else { return }
+            if self.isPassiveCircuitOpen() {
+                return
+            }
+            let started = self.monotonicClock()
+            do {
+                _ = try client.request(SentinelControlRequest(action: .systemLockConfirmed))
+                self.resetPassiveCircuitBreaker()
+            } catch {
+                let elapsed = max(0, self.monotonicClock() - started)
+                if Self.isPassiveTimeoutError(error, elapsed: elapsed) {
+                    self.recordPassiveCircuitTimeout()
+                }
+            }
+        }
+    }
+
+    func flushPassiveNotificationsForTesting() {
+        passiveNotifyQueue.sync {}
+    }
+
+    private func isPassiveCircuitOpen() -> Bool {
+        passiveCircuitLock.withLock {
+            guard let openUntil = passiveCircuitOpenUntil else { return false }
+            if monotonicClock() < openUntil {
+                return true
+            }
+            passiveCircuitOpenUntil = nil
+            return false
+        }
+    }
+
+    private func recordPassiveCircuitTimeout() {
+        let cooldown = passiveCircuitBreakerCooldown
+        guard cooldown > 0 else { return }
+        passiveCircuitLock.withLock {
+            passiveCircuitOpenUntil = monotonicClock() + cooldown
+        }
+    }
+
+    private func resetPassiveCircuitBreaker() {
+        passiveCircuitLock.withLock {
+            passiveCircuitOpenUntil = nil
+        }
+    }
+
+    private static func isPassiveTimeoutError(_ error: Error, elapsed: TimeInterval) -> Bool {
+        if let daemonError = error as? DaemonControlError,
+           case let .unavailable(message) = daemonError
+        {
+            let lower = message.lowercased()
+            if lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("temporarily unavailable")
+            {
+                return true
+            }
+        }
+        if let posixError = error as? POSIXError {
+            switch posixError.code {
+            case .ETIMEDOUT, .EAGAIN:
+                return true
+            default:
+                break
+            }
+        }
+        if let urlError = error as? URLError, urlError.code == .timedOut {
+            return true
+        }
+        return elapsed >= passiveTimeoutSlowThreshold
+    }
+
+    private func queryPassiveSentinelStatus(respectCircuitBreaker: Bool = true) -> SentinelControlResponse? {
+        if respectCircuitBreaker, isPassiveCircuitOpen() {
+            return nil
+        }
+        let started = monotonicClock()
+        do {
+            let response = try passiveStatusClient.request(SentinelControlRequest(action: .status))
+            resetPassiveCircuitBreaker()
+            return response
+        } catch {
+            let elapsed = max(0, monotonicClock() - started)
+            if Self.isPassiveTimeoutError(error, elapsed: elapsed) {
+                recordPassiveCircuitTimeout()
+            }
+            return nil
+        }
     }
 
     private func sleepDisplays(lockScreen shouldLock: Bool, armSentry shouldArmSentry: Bool) -> CommandExecutionResult {
@@ -330,7 +469,7 @@ public final class MacOSCommandGateway {
             data["lease_remaining_sec"] = "0"
         }
 
-        if let sentinelResp = try? passiveSentinelClient.request(SentinelControlRequest(action: .status)),
+        if let sentinelResp = queryPassiveSentinelStatus(),
            let snap = sentinelResp.status
         {
             let lowerState = snap.state.lowercased()
@@ -448,7 +587,7 @@ public final class MacOSCommandGateway {
         var message = data["no_sleep_state"] == "active" ? "已结束手动唤醒，离席守护继续运行" : "已结束唤醒保护"
         if disableShield {
             // 先用被动客户端检查：若 Cicada.app 未运行或幕帘未开启，绝不静默冷启动桌面应用。
-            let shieldActive = (try? passiveSentinelClient.request(SentinelControlRequest(action: .status)))?.status?.privacyShieldActive == true
+            let shieldActive = queryPassiveSentinelStatus(respectCircuitBreaker: false)?.status?.privacyShieldActive == true
             if shieldActive {
                 let shieldResult = disablePrivacyShield()
                 data["privacy_shield"] = shieldResult.success ? "inactive" : "unavailable"
@@ -505,11 +644,16 @@ public final class MacOSCommandGateway {
         _ action: SentinelControlAction,
         theme: String? = nil
     ) -> CommandExecutionResult {
+        // 显式启停守护立即重置被动熔断，确保随后的 status 轮询立刻获取最新状态。
+        if action == .start || action == .stop {
+            resetPassiveCircuitBreaker()
+        }
         // 停止/查询/解锁/撤幕帘仅在 Cicada.app 已运行时生效，绝不反手冷启动桌面应用。
         let shouldAutoStart: Bool = (action == .start || action == .privacyShieldEnable)
         let client = shouldAutoStart ? sentinelControlClient : passiveSentinelClient
         do {
             let response = try client.request(SentinelControlRequest(action: action, theme: theme))
+            resetPassiveCircuitBreaker()
             return CommandExecutionResult(
                 success: response.ok,
                 message: response.message,
