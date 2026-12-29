@@ -2,13 +2,39 @@
 import AVFoundation
 import UIKit
 
+private final class QRDeliveryGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var delivered = false
+    private var lastInvalidUptimeNs: UInt64 = 0
+
+    func tryClaimDelivery() -> Bool {
+        lock.withLock {
+            guard !delivered else { return false }
+            delivered = true
+            return true
+        }
+    }
+
+    func shouldEmitInvalidWarning(nowNs: UInt64, minIntervalNs: UInt64 = 2_000_000_000) -> Bool {
+        lock.withLock {
+            guard !delivered else { return false }
+            let elapsed = nowNs >= lastInvalidUptimeNs ? (nowNs - lastInvalidUptimeNs) : 0
+            guard lastInvalidUptimeNs == 0 || elapsed >= minIntervalNs else { return false }
+            lastInvalidUptimeNs = nowNs
+            return true
+        }
+    }
+}
+
 /// 原生 AVFoundation 二维码扫描器（仅用于扫描 Mac 端展示的 `cicada://pair?...` 配对码）。
 /// 采用暗场挖空遮罩 + 蝉翼翡翠青精密四角取景框 + 磨砂提示胶囊，聚焦扫码区域。
 public final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     private let onScanned: (String) -> Void
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.cicada.ios.qr.session")
+    private let metadataQueue = DispatchQueue(label: "com.cicada.ios.qr.metadata", qos: .userInitiated)
     private var isSessionConfigured = false
+    private var metadataOutput: AVCaptureMetadataOutput?
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private let dimMaskLayer = CAShapeLayer()
     private let cornerBracketLayer = CAShapeLayer()
@@ -17,7 +43,7 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
     private let statusLabel = UILabel()
     private let settingsButton = UIButton(type: .system)
     private var foregroundObserver: NSObjectProtocol?
-    private var lastInvalidQRFeedbackAt: Date = .distantPast
+    private let deliveryGate = QRDeliveryGate()
     private var didDeliver = false
 
     public init(onScanned: @escaping (String) -> Void) {
@@ -60,7 +86,8 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.configureCaptureSession()
+            guard let self, !self.didDeliver else { return }
+            self.configureCaptureSession()
         }
         configureCaptureSession()
     }
@@ -70,6 +97,7 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
         previewLayer?.frame = view.bounds
         updatePreviewOrientation()
         updateReticleOverlayPaths()
+        updateMetadataRectOfInterest()
     }
 
     private func updatePreviewOrientation() {
@@ -232,7 +260,33 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
         cornerBracketLayer.path = brackets.cgPath
     }
 
+    private func updateMetadataRectOfInterest() {
+        guard let previewLayer,
+              previewLayer.bounds.width > 0,
+              previewLayer.bounds.height > 0,
+              reticleGuideView.frame.width > 0,
+              reticleGuideView.frame.height > 0
+        else {
+            return
+        }
+        let converted = previewLayer.metadataOutputRectConverted(fromLayerRect: reticleGuideView.frame)
+        guard !converted.isEmpty,
+              converted.origin.x.isFinite, converted.origin.y.isFinite,
+              converted.size.width.isFinite, converted.size.height.isFinite,
+              converted.width > 0, converted.height > 0
+        else {
+            return
+        }
+        sessionQueue.async { [weak self] in
+            guard let self, let output = self.metadataOutput else { return }
+            if output.rectOfInterest != converted {
+                output.rectOfInterest = converted
+            }
+        }
+    }
+
     private func configureCaptureSession() {
+        guard !didDeliver else { return }
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         switch status {
         case .authorized:
@@ -243,13 +297,14 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
             settingsButton.isHidden = true
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
+                    guard let self, !self.didDeliver else { return }
                     if granted {
-                        self?.settingsButton.isHidden = true
-                        self?.statusLabel.text = "对准电脑「配对」页上的二维码"
-                        self?.startCapturePipeline()
+                        self.settingsButton.isHidden = true
+                        self.statusLabel.text = "对准电脑「配对」页上的二维码"
+                        self.startCapturePipeline()
                     } else {
-                        self?.statusLabel.text = "请在系统设置中开启相机权限"
-                        self?.settingsButton.isHidden = false
+                        self.statusLabel.text = "请在系统设置中开启相机权限"
+                        self.settingsButton.isHidden = false
                     }
                 }
             }
@@ -265,6 +320,7 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
     }
 
     private func startCapturePipeline() {
+        guard !didDeliver else { return }
         if previewLayer == nil {
             let layer = AVCaptureVideoPreviewLayer(session: session)
             layer.videoGravity = .resizeAspectFill
@@ -296,17 +352,24 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
                 }
 
                 self.session.beginConfiguration()
+                if self.session.canSetSessionPreset(.hd1280x720) {
+                    self.session.sessionPreset = .hd1280x720
+                }
                 self.session.addInput(input)
                 self.session.addOutput(output)
-                output.setMetadataObjectsDelegate(self, queue: .main)
+                output.setMetadataObjectsDelegate(self, queue: self.metadataQueue)
                 if output.availableMetadataObjectTypes.contains(.qr) {
                     output.metadataObjectTypes = [.qr]
                 }
                 self.session.commitConfiguration()
+                self.metadataOutput = output
                 self.isSessionConfigured = true
             }
             if !self.session.isRunning {
                 self.session.startRunning()
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.updateMetadataRectOfInterest()
             }
         }
     }
@@ -318,32 +381,41 @@ public final class QRScannerViewController: UIViewController, AVCaptureMetadataO
         }
     }
 
-    public func metadataOutput(
+    public nonisolated func metadataOutput(
         _ output: AVCaptureMetadataOutput,
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard !didDeliver,
-              let first = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let raw = first.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              let raw = first.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
         else {
             return
         }
-        guard raw.hasPrefix("cicada://pair") else {
-            let now = Date()
-            if now.timeIntervalSince(lastInvalidQRFeedbackAt) >= 2.0 {
-                lastInvalidQRFeedbackAt = now
-                statusLabel.text = "非 Cicada 配对二维码，请对准电脑配对页二维码"
-                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+
+        if !raw.hasPrefix("cicada://pair") {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if deliveryGate.shouldEmitInvalidWarning(nowNs: nowNs) {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.didDeliver else { return }
+                    self.statusLabel.text = "非 Cicada 配对二维码，请对准电脑配对页二维码"
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                }
             }
             return
         }
-        didDeliver = true
-        stopCapture()
-        let feedback = UINotificationFeedbackGenerator()
-        feedback.notificationOccurred(.success)
-        dismiss(animated: true) { [onScanned] in
-            onScanned(raw)
+
+        guard deliveryGate.tryClaimDelivery() else { return }
+
+        Task { @MainActor [weak self] in
+            guard let self, !self.didDeliver else { return }
+            self.didDeliver = true
+            self.stopCapture()
+            let feedback = UINotificationFeedbackGenerator()
+            feedback.notificationOccurred(.success)
+            self.dismiss(animated: true) { [onScanned = self.onScanned] in
+                onScanned(raw)
+            }
         }
     }
 
