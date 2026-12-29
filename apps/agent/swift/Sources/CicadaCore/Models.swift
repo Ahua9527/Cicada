@@ -216,7 +216,7 @@ public struct CicadaConfig: Codable {
         guard !normalizedDeviceId.isEmpty else {
             throw CicadaError.validation("deviceId 不能为空")
         }
-        guard normalizedDeviceId.range(of: #"^MAC_[A-Fa-f0-9]{32}$"#, options: .regularExpression) != nil else {
+        guard Self.isValidDeviceId(normalizedDeviceId) else {
             throw CicadaError.validation("deviceId 必须匹配 MAC_[32位十六进制]")
         }
         guard reconnectInterval > 0 else {
@@ -227,6 +227,26 @@ public struct CicadaConfig: Codable {
         }
         guard connectionTimeout > 0 else {
             throw CicadaError.validation("connectionTimeout 必须大于 0")
+        }
+    }
+
+    private static func isValidDeviceId(_ value: String) -> Bool {
+        var copy = value
+        return copy.withUTF8 { buf in
+            guard buf.count == 36 else { return false }
+            guard buf[0] == 0x4D, buf[1] == 0x41, buf[2] == 0x43, buf[3] == 0x5F else {
+                return false
+            }
+            for i in 4 ..< 36 {
+                let b = buf[i]
+                let isDigit = b >= 0x30 && b <= 0x39
+                let isUpperHex = b >= 0x41 && b <= 0x46
+                let isLowerHex = b >= 0x61 && b <= 0x66
+                if !isDigit && !isUpperHex && !isLowerHex {
+                    return false
+                }
+            }
+            return true
         }
     }
 }
