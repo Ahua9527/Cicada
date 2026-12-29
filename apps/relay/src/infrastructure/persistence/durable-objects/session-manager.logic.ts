@@ -1,5 +1,14 @@
-import type { ClientGrantRecord } from '@cicada/shared';
+import { ErrorCode, constantTimeStringEqual, type ClientGrantRecord } from '@cicada/shared';
 import { PUBLIC_CONTROL_ERROR_HEADER } from '../../../presentation/public-error-response';
+
+/** Internal DO ↔ Worker header signaling Room DO lacks hydrated grants and Worker must fall back to Registry DO. */
+export const REGISTRY_FALLBACK_HEADER = 'X-Cicada-Registry-Fallback';
+
+/** Internal DO ↔ Worker header signaling Registry confirmed a live Room DO ready for 1-hop direct routing. */
+export const ROOM_DIRECT_HEADER = 'X-Cicada-Room-Direct';
+
+/** Registry retains revoked/expired grants for 7 days to disambiguate 403 revoked/expired vs 401 invalid_token. */
+export const CLIENT_GRANT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type ControlCommandPayload = {
   deviceId: string;
@@ -8,6 +17,10 @@ export type ControlCommandPayload = {
   deadline?: number;
   params?: Record<string, unknown>;
 };
+
+export type GrantAuthorizationResult =
+  | { ok: true; grant: ClientGrantRecord }
+  | { ok: false; code: string; error: string; status: number };
 
 export function controlFailureStatus(code?: string): number {
   switch (code) {
@@ -86,13 +99,144 @@ export function normalizeClientGrant(
   };
 }
 
-export function extractCapabilityToken(request: Request): string | undefined {
-  const authorization = (
-    request.headers.get('Authorization') ??
-    request.headers.get('authorization') ??
-    ''
-  ).trim();
+export function extractControlBearerTokenFromHeader(
+  authorizationHeader: string | null | undefined
+): string | undefined {
+  const authorization = (authorizationHeader ?? '').trim();
   return authorization.match(/^bearer\s+(cicada_tk_[A-Za-z0-9_-]+)$/i)?.[1];
+}
+
+export function extractCapabilityToken(request: Request): string | undefined {
+  return extractControlBearerTokenFromHeader(
+    request.headers.get('Authorization') ?? request.headers.get('authorization')
+  );
+}
+
+export const extractControlBearerToken = extractCapabilityToken;
+
+export function pruneRetainedClientGrants(
+  grants: readonly ClientGrantRecord[],
+  now: number
+): ClientGrantRecord[] {
+  const retentionCutoff = now - CLIENT_GRANT_RETENTION_MS;
+  return grants.filter(
+    existing =>
+      (existing.revokedAt === undefined || existing.revokedAt >= retentionCutoff) &&
+      existing.expiresAt >= retentionCutoff
+  );
+}
+
+export function clientGrantsEqual(
+  a: ClientGrantRecord | undefined,
+  b: ClientGrantRecord | undefined
+): boolean {
+  if (!a || !b) {
+    return false;
+  }
+  if (
+    a.grantId !== b.grantId ||
+    a.deviceId !== b.deviceId ||
+    a.name !== b.name ||
+    a.tokenHash !== b.tokenHash ||
+    a.tokenPreview !== b.tokenPreview ||
+    a.expiresAt !== b.expiresAt ||
+    a.revokedAt !== b.revokedAt ||
+    a.createdAt !== b.createdAt ||
+    a.updatedAt !== b.updatedAt ||
+    a.allowedCommands.length !== b.allowedCommands.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.allowedCommands.length; i += 1) {
+    if (a.allowedCommands[i] !== b.allowedCommands[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function clientGrantListsEqual(
+  a: readonly ClientGrantRecord[] | null | undefined,
+  b: readonly ClientGrantRecord[] | null | undefined
+): boolean {
+  if (!a || !b) {
+    return false;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  if (a.length === 0) {
+    return true;
+  }
+  const byId = new Map<string, ClientGrantRecord>();
+  for (const item of a) {
+    byId.set(item.grantId, item);
+  }
+  if (byId.size !== b.length) {
+    return false;
+  }
+  for (const item of b) {
+    if (!clientGrantsEqual(byId.get(item.grantId), item)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function authorizeControlGrant(
+  grants: readonly ClientGrantRecord[] | undefined,
+  tokenHash: string,
+  command: string,
+  now: number
+): GrantAuthorizationResult {
+  const matchingGrants = (grants ?? []).filter(
+    candidate =>
+      candidate.tokenHash.length === tokenHash.length &&
+      constantTimeStringEqual(candidate.tokenHash, tokenHash)
+  );
+  // 同一个共享 token 续期或扩容权限时，7 天保留期内可能同时存在旧记录与新记录：
+  // 优先匹配「有效且允许本次命令」的授权，其次匹配「仍有效」的授权，最后才回退到最新一条已吊销/过期记录。
+  const activeMatchingGrants = matchingGrants.filter(
+    candidate => !candidate.revokedAt && now < candidate.expiresAt
+  );
+  const grant =
+    activeMatchingGrants.find(candidate => candidate.allowedCommands.includes(command)) ??
+    activeMatchingGrants[activeMatchingGrants.length - 1] ??
+    matchingGrants.slice().sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
+
+  if (!grant) {
+    return {
+      ok: false,
+      code: ErrorCode.INVALID_TOKEN,
+      error: 'Capability token is invalid.',
+      status: 401,
+    };
+  }
+  if (grant.revokedAt) {
+    return {
+      ok: false,
+      code: ErrorCode.GRANT_REVOKED,
+      error: 'Client grant has been revoked.',
+      status: 403,
+    };
+  }
+  if (now >= grant.expiresAt) {
+    return {
+      ok: false,
+      code: ErrorCode.GRANT_EXPIRED,
+      error: 'Client grant has expired.',
+      status: 403,
+    };
+  }
+  if (!grant.allowedCommands.includes(command)) {
+    return {
+      ok: false,
+      code: ErrorCode.COMMAND_NOT_ALLOWED,
+      error: 'Client grant does not allow this command.',
+      status: 403,
+    };
+  }
+  return { ok: true, grant };
 }
 
 export function parseControlCommandPayload(

@@ -3,12 +3,15 @@
  * Connects Streamable HTTP MCP JSON-RPC 2.0 requests to the Registry Durable Object.
  */
 
+import { ErrorCode, normalizeDeviceId } from '@cicada/shared';
 import type { MiddlewareContext } from '../../types';
 import { SESSION_CONSTANTS } from '../../config/constants';
 import {
   toDurableObjectRequest,
   toWorkerResponse,
 } from '../../infrastructure/cloudflare/worker-fetch-adapter';
+import { extractControlBearerTokenFromHeader } from '../../infrastructure/persistence/durable-objects/session-manager.logic';
+import { dispatchControlCommand } from './control.route';
 import {
   handleMcpJsonRpcRequest,
   type AuthorizedDeviceEntry,
@@ -32,6 +35,16 @@ function createRegistryMcpBridge(context: MiddlewareContext): McpDispatchBridge 
 
   return {
     async listAuthorizedDevices(authorizationHeader: string) {
+      const token = extractControlBearerTokenFromHeader(authorizationHeader);
+      if (!token) {
+        return {
+          ok: false,
+          status: 401,
+          code: ErrorCode.INVALID_TOKEN,
+          error: 'Capability token is missing or malformed.',
+        };
+      }
+
       const registry = getRegistry();
       if (!registry) {
         return {
@@ -48,7 +61,7 @@ function createRegistryMcpBridge(context: MiddlewareContext): McpDispatchBridge 
             new Request('http://registry/registry/mcp/authorized-devices', {
               method: 'POST',
               headers: {
-                Authorization: authorizationHeader,
+                Authorization: `Bearer ${token}`,
                 'X-Request-ID': requestId,
               },
             })
@@ -91,8 +104,22 @@ function createRegistryMcpBridge(context: MiddlewareContext): McpDispatchBridge 
     },
 
     async dispatchCommand(authorizationHeader, payload) {
-      const registry = getRegistry();
-      if (!registry) {
+      const token = extractControlBearerTokenFromHeader(authorizationHeader);
+      if (!token) {
+        return {
+          status: 401,
+          body: {
+            ok: false,
+            code: ErrorCode.INVALID_TOKEN,
+            error: 'Capability token is missing or malformed.',
+          },
+        };
+      }
+
+      if (
+        typeof env.CICADA_SESSIONS?.idFromName !== 'function' ||
+        typeof env.CICADA_SESSIONS?.get !== 'function'
+      ) {
         return {
           status: 503,
           body: {
@@ -104,23 +131,18 @@ function createRegistryMcpBridge(context: MiddlewareContext): McpDispatchBridge 
       }
 
       try {
-        const rawResponse = await registry.fetch(
-          toDurableObjectRequest(
-            new Request('http://registry/v1/control/command', {
-              method: 'POST',
-              headers: {
-                Authorization: authorizationHeader,
-                'Content-Type': 'application/json',
-                'X-Request-ID': requestId,
-              },
-              body: JSON.stringify({
-                ...payload,
-                client_id: 'mcp',
-              }),
-            })
-          )
-        );
-        const response = toWorkerResponse(rawResponse);
+        const deviceId = normalizeDeviceId(payload.device_id);
+        const response = await dispatchControlCommand({
+          namespace: env.CICADA_SESSIONS,
+          authorization: `Bearer ${token}`,
+          requestId,
+          deviceId,
+          bodyText: JSON.stringify({
+            ...payload,
+            device_id: deviceId,
+            client_id: 'mcp',
+          }),
+        });
         const body = (await response.json()) as Record<string, unknown>;
         return { status: response.status, body };
       } catch (error) {
