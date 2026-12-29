@@ -1,5 +1,5 @@
 import CicadaCore
-import CicadaIPC
+@preconcurrency import CicadaIPC
 import CicadaSystem
 import Darwin
 import Foundation
@@ -225,13 +225,15 @@ public final class CicadaDaemonRuntime {
             publicKeyFingerprint: fingerprint
         )
         let coordinator = LocalPairingCoordinator { pending in
-            _ = notifier.notifyQuick(
-                source: "pairing",
-                level: .warning,
-                title: "收到新配对请求",
-                message: "\(pending.clientName) 请求控制这台 Mac",
-                durationMs: 6000
-            )
+            DispatchQueue.global(qos: .utility).async {
+                _ = notifier.notifyQuick(
+                    source: "pairing",
+                    level: .warning,
+                    title: "收到新配对请求",
+                    message: "\(pending.clientName) 请求控制这台 Mac",
+                    durationMs: 6000
+                )
+            }
         }
         let server = LocalControlServer(
             metadata: metadata,
