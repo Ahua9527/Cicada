@@ -15,15 +15,19 @@ public final class MacOSCommandGateway {
     /// 按持有人隔离的独立电源防休眠租约集合（如 `"manual"` 与 `"sentry"`），避免离席守护解锁时误关用户的手动防合盖/常亮。
     private var activePowerHoldOwners: Set<String> = []
 
-    public convenience init() {
+    public convenience init(
+        sentinelSocketPath: String = RuntimePaths.sentinelSocketPath,
+        autoStartSentinel: Bool = true,
+        localPolicyStore: LocalPolicyStore = LocalPolicyStore()
+    ) {
         self.init(
             lockController: NativeLockController(),
             powerController: NativePowerController(),
             displayController: NativeDisplayController(),
             sleepHoldLeaseController: SleepHoldLeaseController(),
-            sentinelControlClient: UdsSentinelControlClient(autoStart: true),
-            passiveSentinelClient: UdsSentinelControlClient(autoStart: false),
-            localPolicyStore: LocalPolicyStore(),
+            sentinelControlClient: UdsSentinelControlClient(socketPath: sentinelSocketPath, autoStart: autoStartSentinel),
+            passiveSentinelClient: UdsSentinelControlClient(socketPath: sentinelSocketPath, autoStart: false),
+            localPolicyStore: localPolicyStore,
             workSessionManager: WorkSessionManager()
         )
     }
@@ -60,7 +64,10 @@ public final class MacOSCommandGateway {
         let commands = authorization.allowedCommands
         switch RemoteCommand(rawValue: command) {
         case .sleepDisplays:
-            return ["privacy_shield": String(commands.contains(RemoteCommand.privacyShieldEnable.rawValue))]
+            return [
+                "lock": String(commands.contains(RemoteCommand.lock.rawValue)),
+                "sentry_start": String(commands.contains(RemoteCommand.sentryStart.rawValue)),
+            ]
         case .workSessionStart:
             if boolParam(params, key: "privacy_shield") == true,
                !commands.contains(RemoteCommand.privacyShieldEnable.rawValue) { return nil }
@@ -85,7 +92,10 @@ public final class MacOSCommandGateway {
         case .ping:
             return CommandExecutionResult(success: true, message: "pong")
         case .sleepDisplays:
-            return sleepDisplays(protectOnWake: Self.boolParam(params, key: "privacy_shield") ?? true)
+            return sleepDisplays(
+                lockScreen: Self.boolParam(params, key: "lock") ?? true,
+                armSentry: Self.boolParam(params, key: "sentry_start") ?? true
+            )
         case .wake:
             return wakeDisplays()
         case .status:
@@ -131,20 +141,59 @@ public final class MacOSCommandGateway {
         return result
     }
 
-    private func sleepDisplays(protectOnWake: Bool) -> CommandExecutionResult {
-        let needsShield = protectOnWake && lockController.isScreenLocked != true
-        if needsShield {
-            // 先铺好幕帘再熄屏，避免唤醒的第一帧露出桌面。保留 Mac 当前材质。
-            let shield = executeSentinelAction(.privacyShieldEnable)
-            guard shield.success else {
-                return CommandExecutionResult(success: false, message: "未熄屏：\(shield.message)")
+    private func sleepDisplays(lockScreen shouldLock: Bool, armSentry shouldArmSentry: Bool) -> CommandExecutionResult {
+        var data: [String: String] = [:]
+        if shouldLock {
+            // 先确认进入系统锁屏并撤掉已有幕帘，避免唤醒后出现“先解系统锁、再解幕帘”的二次解锁。
+            let lockResult = lockScreen()
+            guard lockResult.success else {
+                return CommandExecutionResult(success: false, message: "未熄屏：\(lockResult.message)")
+            }
+            data["away_mode"] = "system_lock"
+            data["shield_active"] = "false"
+        }
+
+        var sentryArmed = false
+        var sentryError: String?
+        if shouldArmSentry {
+            let sentryResult = executeSentinelAction(.start)
+            if sentryResult.success {
+                sentryArmed = true
+                data["sentry_state"] = "running"
+            } else {
+                sentryError = sentryResult.message
+                data["sentry_state"] = "idle"
+                data["sentry_error"] = sentryResult.message
             }
         }
+
         switch displayController.sleepDisplays() {
         case .success:
-            return CommandExecutionResult(success: true, message: needsShield ? "屏幕已熄灭，唤醒后显示幕帘" : "屏幕已熄灭")
+            let message: String
+            if shouldLock && shouldArmSentry {
+                message = sentryArmed
+                    ? "已锁屏、开启离席守护并熄灭屏幕"
+                    : "已锁屏并熄灭屏幕（离席守护未开启：\(sentryError ?? "未知原因")）"
+            } else if shouldLock {
+                message = "已锁屏并熄灭屏幕"
+            } else if shouldArmSentry {
+                message = sentryArmed
+                    ? "已开启离席守护并熄灭屏幕"
+                    : "屏幕已熄灭（离席守护未开启：\(sentryError ?? "未知原因")）"
+            } else {
+                message = "屏幕已熄灭"
+            }
+            return CommandExecutionResult(
+                success: true,
+                message: message,
+                data: data.isEmpty ? nil : data
+            )
         case let .failure(error):
-            return CommandExecutionResult(success: false, message: error.message)
+            return CommandExecutionResult(
+                success: false,
+                message: error.message,
+                data: data.isEmpty ? nil : data
+            )
         }
     }
 

@@ -62,6 +62,7 @@ public final class RelayDaemonService: NSObject {
     private let notifier: any NotifierSending
     private let identityStore: RelayIdentityStore
     private let clientGrantStore: ClientGrantStore
+    private let statePath: String
     private let stateLock = NSLock()
     private let commandQueue = DispatchQueue(label: "com.cicada.relay.command-exec", qos: .userInitiated, attributes: .concurrent)
     private let networkMonitorQueue = DispatchQueue(label: "com.cicada.relay.network-monitor", qos: .utility)
@@ -97,13 +98,15 @@ public final class RelayDaemonService: NSObject {
         notifier: any NotifierSending,
         identityStore: RelayIdentityStore = RelayIdentityStore(),
         clientGrantStore: ClientGrantStore = ClientGrantStore(),
-        enrollmentCode: String? = ProcessInfo.processInfo.environment["CICADA_ENROLLMENT_CODE"]
+        enrollmentCode: String? = ProcessInfo.processInfo.environment["CICADA_ENROLLMENT_CODE"],
+        statePath: String = RuntimePaths.daemonStatePath
     ) {
         self.config = config
         self.commandGateway = commandGateway
         self.notifier = notifier
         self.identityStore = identityStore
         self.clientGrantStore = clientGrantStore
+        self.statePath = statePath
         let trimmed = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.pendingEnrollmentCode = (trimmed?.isEmpty == false) ? trimmed : nil
         super.init()
@@ -827,7 +830,7 @@ public final class RelayDaemonService: NSObject {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(snapshot)
-            try AtomicFileWriter.writePrivate(data, to: RuntimePaths.daemonStatePath)
+            try AtomicFileWriter.writePrivate(data, to: statePath)
         } catch {
             Logger.warn("RelayDaemon", "failed to persist runtime snapshot", data: ["error": error.localizedDescription])
         }

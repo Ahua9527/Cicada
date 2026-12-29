@@ -1591,7 +1591,7 @@ struct GalleryControlCenterView: View {
                             Text("控制守护服务")
                                 .font(CicadaTypography.bodyStrong)
                                 .foregroundStyle(inkPrimary)
-                            Text(appModel.localInstrument.isLocalDaemonReady ? "运行正常，可响应本机与手机控制" : "暂未运行")
+                            Text(appModel.localInstrument.isLocalDaemonReady ? "随主程序自动运行，可响应本机与手机控制" : "暂未运行")
                                 .font(CicadaTypography.caption)
                                 .foregroundStyle(inkSecondary)
                         }
@@ -1757,22 +1757,19 @@ struct GalleryControlCenterView: View {
             appModel.localInstrument.toastMessage = "已复制备用启动命令，可在终端执行"
             return
         }
-        appModel.localInstrument.toastMessage = "正在开启后台服务…"
+        appModel.localInstrument.toastMessage = "正在启动控制服务…"
         Task {
             let outcome = await Task.detached(priority: .userInitiated) {
                 installer()
             }.value
             switch outcome {
             case .enabled:
-                appModel.localInstrument.toastMessage = "后台服务已开启，正在同步状态…"
+                appModel.localInstrument.toastMessage = "控制服务已启动，正在同步状态…"
                 await appModel.localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
             case .requiresApproval:
                 appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-            case .failed:
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(daemonInstallCommand, forType: .string)
-                copiedDaemonCmd = true
-                appModel.localInstrument.toastMessage = "已复制备用启动命令，可在终端执行"
+            case let .failed(reason):
+                appModel.localInstrument.toastMessage = "控制服务启动失败：\(reason)"
             }
         }
     }

@@ -103,6 +103,12 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
     func start() -> SentinelCommandResult {
         AppModel.shared.alarm.delegate = self
         if let sentry, sentry.currentStatus != .idle {
+            if isMacLockedProvider() == true {
+                sawLockedDuringSession = true
+            }
+            if !AppModel.shared.privacyShield.isEngaged {
+                sentry.showOverlayIfNeeded()
+            }
             return result(ok: true, code: "already_running", message: "Sentry is already running")
         }
 
@@ -248,11 +254,14 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
         result(ok: true, code: nil, message: statusTitle)
     }
 
-    /// 仅由明确的锁屏操作触发。单纯熄屏期间登录窗口也可能临时接管会话。
+    /// 系统确认锁屏后撤掉已有幕帘，避免解锁系统后再次解锁幕帘，并确保锁屏守护与浮层就绪。
     func systemLockConfirmed() {
         guard isMacLockedProvider() == true else { return }
         let shield = AppModel.shared.privacyShield
         if shield.isEngaged { shield.disengage() }
+        if let sentry, sentry.currentStatus != .idle {
+            sawLockedDuringSession = true
+        }
         startFromWelcomeIfLocked()
         sentry?.showOverlayIfNeeded()
     }

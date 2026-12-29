@@ -68,31 +68,9 @@ for HELPER in "${HELPERS[@]}"; do
   chmod +x "$APP_PATH/Contents/Helpers/$HELPER"
 done
 
-echo "[dmg] embedding SMAppService plists..."
-mkdir -p "$APP_PATH/Contents/Library/LaunchAgents" "$APP_PATH/Contents/Library/LaunchDaemons"
-cat > "$APP_PATH/Contents/Library/LaunchAgents/com.cicada.agent.plist" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.cicada.agent</string>
-  <key>BundleProgram</key>
-  <string>Contents/Helpers/cicada-agent</string>
-  <key>AssociatedBundleIdentifiers</key>
-  <array>
-    <string>com.ahua.cicada</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>Crashed</key>
-    <true/>
-  </dict>
-</dict>
-</plist>
-EOF
+echo "[dmg] embedding SMAppService daemon plist (cicada-agent runs in-process inside Cicada.app)..."
+rm -f "$APP_PATH/Contents/Library/LaunchAgents/com.cicada.agent.plist"
+mkdir -p "$APP_PATH/Contents/Library/LaunchDaemons"
 cat > "$APP_PATH/Contents/Library/LaunchDaemons/com.cicada.sleephold.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

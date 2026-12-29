@@ -17,7 +17,6 @@ import AppKit
 import AVFoundation
 import CicadaCore
 import CicadaUI
-import Darwin
 import LaunchAtLogin
 import ServiceManagement
 import SwiftUI
@@ -118,126 +117,9 @@ enum MaintenanceHostInjections {
         "\"\(Bundle.main.bundlePath)/Contents/Helpers/cicada\" advanced daemon install"
     }
 
-    /// 优先通过 macOS 13+ 原生 `SMAppService.agent` 注册并拉起包内 `Contents/Helpers/cicada-agent`；
-    /// 注册前先卸载清理可能残留的旧版用户级 LaunchAgent plist，避免双 com.cicada.agent 抢锁死循环。
-    /// 若因旧版沙箱 App 在 macOS BTM 中残留 `[ sandboxed ]` 缓存或签名上下文导致 `SMAppService` 失败，
-    /// 自动回退为直接调用包内 `Contents/Helpers/cicada advanced daemon install` 安装并拉起用户级 LaunchAgent。
+    /// 在主程序内启动/恢复控制服务（免去 SMAppService.agent 在「登录项与扩展」的手动授权）。
     static func launchDaemonInstaller() -> DaemonServiceInstallOutcome {
-        requestApprovalIfNeeded(registerAgent(repair: true))
-    }
-
-    private static func registerAgent(repair: Bool) -> DaemonServiceInstallOutcome {
-        let service = SMAppService.agent(plistName: "com.cicada.agent.plist")
-        if repair || service.status == .notRegistered {
-            unloadLegacyDaemonLaunchAgentIfPresent()
-        }
-        let smOutcome = registerSMService(service, repair: repair)
-        switch smOutcome {
-        case .enabled, .requiresApproval:
-            return smOutcome
-        case let .failed(smReason):
-            return installDaemonViaBundledCLI(smReason: smReason)
-        }
-    }
-
-    private static func unloadLegacyDaemonLaunchAgentIfPresent() {
-        let plistPath = RuntimePaths.daemonPlistPath
-        guard FileManager.default.fileExists(atPath: plistPath) else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["unload", plistPath]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-        try? process.run()
-        process.waitUntilExit()
-        try? FileManager.default.removeItem(atPath: plistPath)
-    }
-
-    private static func installDaemonViaBundledCLI(smReason: String) -> DaemonServiceInstallOutcome {
-        let cliPath = "\(Bundle.main.bundlePath)/Contents/Helpers/cicada"
-        guard FileManager.default.isExecutableFile(atPath: cliPath) else {
-            return .failed(smReason)
-        }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: cliPath)
-        process.arguments = ["advanced", "daemon", "install"]
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-        do {
-            try process.run()
-            var outData = Data()
-            var errData = Data()
-            let group = DispatchGroup()
-            group.enter()
-            DispatchQueue.global(qos: .utility).async {
-                outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                group.leave()
-            }
-            group.enter()
-            DispatchQueue.global(qos: .utility).async {
-                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                group.leave()
-            }
-            process.waitUntilExit()
-            group.wait()
-            if process.terminationStatus == 0 {
-                return .enabled
-            }
-            let errText = String(data: errData, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let outText = String(data: outData, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let detail = errText.isEmpty ? outText : errText
-            if detail.isEmpty {
-                return .failed("\(smReason)（备用安装器退出码 \(process.terminationStatus)）")
-            }
-            return .failed(detail)
-        } catch {
-            return .failed("\(smReason)（\(error.localizedDescription)）")
-        }
-    }
-
-    /// 覆盖安装新版 Cicada.app 后，若后台仍在运行旧版 cicada-agent（早于当前包内 helper 或路径不匹配），
-    /// 自动平滑终止旧进程并重新拉起包内最新版，避免旧进程持续发出过期通知或连接不到新版 sleephold socket。
-    static func refreshStaleDaemonIfNeeded() {
-        let bundledAgentPath = "\(Bundle.main.bundlePath)/Contents/Helpers/cicada-agent"
-        guard FileManager.default.isExecutableFile(atPath: bundledAgentPath),
-              let bundledAttrs = try? FileManager.default.attributesOfItem(atPath: bundledAgentPath),
-              let bundledModDate = bundledAttrs[.modificationDate] as? Date
-        else { return }
-
-        let lockPath = RuntimePaths.daemonSocketPath + ".lock"
-        guard let pidText = try? String(contentsOfFile: lockPath, encoding: .utf8),
-              let pid = pid_t(pidText.trimmingCharacters(in: .whitespacesAndNewlines)),
-              pid > 1,
-              kill(pid, 0) == 0
-        else { return }
-
-        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-        let runningPath = pathLen > 0 ? String(cString: pathBuffer) : ""
-        guard runningPath.hasSuffix("/cicada-agent") || runningPath.contains("cicada-agent") else { return }
-
-        var bsdInfo = proc_bsdinfo()
-        let infoSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
-        let readBytes = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, infoSize)
-        var isStale = runningPath != bundledAgentPath
-        if readBytes == infoSize {
-            let procStart = Date(timeIntervalSince1970: Double(bsdInfo.pbi_start_tvsec))
-            if procStart.addingTimeInterval(2) < bundledModDate {
-                isStale = true
-            }
-        }
-        guard isStale else { return }
-
-        _ = kill(pid, SIGTERM)
-        for _ in 0 ..< 10 {
-            if kill(pid, 0) != 0 { break }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        _ = launchDaemonInstaller()
+        EmbeddedDaemonHost.shared.ensureRunning()
     }
 
     /// 通过 macOS 13+ 原生 `SMAppService.daemon` 注册包内 `Contents/Helpers/cicada-sleephold`，
@@ -307,14 +189,13 @@ enum MaintenanceHostInjections {
         guard needsAgent || needsSleepHold else { return true }
         guard !Task.isCancelled else { return false }
 
-        // 两个服务都缺失时先一起注册，只打开一次系统设置。
+        // 控制服务在主程序内直接启动，无需系统设置授权；仅笔记本合盖防休眠需注册 root LaunchDaemon。
         let outcome = await Task.detached(priority: .userInitiated) {
-            let agent = needsAgent ? registerAgent(repair: false) : .enabled
+            let agent = needsAgent ? EmbeddedDaemonHost.shared.ensureRunning() : .enabled
             if case .failed = agent { return agent }
             guard needsSleepHold else { return agent }
             let service = SMAppService.daemon(plistName: "com.cicada.sleephold.plist")
-            let sleep = registerSMService(service, repair: false)
-            return sleep == .enabled ? agent : sleep
+            return registerSMService(service, repair: false)
         }.value
         guard !Task.isCancelled else { return false }
         switch outcome {
@@ -322,16 +203,13 @@ enum MaintenanceHostInjections {
             instrument.toastMessage = "后台服务启动失败：\(reason)"
             return false
         case .requiresApproval:
-            instrument.toastMessage = "请允许 Cicada 在后台运行，授权后将自动开启保护"
-            let services = [
-                needsAgent ? SMAppService.agent(plistName: "com.cicada.agent.plist") : nil,
-                needsSleepHold ? SMAppService.daemon(plistName: "com.cicada.sleephold.plist") : nil,
-            ].compactMap { $0 }
+            instrument.toastMessage = "请允许合盖防休眠在后台运行，授权后将自动开启保护"
+            let service = SMAppService.daemon(plistName: "com.cicada.sleephold.plist")
             SMAppService.openSystemSettingsLoginItems()
             // 只在当前页面等待本次授权。未批准就切回 Cicada 时结束，不留待以后自动开启。
             let deadline = ContinuousClock.now + .seconds(90)
             var leftApp = false
-            while services.contains(where: { $0.status == .requiresApproval }) {
+            while service.status == .requiresApproval {
                 guard !Task.isCancelled else { return false }
                 if !NSApp.isActive { leftApp = true }
                 if (leftApp && NSApp.isActive) || ContinuousClock.now >= deadline {

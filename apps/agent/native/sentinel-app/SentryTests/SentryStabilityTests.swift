@@ -1,5 +1,6 @@
 import AppKit
 import CicadaCore
+import CicadaRelayClient
 import CicadaUI
 import Combine
 import Darwin
@@ -1110,6 +1111,133 @@ final class SentryStabilityTests: XCTestCase {
         // 卸载会清空应用偏好，但 macOS 可能保留后台许可。
         defaults.removePersistentDomain(forName: suiteName)
         XCTAssertTrue(OnboardingCompletionPolicy.shouldAutoPresent(defaults: defaults))
+    }
+
+    func testEmbeddedDaemonHostCleansLegacyOnceStartsInProcessAndStopsCleanly() {
+        let fakeRuntime = FakeEmbeddedDaemonRuntime(startOutcome: .started)
+        var cleanupCount = 0
+        let host = EmbeddedDaemonHost(
+            runtime: fakeRuntime,
+            cleanupLegacyAgent: { cleanupCount += 1 },
+            isExternalDaemonResponsive: { false }
+        )
+
+        XCTAssertEqual(host.ensureRunning(), .enabled)
+        XCTAssertEqual(cleanupCount, 1)
+        XCTAssertEqual(fakeRuntime.startCount, 1)
+
+        // 幂等：已在运行时不再重复清理或重启
+        XCTAssertEqual(host.ensureRunning(), .enabled)
+        XCTAssertEqual(cleanupCount, 1)
+        XCTAssertEqual(fakeRuntime.startCount, 1)
+
+        // 停止后不再允许迟到的启动任务重新拉起
+        host.stop()
+        XCTAssertEqual(fakeRuntime.stopCount, 1)
+        if case .failed = host.ensureRunning() {
+            // expected
+        } else {
+            XCTFail("expected ensureRunning after stop to fail")
+        }
+        XCTAssertEqual(fakeRuntime.startCount, 1)
+    }
+
+    func testEmbeddedDaemonHostReusesResponsiveExternalDaemonOrReportsConflict() {
+        let busyRuntime = FakeEmbeddedDaemonRuntime(startOutcome: .lockHeldByAnotherProcess)
+        let responsiveHost = EmbeddedDaemonHost(
+            runtime: busyRuntime,
+            cleanupLegacyAgent: {},
+            isExternalDaemonResponsive: { true }
+        )
+        XCTAssertEqual(responsiveHost.ensureRunning(), .enabled)
+
+        let stuckHost = EmbeddedDaemonHost(
+            runtime: FakeEmbeddedDaemonRuntime(startOutcome: .lockHeldByAnotherProcess),
+            cleanupLegacyAgent: {},
+            isExternalDaemonResponsive: { false }
+        )
+        if case .failed = stuckHost.ensureRunning() {
+            // expected
+        } else {
+            XCTFail("expected non-responsive lock conflict to fail")
+        }
+    }
+
+    @MainActor
+    func testSystemLockConfirmedDisengagesShieldShowsOverlayAndCompletesOnUnlock() {
+        let controller = SentinelController.shared
+        let viewModel = ViewModel.shared
+        let shield = AppModel.shared.privacyShield
+        let windowFactory = MockWindowFactory()
+        var isLocked = false
+
+        controller.resetForTesting()
+        shield.disengage()
+        defer {
+            shield.disengage()
+            controller.resetForTesting()
+        }
+        controller.configureForTesting(
+            isMacLocked: { isLocked },
+            makeSentry: {
+                Sentry(
+                    configuration: .init(),
+                    onAlarmingActivaty: { _ in },
+                    shouldStartRuntimeLoop: false,
+                    makeWindowController: { _ in windowFactory.makeWindowController() },
+                    readSystemVolume: { 0.5 },
+                    setSystemVolume: { _ in }
+                )
+            }
+        )
+
+        // 先开幕帘再启动守护（尚未锁屏）：此时浮层被幕帘隐藏。
+        shield.engage()
+        XCTAssertTrue(shield.isEngaged)
+        XCTAssertTrue(controller.start().ok)
+        XCTAssertEqual(windowFactory.createdWindowControllers.count, 0)
+
+        // 确认进入系统锁屏后：幕帘立即撤除，锁屏守护浮层立刻展示。
+        isLocked = true
+        controller.systemLockConfirmed()
+        XCTAssertFalse(shield.isEngaged)
+        XCTAssertEqual(windowFactory.createdWindowControllers.count, 1)
+
+        // 重复 start（例如 sleep_displays 的第二步）保持幂等且不重复创建浮层。
+        let repeatedStart = controller.start()
+        XCTAssertTrue(repeatedStart.ok)
+        XCTAssertEqual(repeatedStart.code, "already_running")
+        XCTAssertEqual(windowFactory.createdWindowControllers.count, 1)
+
+        // 用户解一次系统锁后，守护自动收尾且幕帘保持关闭（无需二次解锁）。
+        isLocked = false
+        controller.handleTimerTick()
+        XCTAssertEqual(viewModel.status, .completed)
+        XCTAssertFalse(shield.isEngaged)
+    }
+}
+
+private final class FakeEmbeddedDaemonRuntime: EmbeddedDaemonRuntimeControlling {
+    var isRunning = false
+    let startOutcome: CicadaDaemonStartOutcome
+    private(set) var startCount = 0
+    private(set) var stopCount = 0
+
+    init(startOutcome: CicadaDaemonStartOutcome) {
+        self.startOutcome = startOutcome
+    }
+
+    func start(enableFileLogging: Bool) -> CicadaDaemonStartOutcome {
+        startCount += 1
+        if startOutcome == .started || startOutcome == .alreadyRunning {
+            isRunning = true
+        }
+        return startOutcome
+    }
+
+    func stop() {
+        stopCount += 1
+        isRunning = false
     }
 }
 

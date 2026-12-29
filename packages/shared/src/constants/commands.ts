@@ -27,7 +27,7 @@ export const COMMAND_COUNT = AUTHORITATIVE_COMMANDS.length;
 export const COMMAND_DESCRIPTIONS: Readonly<Record<CommandType, string>> = {
   lock: '确认系统锁屏后解除幕帘',
   ping: '连接测试',
-  sleep_displays: '熄灭屏幕，唤醒后保留幕帘',
+  sleep_displays: '锁屏并开启离席守护后熄灭屏幕',
   status: '获取设备状态',
   sentry_start: '启动离席守护',
   sentry_stop: '停止离席守护',

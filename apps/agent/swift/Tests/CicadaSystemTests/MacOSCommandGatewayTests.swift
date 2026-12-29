@@ -88,6 +88,7 @@ private final class FakeSleepHoldLeaseController: SleepHoldLeasing {
 
 private final class FakeSentinelControlClient: SentinelControlClienting {
     private(set) var actions: [SentinelControlAction] = []
+    var failingActions: Set<SentinelControlAction> = []
     var response = SentinelControlResponse(
         ok: true,
         message: "Sentry started",
@@ -102,26 +103,97 @@ private final class FakeSentinelControlClient: SentinelControlClienting {
 
     func request(_ request: SentinelControlRequest) throws -> SentinelControlResponse {
         actions.append(request.action)
+        if failingActions.contains(request.action) {
+            return SentinelControlResponse(ok: false, code: "unavailable", message: "sentinel offline")
+        }
         return response
     }
 }
 
 final class MacOSCommandGatewayTests: XCTestCase {
-    func testSleepPreparesShieldAndOnlyConfirmedLockReplacesIt() {
+    func testSleepDisplaysLocksDismissesShieldArmsSentryAndSleepsDisplays() {
         let fixture = GatewayFixture()
-        XCTAssertTrue(fixture.gateway.execute(command: "sleep_displays").success)
-        XCTAssertEqual(fixture.sentinel.actions, [.privacyShieldEnable])
-        XCTAssertEqual(fixture.lock.callCount, 0)
+
+        let result = fixture.gateway.execute(command: "sleep_displays")
+
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(fixture.lock.callCount, 1)
+        XCTAssertEqual(fixture.sentinel.actions, [.systemLockConfirmed, .start])
+        XCTAssertEqual(fixture.display.sleepCallCount, 1)
+        XCTAssertEqual(result.data?["away_mode"], "system_lock")
+        XCTAssertEqual(result.data?["shield_active"], "false")
+        XCTAssertEqual(result.data?["sentry_state"], "running")
+
         XCTAssertTrue(fixture.gateway.execute(command: "wake").success)
         fixture.lock.result = .failure(.message("not locked"))
         XCTAssertFalse(fixture.gateway.execute(command: "lock").success)
-        XCTAssertEqual(fixture.sentinel.actions, [.privacyShieldEnable])
+        XCTAssertEqual(fixture.sentinel.actions, [.systemLockConfirmed, .start])
         fixture.lock.result = .success(())
         XCTAssertTrue(fixture.gateway.execute(command: "lock").success)
-        XCTAssertEqual(fixture.sentinel.actions, [.privacyShieldEnable, .systemLockConfirmed])
-        fixture.lock.isScreenLocked = true
-        XCTAssertTrue(fixture.gateway.execute(command: "sleep_displays").success)
-        XCTAssertEqual(fixture.sentinel.actions.last, .systemLockConfirmed)
+        XCTAssertEqual(fixture.sentinel.actions, [.systemLockConfirmed, .start, .systemLockConfirmed])
+    }
+
+    func testSleepDisplaysAbortsWhenLockFails() {
+        let fixture = GatewayFixture()
+        fixture.lock.result = .failure(.message("锁屏失败"))
+
+        let result = fixture.gateway.execute(command: "sleep_displays")
+
+        XCTAssertFalse(result.success)
+        XCTAssertTrue(result.message.contains("锁屏失败"))
+        XCTAssertEqual(fixture.lock.callCount, 1)
+        XCTAssertEqual(fixture.sentinel.actions, [])
+        XCTAssertEqual(fixture.display.sleepCallCount, 0)
+    }
+
+    func testSleepDisplaysStillSleepsDisplayWhenSentryStartFailsAfterLock() {
+        let fixture = GatewayFixture()
+        fixture.sentinel.failingActions = [.start]
+
+        let result = fixture.gateway.execute(command: "sleep_displays")
+
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(fixture.lock.callCount, 1)
+        XCTAssertEqual(fixture.sentinel.actions, [.systemLockConfirmed, .start])
+        XCTAssertEqual(fixture.display.sleepCallCount, 1)
+        XCTAssertEqual(result.data?["away_mode"], "system_lock")
+        XCTAssertEqual(result.data?["sentry_state"], "idle")
+        XCTAssertEqual(result.data?["sentry_error"], "sentinel offline")
+    }
+
+    func testSleepDisplaysRespectsAuthorizedParametersForRestrictedGrants() {
+        let restrictedAuth = ClientGrantAuthorization(
+            allowed: true,
+            code: nil,
+            error: nil,
+            allowedCommands: ["sleep_displays"]
+        )
+        let restrictedParams = MacOSCommandGateway.authorizedParameters(
+            command: "sleep_displays",
+            params: [:],
+            authorization: restrictedAuth
+        )
+        XCTAssertEqual(restrictedParams, ["lock": "false", "sentry_start": "false"])
+
+        let fixture = GatewayFixture()
+        let result = fixture.gateway.execute(command: "sleep_displays", params: restrictedParams ?? [:])
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(fixture.lock.callCount, 0)
+        XCTAssertEqual(fixture.sentinel.actions, [])
+        XCTAssertEqual(fixture.display.sleepCallCount, 1)
+
+        let fullAuth = ClientGrantAuthorization(
+            allowed: true,
+            code: nil,
+            error: nil,
+            allowedCommands: ControlScope.commands(for: ControlScope.iosDefaultScopes)
+        )
+        let fullParams = MacOSCommandGateway.authorizedParameters(
+            command: "sleep_displays",
+            params: [:],
+            authorization: fullAuth
+        )
+        XCTAssertEqual(fullParams, ["lock": "true", "sentry_start": "true"])
     }
 
     func testStatusTracksSessionUnlockIndependentlyOfSentry() {

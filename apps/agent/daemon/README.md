@@ -71,7 +71,7 @@ cicada advanced doctor --json
 | `ping` / `status` | 连通性探测与结构化本机快照（在线态、电量、防合盖、Privacy Shield、哨兵与工作会话租约）。 |
 | `lock` | 使用 CoreGraphics/Accessibility 触发系统锁屏；缺少辅助功能权限时失败关闭。 |
 | `wake` | 使用 IOKit 唤醒显示器。 |
-| `sleep_displays` | 调用 macOS 自带的 `/usr/bin/pmset displaysleepnow` 熄灭显示器，不修改电源设置。 |
+| `sleep_displays` | 确认系统锁屏（自动撤掉已有幕帘）并开启本次离席守护后，调用 macOS 自带的 `/usr/bin/pmset displaysleepnow` 熄灭显示器，不修改电源设置。 |
 | `work_session_start` / `work_session_stop` | 开启/结束带租约计时的离开工作会话（IOPM no-sleep assertion + 可选 SleepHold 合盖防睡眠 + 可选 Privacy Shield），到期自动释放并按本机策略锁屏。 |
 | `privacy_shield_enable` / `privacy_shield_disable` | 开启/关闭全屏透光白纱隐私幕帘（支持 3 套材质主题，连续 3 次解锁失败自动升级系统锁屏）。 |
 | `sentry_start` / `sentry_stop` / `sentry_status` / `sentry_unlock` | 哨兵布防、撤防（高风险）、查询状态、解除告警（高风险）。 |

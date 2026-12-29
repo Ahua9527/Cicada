@@ -32,7 +32,7 @@ let package = Package(
         .target(name: "CicadaRelayClient", dependencies: ["CicadaCore", "CicadaIPC", "CicadaSystem"]),
         .target(
             name: "CicadaUI",
-            dependencies: ["CicadaCore", "CicadaIPC", "CicadaSleepHoldCore", "CicadaSystem"],
+            dependencies: ["CicadaCore", "CicadaIPC", "CicadaSleepHoldCore", "CicadaSystem", "CicadaRelayClient"],
             resources: [.process("Resources")]
         ),
         .target(
@@ -74,7 +74,7 @@ let package = Package(
             name: "CicadaCLITests",
             dependencies: ["CicadaCLI", "CicadaCore", "CicadaIPC", "CicadaSystem", "CicadaSleepHoldCore"]
         ),
-        .testTarget(name: "CicadaRelayClientTests", dependencies: ["CicadaRelayClient", "CicadaCore"]),
+        .testTarget(name: "CicadaRelayClientTests", dependencies: ["CicadaRelayClient", "CicadaCore", "CicadaIPC"]),
         .testTarget(
             name: "CicadaUITests",
             dependencies: ["CicadaUI", "CicadaCore", "CicadaIPC", "CicadaSleepHoldCore"]
