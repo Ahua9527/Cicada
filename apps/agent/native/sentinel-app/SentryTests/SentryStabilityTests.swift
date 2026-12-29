@@ -1218,6 +1218,497 @@ final class SentryStabilityTests: XCTestCase {
         XCTAssertFalse(shield.isEngaged)
     }
 
+    // MARK: - PR-7 Performance & Hardening Regression Tests
+
+    func testStartupLaunchPolicySkipsSandboxProbeWhenNotRequired() {
+        var probeCount = 0
+        func probe() -> Bool {
+            probeCount += 1
+            return false
+        }
+
+        let decision = StartupLaunchPolicy.evaluate(
+            isRunningTests: false,
+            isDebugBuild: false,
+            isSandboxEnabled: probe(),
+            allowsLocalUnsignedLaunch: false,
+            requiresSandbox: false
+        )
+
+        XCTAssertEqual(decision, .allow)
+        XCTAssertEqual(probeCount, 0)
+
+        let testDecision = StartupLaunchPolicy.evaluate(
+            isRunningTests: true,
+            isDebugBuild: false,
+            isSandboxEnabled: probe(),
+            allowsLocalUnsignedLaunch: false,
+            requiresSandbox: true
+        )
+        XCTAssertEqual(testDecision, .allow)
+        XCTAssertEqual(probeCount, 0)
+    }
+
+    @MainActor
+    func testAppDelegateRunStartupChecksAsyncRunsOffMainThreadAndPublishes() async {
+        let tracker = ThreadRecordingStartupCheckProvider(
+            storedSnapshot: StartupCheckSnapshot(
+                clamshellClosed: false,
+                screenLocked: false,
+                wifiConnected: true,
+                powerConnected: true,
+                batteryLevel: 90,
+                hasDefaultSpeaker: false,
+                systemVolume: nil
+            )
+        )
+        let appDelegate = AppDelegate(startupCheckProvider: tracker)
+
+        await appDelegate.runStartupChecksAsync()
+
+        XCTAssertEqual(tracker.ranOnMainThread, false)
+        XCTAssertEqual(appDelegate.startupDiagnostics.map(\.id), ["default-speaker"])
+    }
+
+    func testEmbeddedDaemonHostMigrationMarkerSkipsRepeatedSMAppServiceChecks() throws {
+        let suiteName = "com.cicada.migration-tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = try temporaryTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let missingPlistPath = dir.appendingPathComponent("com.cicada.agent.plist").path
+        let socketPath = dir.appendingPathComponent("daemon.sock").path
+
+        var smQueryCount = 0
+        EmbeddedDaemonHost.cleanupLegacyStandaloneAgent(
+            daemonSocketPath: socketPath,
+            defaults: defaults,
+            legacyPlistPath: missingPlistPath,
+            unregisterLegacySMService: {
+                smQueryCount += 1
+                return true
+            }
+        )
+        XCTAssertEqual(smQueryCount, 1)
+        XCTAssertTrue(defaults.bool(forKey: EmbeddedDaemonHost.legacyMigrationDefaultsKey))
+
+        // 迁移完成后冷启动不再查询 SMAppService.status。
+        EmbeddedDaemonHost.cleanupLegacyStandaloneAgent(
+            daemonSocketPath: socketPath,
+            defaults: defaults,
+            legacyPlistPath: missingPlistPath,
+            unregisterLegacySMService: {
+                smQueryCount += 1
+                return true
+            }
+        )
+        XCTAssertEqual(smQueryCount, 1)
+
+        // 若磁盘再次出现旧版 plist，仍会触发清理并移除文件。
+        FileManager.default.createFile(atPath: missingPlistPath, contents: Data("{}".utf8))
+        EmbeddedDaemonHost.cleanupLegacyStandaloneAgent(
+            daemonSocketPath: socketPath,
+            defaults: defaults,
+            legacyPlistPath: missingPlistPath,
+            unregisterLegacySMService: {
+                smQueryCount += 1
+                return true
+            }
+        )
+        XCTAssertEqual(smQueryCount, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missingPlistPath))
+    }
+
+    func testOnboardingQRCodeCacheMemoizesAndUpdatesOnPayloadChange() throws {
+        OnboardingQRCodeCache.resetForTesting()
+        defer { OnboardingQRCodeCache.resetForTesting() }
+
+        let payloadA = "cicada://pair?code=111111"
+        let payloadB = "cicada://pair?code=222222"
+
+        let imgA1 = try XCTUnwrap(OnboardingQRCodeCache.image(for: payloadA))
+        let imgA2 = try XCTUnwrap(OnboardingQRCodeCache.image(for: payloadA))
+        XCTAssertTrue(imgA1 === imgA2, "Identical payload must return cached NSImage instance")
+
+        let imgB = try XCTUnwrap(OnboardingQRCodeCache.image(for: payloadB))
+        XCTAssertFalse(imgA1 === imgB, "Changed payload must regenerate QR image")
+    }
+
+    func testDeviceCheckPowerAndBatterySnapshotMatchesIndividualQueries() {
+        let snapshot = DeviceCheck.powerAndBatterySnapshot()
+        XCTAssertEqual(snapshot.isConnectedToPower, DeviceCheck.isConnectedToPower())
+        if let level = snapshot.batteryLevel {
+            XCTAssertGreaterThanOrEqual(level, 0)
+            XCTAssertLessThanOrEqual(level, 100)
+        }
+    }
+
+    func testAlarmEngineSpeakerCacheInvalidationAndLeakFreeUID() {
+        AlarmEngine.resetCacheForTesting()
+        defer { AlarmEngine.resetCacheForTesting() }
+
+        let dev1 = AlarmEngine.defaultSpeakerDevice()
+        _ = AlarmEngine.hasBuiltInSpeaker()
+        _ = AlarmEngine.readSystemVolume()
+        _ = AlarmEngine.readSystemMuted()
+        let dev2 = AlarmEngine.defaultSpeakerDevice()
+
+        XCTAssertEqual(dev1, dev2)
+        XCTAssertEqual(AlarmEngine.speakerEnumerationCountForTesting, 1)
+
+        AlarmEngine.invalidateSpeakerCache()
+        let dev3 = AlarmEngine.defaultSpeakerDevice()
+        XCTAssertEqual(dev3, dev1)
+        XCTAssertEqual(AlarmEngine.speakerEnumerationCountForTesting, 2)
+
+        for _ in 0 ..< 50 {
+            _ = AlarmEngine.builtInSpeakerUID()
+        }
+        XCTAssertEqual(AlarmEngine.speakerEnumerationCountForTesting, 2)
+    }
+
+    func testAppLanguagePrivateBundleCacheAndSwitchInvalidation() throws {
+        let suiteName = "com.cicada.lang-cache-tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let appBundle = Bundle(for: AppDelegate.self)
+        let resolver = LanguageBundleResolver()
+
+        resolver.setLanguage("zh-Hans", defaults: defaults)
+        let zh1 = try XCTUnwrap(resolver.resolvedBundle(for: appBundle, defaults: defaults))
+        let zh2 = try XCTUnwrap(resolver.resolvedBundle(for: appBundle, defaults: defaults))
+        XCTAssertTrue(zh1 === zh2)
+        XCTAssertEqual(resolver.resolveCountForTesting, 1)
+        XCTAssertEqual(
+            zh1.localizedString(forKey: "Cicada Control Center", value: nil, table: nil),
+            "Cicada 控制中心"
+        )
+
+        resolver.setLanguage("en", defaults: defaults)
+        let en1 = try XCTUnwrap(resolver.resolvedBundle(for: appBundle, defaults: defaults))
+        let en2 = try XCTUnwrap(resolver.resolvedBundle(for: appBundle, defaults: defaults))
+        XCTAssertTrue(en1 === en2)
+        XCTAssertEqual(resolver.resolveCountForTesting, 2)
+        XCTAssertEqual(
+            en1.localizedString(forKey: "Cicada Control Center", value: nil, table: nil),
+            "Cicada Control Center"
+        )
+
+        resolver.setLanguage(nil, defaults: defaults)
+        XCTAssertNil(resolver.resolvedBundle(for: appBundle, defaults: defaults))
+        XCTAssertEqual(resolver.resolveCountForTesting, 3)
+    }
+
+    func testSingleInstanceKqueueExitWaitHandlesLiveExitedAndTimeout() throws {
+        // 1. Live short-lived child exits promptly via kqueue NOTE_EXIT (well below 50ms sleep overhead)
+        let shortChild = Process()
+        shortChild.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        shortChild.arguments = ["0.02"]
+        try shortChild.run()
+        let shortPID = shortChild.processIdentifier
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        kill(shortPID, SIGTERM)
+        let exited = SingleInstanceLaunchCoordinator.waitForTermination(of: [shortPID], timeout: 1.0)
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+        shortChild.waitUntilExit()
+        XCTAssertTrue(exited)
+        XCTAssertLessThan(elapsedMs, 40.0, "kqueue NOTE_EXIT should wake well under legacy 50ms polling")
+
+        // 2. Already-exited PID (ESRCH) returns immediately
+        XCTAssertTrue(SingleInstanceLaunchCoordinator.waitForTermination(of: [shortPID], timeout: 0.5))
+
+        // 3. Running process that does not exit within timeout returns false
+        let longChild = Process()
+        longChild.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        longChild.arguments = ["5"]
+        try longChild.run()
+        defer {
+            if longChild.isRunning { longChild.terminate() }
+            longChild.waitUntilExit()
+        }
+        let timedOutResult = SingleInstanceLaunchCoordinator.waitForTermination(
+            of: [longChild.processIdentifier],
+            timeout: 0.08
+        )
+        XCTAssertFalse(timedOutResult)
+    }
+
+    func testSentinelNotifierServerHoLResilienceTimeoutAndSplitWriteFraming() async throws {
+        let socketPath = "/tmp/cicada-nt-\(UUID().uuidString.prefix(8)).sock"
+        let renderer = await MainActor.run { RecordingNotificationRenderer() }
+        let server = SentinelNotifierServer(
+            socketPath: socketPath,
+            ioTimeout: 0.25,
+            maxConcurrentClients: 8,
+            handlerProvider: { SentinelNotifierRequestHandler(renderer: renderer) }
+        )
+        server.start()
+        defer { server.stop() }
+        try await Task.sleep(for: .milliseconds(30))
+
+        let validPayload = Data(
+            #"{"version":1,"style":"dynamic_island","level":"info","title":"Split OK","message":"Chunked"}"#.utf8
+        ) + Data([0x0A])
+
+        // 1. Split-write framing across 3 delayed chunks
+        let splitReply = await Task.detached {
+            Self.sendUDS(socketPath: socketPath, chunks: [
+                validPayload.prefix(20),
+                validPayload.dropFirst(20).prefix(25),
+                validPayload.dropFirst(45),
+            ], chunkDelaySeconds: 0.01)
+        }.value
+        XCTAssertTrue(splitReply.contains("\"ok\":true"), "Split JSON write must succeed: \(splitReply)")
+
+        // 2. Head-of-Line resilience: 1 stalled client holds 450ms while 10 normal requests complete immediately
+        let holResult = await Task.detached { () -> (okCount: Int, wallMs: Double) in
+            let stallGroup = DispatchGroup()
+            let queue = DispatchQueue(label: "test.notifier.hol", attributes: .concurrent)
+            stallGroup.enter()
+            queue.async {
+                defer { stallGroup.leave() }
+                let fd = Self.connectUDS(socketPath: socketPath)
+                guard fd >= 0 else { return }
+                defer { close(fd) }
+                Thread.sleep(forTimeInterval: 0.45)
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+
+            let start = DispatchTime.now().uptimeNanoseconds
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var okCount = 0
+            for _ in 0 ..< 10 {
+                group.enter()
+                queue.async {
+                    let reply = Self.sendUDS(socketPath: socketPath, chunks: [validPayload], chunkDelaySeconds: 0)
+                    if reply.contains("\"ok\":true") {
+                        lock.lock(); okCount += 1; lock.unlock()
+                    }
+                    group.leave()
+                }
+            }
+            group.wait()
+            let wallMs = Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000.0
+            stallGroup.wait()
+            return (okCount, wallMs)
+        }.value
+        XCTAssertEqual(holResult.okCount, 10)
+        XCTAssertLessThan(holResult.wallMs, 200.0, "Normal notifications must not stall behind a slow client")
+
+        // 3. Non-sending client times out cleanly on server SO_RCVTIMEO (no infinite hang)
+        let timeoutElapsedMs = await Task.detached { () -> Double in
+            let fd = Self.connectUDS(socketPath: socketPath)
+            guard fd >= 0 else { return -1 }
+            defer { close(fd) }
+            let start = DispatchTime.now().uptimeNanoseconds
+            var buf = [UInt8](repeating: 0, count: 64)
+            _ = recv(fd, &buf, buf.count, 0)
+            return Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000.0
+        }.value
+        XCTAssertGreaterThanOrEqual(timeoutElapsedMs, 150.0)
+        XCTAssertLessThan(timeoutElapsedMs, 1000.0)
+
+        try await Task.sleep(for: .milliseconds(30))
+        let renderedCount = await MainActor.run { renderer.rendered.count }
+        XCTAssertEqual(renderedCount, 11)
+    }
+
+    func testSentinelIPCServerConcurrentBurstAndSplitWriteFraming() async throws {
+        let socketPath = "/tmp/cicada-ip-\(UUID().uuidString.prefix(8)).sock"
+        let server = SentinelIPCServer(
+            socketPath: socketPath,
+            ioTimeout: 1.0,
+            dispatchTimeout: 2.0,
+            actionHandler: { request in
+                SentinelCommandResult(ok: true, code: nil, message: request.action.rawValue, status: nil)
+            }
+        )
+        server.start()
+        defer { server.stop() }
+        try await Task.sleep(for: .milliseconds(30))
+
+        // 1. Split-write JSON framing
+        let payload = Data(#"{"action":"sentry_status"}"#.utf8) + Data([0x0A])
+        let splitReply = await Task.detached {
+            Self.sendUDS(socketPath: socketPath, chunks: [
+                payload.prefix(11),
+                payload.dropFirst(11),
+            ], chunkDelaySeconds: 0.01)
+        }.value
+        XCTAssertTrue(splitReply.contains("\"ok\":true"), "IPC split write must succeed: \(splitReply)")
+        XCTAssertTrue(splitReply.contains("sentry_status"))
+
+        // 2. 60 concurrent clients while @MainActor is busy 100ms (non-blocking continuation, zero thread explosion)
+        let burstResult = await Task.detached { () -> (okCount: Int, threadDelta: Int) in
+            let baselineThreads = Self.currentMachThreadCount()
+            DispatchQueue.main.async {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+
+            var fds: [Int32] = []
+            fds.reserveCapacity(60)
+            for _ in 0 ..< 60 {
+                let fd = Self.connectUDS(socketPath: socketPath)
+                if fd >= 0 {
+                    _ = payload.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, payload.count, 0) }
+                    fds.append(fd)
+                }
+            }
+
+            var peakThreads = baselineThreads
+            for _ in 0 ..< 10 {
+                Thread.sleep(forTimeInterval: 0.01)
+                peakThreads = max(peakThreads, Self.currentMachThreadCount())
+            }
+
+            var okCount = 0
+            for fd in fds {
+                var buf = [UInt8](repeating: 0, count: 512)
+                let n = recv(fd, &buf, buf.count, 0)
+                if n > 0, String(decoding: buf.prefix(Int(n)), as: UTF8.self).contains("\"ok\":true") {
+                    okCount += 1
+                }
+                close(fd)
+            }
+            return (okCount, max(0, peakThreads - baselineThreads))
+        }.value
+
+        XCTAssertEqual(burstResult.okCount, 60)
+        XCTAssertLessThan(burstResult.threadDelta, 12, "Non-blocking IPC server must not spawn per-client threads")
+    }
+
+    @MainActor
+    func testViewModelIdleTimerIsZeroHzUntilActive() {
+        let vm = ViewModel()
+        vm.status = .welcome
+        vm.setExternalActivityActive(false)
+        vm.setTimerCallback {}
+
+        XCTAssertFalse(vm.isActiveTimerRunning)
+
+        vm.status = .running
+        XCTAssertTrue(vm.isActiveTimerRunning)
+
+        vm.status = .welcome
+        XCTAssertFalse(vm.isActiveTimerRunning)
+
+        vm.setExternalActivityActive(true)
+        XCTAssertTrue(vm.isActiveTimerRunning)
+
+        vm.setExternalActivityActive(false)
+        XCTAssertFalse(vm.isActiveTimerRunning)
+    }
+
+    func testSentryMonitorRuntimeThrottlesHeartbeatAndSkipsDisabledTriggers() async {
+        let desktopSnapshot = SentryDeviceSnapshot.current(
+            for: SentryConfiguration(
+                sentryTriggersLidEnabled: true,
+                sentryTriggersInternetEnabled: false,
+                sentryTriggersPowerEnabled: false
+            ),
+            isDesktop: true
+        )
+        XCTAssertNil(desktopSnapshot.lidClosed)
+        XCTAssertTrue(desktopSnapshot.networkConnected)
+        XCTAssertTrue(desktopSnapshot.powerConnected)
+
+        let counter = HeartbeatCounter()
+        let runtime = SentryMonitorRuntime(
+            configuration: .init(
+                sentryTriggersLidEnabled: false,
+                sentryTriggersInternetEnabled: false,
+                sentryTriggersPowerEnabled: false
+            ),
+            deviceSnapshotProvider: {
+                .init(lidClosed: nil, networkConnected: true, powerConnected: true)
+            },
+            onHeartbeatWithNextDelay: {
+                await counter.increment()
+                return 10.0
+            },
+            onAlarm: { _ in },
+            sleep: {}
+        )
+
+        await runtime.start(loop: false)
+        await runtime.tick()
+        await runtime.tick()
+        await runtime.tick()
+
+        let calls = await counter.value()
+        XCTAssertEqual(calls, 1, "Subsequent ticks within heartbeat interval must not hop to @MainActor")
+        await runtime.stop()
+    }
+
+    private static func connectUDS(socketPath: String) -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return -1 }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.initializeMemory(as: CChar.self, repeating: 0)
+            _ = socketPath.withCString { src in
+                strncpy(buf.baseAddress?.assumingMemoryBound(to: CChar.self), src, maxLen - 1)
+            }
+        }
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
+        if !connected {
+            close(fd)
+            return -1
+        }
+        return fd
+    }
+
+    private static func sendUDS(
+        socketPath: String,
+        chunks: [Data],
+        chunkDelaySeconds: TimeInterval
+    ) -> String {
+        let fd = connectUDS(socketPath: socketPath)
+        guard fd >= 0 else { return "" }
+        defer { close(fd) }
+
+        for (index, chunk) in chunks.enumerated() {
+            if index > 0 && chunkDelaySeconds > 0 {
+                Thread.sleep(forTimeInterval: chunkDelaySeconds)
+            }
+            _ = chunk.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, chunk.count, 0) }
+        }
+
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        let n = recv(fd, &buffer, buffer.count, 0)
+        guard n > 0 else { return "" }
+        return String(decoding: buffer.prefix(Int(n)), as: UTF8.self)
+    }
+
+    private static func currentMachThreadCount() -> Int {
+        var list: thread_act_array_t?
+        var count: mach_msg_type_number_t = 0
+        let kr = task_threads(mach_task_self_, &list, &count)
+        guard kr == KERN_SUCCESS, let list else { return 0 }
+        let n = Int(count)
+        vm_deallocate(
+            mach_task_self_,
+            vm_address_t(bitPattern: list),
+            vm_size_t(n * MemoryLayout<thread_t>.stride)
+        )
+        return n
+    }
+
     @MainActor
     func testShieldWeatherRefreshDelayEnforcesFloorAndBackoff() {
         let now = Date(timeIntervalSinceReferenceDate: 1_000_000)
@@ -1366,6 +1857,41 @@ final class SentryStabilityTests: XCTestCase {
         NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
         try? await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertFalse(coordinator.hasWindowController, "Screen parameter changes must not eagerly create a notch window")
+    }
+}
+
+private final class ThreadRecordingStartupCheckProvider: StartupCheckProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private let storedSnapshot: StartupCheckSnapshot
+    private var _ranOnMainThread: Bool?
+
+    var ranOnMainThread: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _ranOnMainThread
+    }
+
+    init(storedSnapshot: StartupCheckSnapshot) {
+        self.storedSnapshot = storedSnapshot
+    }
+
+    func snapshot() -> StartupCheckSnapshot {
+        lock.lock()
+        _ranOnMainThread = Thread.isMainThread
+        lock.unlock()
+        return storedSnapshot
+    }
+}
+
+private actor HeartbeatCounter {
+    private var count = 0
+
+    func increment() {
+        count += 1
+    }
+
+    func value() -> Int {
+        count
     }
 }
 
