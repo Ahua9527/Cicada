@@ -47,6 +47,7 @@ final class PrivacyShieldWindowController: NSObject {
         model.onEngageChanged = { [weak self, weak model] engaged in
             guard let self, let model else { return }
             if engaged {
+                self.releaseTouchIDFocus()
                 if model.environment.scene == .clock || model.environment.scene == .live {
                     self.weatherController?.beginIfAlreadyAuthorized()
                 }
@@ -55,6 +56,9 @@ final class PrivacyShieldWindowController: NSObject {
             } else {
                 self.dismissAllScreens()
             }
+        }
+        model.onRequestTouchIDFocus = { [weak self] in
+            self?.focusForTouchID()
         }
         model.onAuthenticateUnlockOutcome = { [weak self] in
             await self?.authenticateOwnerOutcome() ?? .failed(nil)
@@ -248,6 +252,23 @@ final class PrivacyShieldWindowController: NSObject {
         takeLocalFocus(.localOnly(reason))
     }
 
+    // 有输入过滤权限时幕帘仍需穿透远程点击。只让主屏临时成为键盘焦点，
+    // 使系统内嵌指纹控件可见，不切走输入过滤器，也不禁止切换应用。
+    private func focusForTouchID() {
+        guard boundModel?.inputMode == .remote, let primaryWindow,
+              LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else { return }
+        primaryWindow.acceptsTouchIDFocus = true
+        inputFilter.onFirstRemoteInput = { [weak self] in self?.releaseTouchIDFocus() }
+        activatePrimaryWindow()
+    }
+
+    private func releaseTouchIDFocus() {
+        guard let primaryWindow, primaryWindow.acceptsTouchIDFocus else { return }
+        primaryWindow.acceptsTouchIDFocus = false
+        inputFilter.onFirstRemoteInput = nil
+        restorePresentation()
+    }
+
     private func takeLocalFocus(_ mode: PrivacyShieldInputMode) {
         if mode.allowsLocalControls && !PrivacyShieldInputFilter.isAuthorized {
             boundModel?.onOpenControlSettings = { PrivacyShieldInputFilter.openPermissionSettings() }
@@ -257,11 +278,6 @@ final class PrivacyShieldWindowController: NSObject {
         boundModel?.inputMode = mode
         resetLocalPointer()
         windows.values.forEach { $0.applyInputMode(mode) }
-        if !NSApp.isActive {
-            previousApp = NSWorkspace.shared.frontmostApplication
-        } else if let keyWindow = NSApp.keyWindow, !(keyWindow is PrivacyShieldOverlayWindow) {
-            previousKeyWindow = keyWindow
-        }
         // 菜单栏常驻模式默认使用 .accessory；临时切为 .regular 才能让 presentationOptions 生效并拦截 Cmd+Tab/Dock。
         if savedActivationPolicy == nil {
             let currentPolicy = NSApp.activationPolicy()
@@ -274,9 +290,18 @@ final class PrivacyShieldWindowController: NSObject {
             savedPresentationOptions = NSApp.presentationOptions
             NSApp.presentationOptions = [.hideDock, .hideMenuBar, .disableHideApplication, .disableProcessSwitching]
         }
+        activatePrimaryWindow()
+        inputFilter.stop()
+    }
+
+    private func activatePrimaryWindow() {
+        if !NSApp.isActive {
+            previousApp = NSWorkspace.shared.frontmostApplication
+        } else if let keyWindow = NSApp.keyWindow, !(keyWindow is PrivacyShieldOverlayWindow) {
+            previousKeyWindow = keyWindow
+        }
         NSApp.activate(ignoringOtherApps: true)
         primaryWindow?.makeKeyAndOrderFront(nil)
-        inputFilter.stop()
     }
 
     private func restorePresentation() {
@@ -378,7 +403,8 @@ final class PrivacyShieldOverlayWindow: NSPanel {
 
     private(set) var isPrimary = false
     let pointer = PassthroughSubject<ShieldPointerEvent, Never>()
-    override var canBecomeKey: Bool { !ignoresMouseEvents }
+    var acceptsTouchIDFocus = false
+    override var canBecomeKey: Bool { !ignoresMouseEvents || (isPrimary && acceptsTouchIDFocus) }
 
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -421,6 +447,7 @@ final class PrivacyShieldOverlayWindow: NSPanel {
 
     func applyInputMode(_ mode: PrivacyShieldInputMode, filterActive: Bool = false) {
         let remote = mode == .remote && filterActive
+        if !remote { acceptsTouchIDFocus = false }
         let interactive = mode == .localInteractive || remote
         // 本机的透视区域仍保留一层极淡的底色，避免窗口服务器将点击送给桌面。
         backgroundColor = interactive ? Self.backdrop.withAlphaComponent(0.04) : Self.backdrop

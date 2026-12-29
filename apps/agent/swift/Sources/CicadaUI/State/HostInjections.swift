@@ -130,6 +130,10 @@ private struct LaunchSleepHoldInstallerKey: EnvironmentKey {
     static let defaultValue: (() -> DaemonServiceInstallOutcome)? = nil
 }
 
+private struct SetSleepGuardKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (AppModel, Bool) async -> Void)? = nil
+}
+
 private struct OpenSetupGuideKey: EnvironmentKey {
     /// 宿主注入的统一安装与权限引导弹窗入口（由 jaywcjlove/PermissionFlow 驱动）。
     static let defaultValue: (() -> Void)? = nil
@@ -159,6 +163,12 @@ extension EnvironmentValues {
     public var launchSleepHoldInstaller: (() -> DaemonServiceInstallOutcome)? {
         get { self[LaunchSleepHoldInstallerKey.self] }
         set { self[LaunchSleepHoldInstallerKey.self] = newValue }
+    }
+
+    /// 点击保护开关后，由宿主按需注册服务并在用户批准后继续这次请求。
+    public var setSleepGuard: (@MainActor (AppModel, Bool) async -> Void)? {
+        get { self[SetSleepGuardKey.self] }
+        set { self[SetSleepGuardKey.self] = newValue }
     }
 
     /// 打开统一「服务安装与权限引导中心」（PermissionFlow）。

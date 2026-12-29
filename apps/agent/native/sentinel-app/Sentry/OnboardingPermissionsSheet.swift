@@ -93,7 +93,7 @@ struct OnboardingPermissionsSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.launchDaemonInstaller) private var launchDaemonInstaller
-    @Environment(\.launchSleepHoldInstaller) private var launchSleepHoldInstaller
+    @Environment(\.setSleepGuard) private var setSleepGuard
     @Environment(\.daemonInstallCommand) private var daemonInstallCommand
     @Environment(\.copyTextToPasteboard) private var copyTextToPasteboard
 
@@ -107,7 +107,7 @@ struct OnboardingPermissionsSheet: View {
     @State private var isDaemonPortReachable = false
     @State private var isSleepHoldSocketReady = false
     @State private var isInstallingAgent = false
-    @State private var isInstallingSleepHold = false
+    @State private var sleepGuardRequest: Bool?
     @State private var actionFeedback: String?
     @State private var copiedPairCode = false
     @State private var copiedFallbackCmd = false
@@ -197,7 +197,7 @@ struct OnboardingPermissionsSheet: View {
             locationPermission.onAuthorized = { [weak appModel] in
                 appModel?.privacyShield.onRequestWeather?()
             }
-            sleepToggleEnabled = appModel.isSleepHoldActive || localInstrument.nativePowerAssertionActive
+            sleepToggleEnabled = appModel.isSleepHoldActive || (hardware.isDesktop && localInstrument.nativePowerAssertionActive)
             sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
         }
         .onChange(of: step) { _ in
@@ -487,31 +487,29 @@ struct OnboardingPermissionsSheet: View {
                             width: 52,
                             height: 28
                         ) { enabled in
-                            Task {
-                                let outcome = await localInstrument.toggleLidSleepPreventionAsync(
-                                    enabled: enabled,
-                                    requireSleepHold: !hardware.isDesktop
-                                )
-                                switch outcome {
-                                case .activated, .deactivated:
-                                    actionFeedback = localInstrument.toastMessage
-                                case .sleepHoldUnavailable, .daemonUnavailable, .failed:
-                                    sleepToggleEnabled = !enabled
-                                    actionFeedback = localInstrument.toastMessage ?? "请先返回上一步开启后台服务后再试"
-                                }
-                            }
+                            sleepGuardRequest = enabled
                         }
                     } else {
                         Button {
-                            enableSleepHoldService()
+                            sleepGuardRequest = true
                         } label: {
-                            Text(isInstallingSleepHold ? "开启中…" : "一键开启")
+                            Text(sleepGuardRequest != nil ? "开启中…" : (sleepHoldSMStatus == .requiresApproval ? "前往允许" : "一键开启"))
                                 .padding(.horizontal, DesignMetrics.Spacing.s4)
                         }
                         .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 34))
-                        .disabled(isInstallingSleepHold)
                     }
                 }
+                .disabled(sleepGuardRequest != nil)
+                .task(id: sleepGuardRequest) {
+                    guard let enabled = sleepGuardRequest else { return }
+                    let toggle = setSleepGuard ?? MaintenanceHostInjections.setSleepGuard
+                    await toggle(appModel, enabled)
+                    guard !Task.isCancelled else { return }
+                    actionFeedback = localInstrument.toastMessage
+                    await refreshAllStatuses()
+                    sleepGuardRequest = nil
+                }
+                .onDisappear { sleepGuardRequest = nil }
                 .padding(.vertical, DesignMetrics.Spacing.s4)
 
             Rectangle().fill(hairline).frame(height: 1)
@@ -936,29 +934,6 @@ struct OnboardingPermissionsSheet: View {
         }
     }
 
-    private func enableSleepHoldService() {
-        isInstallingSleepHold = true
-        actionFeedback = "正在开启\(hardware.onboardingSleepTitle)…"
-        let installer = launchSleepHoldInstaller ?? MaintenanceHostInjections.launchSleepHoldInstaller
-        Task {
-            let outcome = await Task.detached(priority: .userInitiated) {
-                installer()
-            }.value
-            switch outcome {
-            case .enabled:
-                actionFeedback = "已开启\(hardware.onboardingSleepTitle)"
-                _ = await localInstrument.setLidSleepPreventionAsync(enabled: true)
-            case .requiresApproval:
-                actionFeedback = "请在系统设置「登录项与扩展」中允许后台运行"
-            case .failed:
-                actionFeedback = "开启未成功，请稍后重试"
-            }
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            await refreshAllStatuses()
-            isInstallingSleepHold = false
-        }
-    }
-
     private func requestCameraAccess() {
         Task {
             _ = await AVCaptureDevice.requestAccess(for: .video)
@@ -977,7 +952,7 @@ struct OnboardingPermissionsSheet: View {
             appModel.config.load()
         }
         if !localInstrument.isTogglingLidSleepPrevention {
-            sleepToggleEnabled = appModel.isSleepHoldActive || localInstrument.nativePowerAssertionActive
+            sleepToggleEnabled = appModel.isSleepHoldActive || (hardware.isDesktop && localInstrument.nativePowerAssertionActive)
         }
         sentryToggleEnabled = appModel.config.sentry.hasTriggerEnabled
         await localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)

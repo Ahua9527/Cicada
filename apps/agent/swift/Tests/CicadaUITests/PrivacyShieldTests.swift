@@ -1,10 +1,23 @@
 import CicadaCore
 import CicadaIPC
-import CicadaUI
+@testable import CicadaUI
+import SwiftUI
 import XCTest
 
 @MainActor
 final class PrivacyShieldTests: XCTestCase {
+    func testThemeHubKeepsHeightWhenSelectionChanges() {
+        let model = PrivacyShieldModel()
+        for isDark in [false, true] {
+            let heights = PrivacyShieldTheme.allCases.map { theme in
+                model.activeTheme = theme
+                let hub = PrivacyShieldThemeHubView(model: model, isDark: isDark)
+                return NSHostingView(rootView: hub).fittingSize.height
+            }
+            XCTAssertEqual(Set(heights).count, 1, "isDark=\(isDark), heights=\(heights)")
+        }
+    }
+
     func testRemoteShieldAllowsViewingWithoutLocalControls() {
         let model = PrivacyShieldModel()
         model.engage(theme: .rainFog)

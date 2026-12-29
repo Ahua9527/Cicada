@@ -7,8 +7,7 @@
 //  - `folderActions`：FolderGrid 4 个按钮的真实 NSWorkspace / SentinelController 行为。
 //  - `launchAtLoginToggle`：真实 `LaunchAtLogin.Toggle`（写 SMLoginItemSetEnabled）。
 //  - `runStartupChecks`：`AppDelegate.runStartupChecks()` 走启动诊断链路。
-//  - `installSleepHoldService`：无。沙箱应用无法注册 root LaunchDaemon（issue #9），
-//    维护页退化为可复制命令指引（`sleepHoldInstallCommand` + `copyTextToPasteboard`）。
+//  - `setSleepGuard`：控制中心与首次引导共用的防合盖、常亮开关。
 //
 //  通过 ViewModifier `hostMaintenanceInjections(appDelegate:)` 一次性注入，
 //  在 App.swift 的 WindowGroup 上应用。CicadaUI 库默认占位保持库独立可预览/单测。
@@ -23,7 +22,6 @@ import Darwin
 import LaunchAtLogin
 import ServiceManagement
 import SwiftUI
-import SystemSettingsKit
 
 /// 首启引导自动弹出与持久化策略（可单测纯逻辑）：
 /// - 用户完成引导或所有核心授权均已就绪后持久化标记，后续开机/重启永不再自动弹出；
@@ -163,8 +161,15 @@ enum MaintenanceHostInjections {
     /// 若因旧版沙箱 App 在 macOS BTM 中残留 `[ sandboxed ]` 缓存或签名上下文导致 `SMAppService` 失败，
     /// 自动回退为直接调用包内 `Contents/Helpers/cicada advanced daemon install` 安装并拉起用户级 LaunchAgent。
     static func launchDaemonInstaller() -> DaemonServiceInstallOutcome {
-        unloadLegacyDaemonLaunchAgentIfPresent()
-        let smOutcome = registerSMService(SMAppService.agent(plistName: "com.cicada.agent.plist"))
+        requestApprovalIfNeeded(registerAgent(repair: true))
+    }
+
+    private static func registerAgent(repair: Bool) -> DaemonServiceInstallOutcome {
+        let service = SMAppService.agent(plistName: "com.cicada.agent.plist")
+        if repair || service.status == .notRegistered {
+            unloadLegacyDaemonLaunchAgentIfPresent()
+        }
+        let smOutcome = registerSMService(service, repair: repair)
         switch smOutcome {
         case .enabled, .requiresApproval:
             return smOutcome
@@ -276,35 +281,119 @@ enum MaintenanceHostInjections {
     /// 通过 macOS 13+ 原生 `SMAppService.daemon` 注册包内 `Contents/Helpers/cicada-sleephold`，
     /// 实现免终端命令安装合盖防休眠特权守护。
     static func launchSleepHoldInstaller() -> DaemonServiceInstallOutcome {
-        registerSMService(SMAppService.daemon(plistName: "com.cicada.sleephold.plist"))
+        let service = SMAppService.daemon(plistName: "com.cicada.sleephold.plist")
+        return requestApprovalIfNeeded(registerSMService(service, repair: true))
     }
 
-    private static func registerSMService(_ service: SMAppService) -> DaemonServiceInstallOutcome {
+    private static func requestApprovalIfNeeded(_ outcome: DaemonServiceInstallOutcome) -> DaemonServiceInstallOutcome {
+        if outcome == .requiresApproval {
+            Task { @MainActor in SMAppService.openSystemSettingsLoginItems() }
+        }
+        return outcome
+    }
+
+    private static func registerSMService(_ service: SMAppService, repair: Bool) -> DaemonServiceInstallOutcome {
+        // 仅在更新旧版本或用户主动修复时重装，正常开启保护复用已有授权。
         do {
-            if service.status == .enabled {
-                try? service.unregister()
-            }
-            try service.register()
             switch service.status {
             case .enabled:
-                return .enabled
+                guard repair else { return .enabled }
+                try service.unregister()
             case .requiresApproval:
-                Task { @MainActor in
-                    SystemSettings.open(.loginItems)
-                }
                 return .requiresApproval
             default:
-                return .failed("服务状态为 \(service.status.rawValue)")
+                break
             }
+            try service.register()
         } catch {
-            if service.status == .requiresApproval {
-                Task { @MainActor in
-                    SystemSettings.open(.loginItems)
-                }
-                return .requiresApproval
-            }
+            if service.status == .requiresApproval { return .requiresApproval }
             return .failed(error.localizedDescription)
         }
+        switch service.status {
+        case .enabled: return .enabled
+        case .requiresApproval: return .requiresApproval
+        default: return .failed("服务状态为 \(service.status.rawValue)")
+        }
+    }
+
+    /// 控制中心和首次引导共用该开关。关闭保护时不安装服务，也不请求授权。
+    @MainActor
+    static func setSleepGuard(_ appModel: AppModel, _ enabled: Bool) async {
+        let requireSleepHold = !MacHardwareProfile.current.isDesktop
+        if enabled {
+            guard await prepareSleepServices(appModel, requireSleepHold: requireSleepHold) else { return }
+        }
+        guard !Task.isCancelled else { return }
+
+        let instrument = appModel.localInstrument
+        let outcome = await instrument.toggleLidSleepPreventionAsync(enabled: enabled, requireSleepHold: requireSleepHold)
+        await appModel.refreshSleepHold()
+        if requireSleepHold && outcome == .activated && !appModel.isSleepHoldActive {
+            instrument.toastMessage = "暂未确认防合盖已生效，请检查后台服务"
+        }
+    }
+
+    @MainActor
+    private static func prepareSleepServices(_ appModel: AppModel, requireSleepHold: Bool) async -> Bool {
+        let instrument = appModel.localInstrument
+        if !instrument.isLocalDaemonReady {
+            await instrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
+        }
+        if requireSleepHold { await appModel.refreshSleepHold() }
+        let needsAgent = !instrument.isLocalDaemonReady
+        let needsSleepHold = requireSleepHold && !appModel.isSleepHoldReady
+        guard needsAgent || needsSleepHold else { return true }
+        guard !Task.isCancelled else { return false }
+
+        // 两个服务都缺失时先一起注册，只打开一次系统设置。
+        let outcome = await Task.detached(priority: .userInitiated) {
+            let agent = needsAgent ? registerAgent(repair: false) : .enabled
+            if case .failed = agent { return agent }
+            guard needsSleepHold else { return agent }
+            let service = SMAppService.daemon(plistName: "com.cicada.sleephold.plist")
+            let sleep = registerSMService(service, repair: false)
+            return sleep == .enabled ? agent : sleep
+        }.value
+        guard !Task.isCancelled else { return false }
+        switch outcome {
+        case .failed(let reason):
+            instrument.toastMessage = "后台服务启动失败：\(reason)"
+            return false
+        case .requiresApproval:
+            instrument.toastMessage = "请允许 Cicada 在后台运行，授权后将自动开启保护"
+            let services = [
+                needsAgent ? SMAppService.agent(plistName: "com.cicada.agent.plist") : nil,
+                needsSleepHold ? SMAppService.daemon(plistName: "com.cicada.sleephold.plist") : nil,
+            ].compactMap { $0 }
+            SMAppService.openSystemSettingsLoginItems()
+            // 只在当前页面等待本次授权。未批准就切回 Cicada 时结束，不留待以后自动开启。
+            let deadline = ContinuousClock.now + .seconds(90)
+            var leftApp = false
+            while services.contains(where: { $0.status == .requiresApproval }) {
+                guard !Task.isCancelled else { return false }
+                if !NSApp.isActive { leftApp = true }
+                if (leftApp && NSApp.isActive) || ContinuousClock.now >= deadline {
+                    instrument.toastMessage = "未允许后台运行，保护未开启"
+                    return false
+                }
+                try? await Task.sleep(for: .milliseconds(400))
+            }
+        case .enabled:
+            break
+        }
+
+        // 已批准只代表允许启动，等待服务实际响应后再发出保护指令。
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !Task.isCancelled && ContinuousClock.now < deadline {
+            if !instrument.isLocalDaemonReady {
+                await instrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
+            }
+            if requireSleepHold && !appModel.isSleepHoldReady { await appModel.refreshSleepHold() }
+            if instrument.isLocalDaemonReady && (!requireSleepHold || appModel.isSleepHoldReady) { return true }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        if !Task.isCancelled { instrument.toastMessage = "后台服务未响应，请在设置中修复" }
+        return false
     }
 
     /// 「复制命令」按钮行为：写入系统剪贴板。
@@ -365,6 +454,7 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
             .environment(\.daemonInstallCommand, MaintenanceHostInjections.daemonInstallCommand)
             .environment(\.launchDaemonInstaller, MaintenanceHostInjections.launchDaemonInstaller)
             .environment(\.launchSleepHoldInstaller, MaintenanceHostInjections.launchSleepHoldInstaller)
+            .environment(\.setSleepGuard, MaintenanceHostInjections.setSleepGuard)
             .environment(\.openSetupGuide) {
                 Task { @MainActor in
                     showSetupGuide = true

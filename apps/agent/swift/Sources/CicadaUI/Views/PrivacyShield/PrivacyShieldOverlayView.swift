@@ -252,32 +252,26 @@ public struct PrivacyShieldOverlayView: View {
                 Task { await model.requestUnlock() }
             } label: {
                 HStack(spacing: 10) {
-                    if enablePassiveTouchID {
-                        EmbeddedPassiveTouchIDView(
-                            isEnabled: model.isEngaged,
-                            isPaused: model.isUnlocking,
-                            onArmedChanged: { armed in
-                                passiveTouchIDArmed = armed
-                            },
-                            onAuthenticated: {
-                                model.completeAuthenticatedUnlock()
-                            },
-                            onFailedAttempt: {
-                                model.recordFailedUnlockAttempt(reason: "指纹未匹配")
-                            },
-                            onBiometryLockedOut: {
-                                passiveTouchIDArmed = false
-                                model.authErrorMessage = "指纹已锁定，轻点此处输入密码"
-                            }
-                        )
-                        .frame(width: passiveTouchIDArmed ? 24 : 0, height: 24)
-                        .opacity(passiveTouchIDArmed ? 1 : 0)
+                    ZStack {
+                        if !passiveTouchIDArmed {
+                            Image(systemName: supportsBiometry ? "touchid" : "lock.open.fill")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                        }
+                        if enablePassiveTouchID {
+                            EmbeddedPassiveTouchIDView(
+                                isEnabled: model.isEngaged,
+                                isPaused: model.isUnlocking || !showUnlockPill,
+                                onArmedChanged: { passiveTouchIDArmed = $0 },
+                                onAuthenticated: { model.completeAuthenticatedUnlock() },
+                                onFailedAttempt: { model.recordFailedUnlockAttempt(reason: "指纹未匹配") },
+                                onBiometryLockedOut: {
+                                    model.authErrorMessage = "指纹已锁定，轻点此处输入密码"
+                                }
+                            )
+                        }
                     }
-                    if !passiveTouchIDArmed {
-                        Image(systemName: supportsBiometry ? "touchid" : "lock.open.fill")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                    }
+                    .frame(width: 24, height: 24)
                     Text(unlockCapsuleText)
                         .font(.system(size: 13, weight: .medium))
                 }
@@ -627,7 +621,7 @@ struct PrivacyShieldThemeHubView: View {
                             .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.6)
                     )
 
-                HStack {
+                HStack(spacing: DesignMetrics.Spacing.s1) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(theme.displayName)
                             .font(.system(size: 14, weight: .semibold))
@@ -635,18 +629,17 @@ struct PrivacyShieldThemeHubView: View {
                         Text(theme.shortSubtitle)
                             .font(.system(size: 11.5))
                             .foregroundStyle(inkSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
                     }
-                    Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     ZStack {
-                        if selected {
-                            Circle()
-                                .fill(jade.opacity(0.20))
-                                .frame(width: 16, height: 16)
-                        }
+                        Circle().fill(jade.opacity(selected ? 0.20 : 0))
                         Circle()
                             .fill(dotColor)
                             .frame(width: 7, height: 7)
                     }
+                    .frame(width: 16, height: 16)
                 }
                 .padding(.horizontal, 2)
             }
@@ -811,6 +804,7 @@ final class PassiveTouchIDContainerView: NSView {
     }
 
     func configure(isEnabled: Bool, isPaused: Bool) {
+        guard self.isEnabled != isEnabled || self.isPaused != isPaused else { return }
         let wasEnabled = self.isEnabled
         self.isEnabled = isEnabled
         self.isPaused = isPaused
@@ -819,14 +813,7 @@ final class PassiveTouchIDContainerView: NSView {
             isBiometryLockedOut = false
         }
 
-        if !isEnabled || isPaused {
-            teardownEvaluation(notifyUnarmed: !isEnabled)
-            return
-        }
-
-        if window != nil, !isEvaluating, !isBiometryLockedOut {
-            scheduleArm(after: 0.08)
-        }
+        updateEvaluation()
     }
 
     func stopAll() {
@@ -844,31 +831,30 @@ final class PassiveTouchIDContainerView: NSView {
             return
         }
 
-        let center = NotificationCenter.default
-        let keyObs = center.addObserver(
-            forName: NSWindow.didBecomeKeyNotification,
-            object: win,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isEnabled, !self.isPaused, !self.isEvaluating, !self.isBiometryLockedOut else { return }
-                self.scheduleArm(after: 0.08)
+        let focusChanges: [(Notification.Name, AnyObject)] = [
+            (NSWindow.didBecomeKeyNotification, win),
+            (NSWindow.didResignKeyNotification, win),
+            (NSApplication.didBecomeActiveNotification, NSApp),
+            (NSApplication.didResignActiveNotification, NSApp)
+        ]
+        observers = focusChanges.map { name, object in
+            NotificationCenter.default.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.updateEvaluation() }
             }
         }
-        let appObs = center.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isEnabled, !self.isPaused, !self.isEvaluating, !self.isBiometryLockedOut else { return }
-                self.scheduleArm(after: 0.12)
-            }
-        }
-        observers = [keyObs, appObs]
+        updateEvaluation()
+    }
 
-        if isEnabled, !isPaused, !isBiometryLockedOut {
-            scheduleArm(after: 0.12)
+    // LAAuthenticationView 只有在前台应用的键盘焦点窗口中才会接收指纹。
+    private var canEvaluate: Bool {
+        isEnabled && !isPaused && !isBiometryLockedOut && NSApp.isActive && window?.isKeyWindow == true
+    }
+
+    private func updateEvaluation() {
+        if !canEvaluate {
+            teardownEvaluation(notifyUnarmed: true)
+        } else if !isEvaluating && rearmWorkItem == nil {
+            scheduleArm(after: 0.08)
         }
     }
 
@@ -899,16 +885,21 @@ final class PassiveTouchIDContainerView: NSView {
         laContext?.invalidate()
         laContext = nil
 
+        let wasArmed = authView != nil
         authView?.removeFromSuperview()
         authView = nil
 
-        if notifyUnarmed {
-            onArmedChanged?(false)
+        if notifyUnarmed && wasArmed {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.authView == nil else { return }
+                self.onArmedChanged?(false)
+            }
         }
     }
 
     private func armIfPossible() {
-        guard isEnabled, !isPaused, !isBiometryLockedOut, window != nil else { return }
+        rearmWorkItem = nil
+        guard canEvaluate else { return }
 
         teardownEvaluation(notifyUnarmed: false)
 
@@ -936,7 +927,7 @@ final class PassiveTouchIDContainerView: NSView {
 
         // 延迟一个 runloop tick，确保 LAAuthenticationView 已完成窗口挂载与布局，避免回退为系统模态弹窗。
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.evaluationID == currentID, self.isEnabled, !self.isPaused else { return }
+            guard let self, self.evaluationID == currentID, self.canEvaluate else { return }
             context.evaluatePolicy(policy, localizedReason: "解除屏幕防窥") { [weak self] success, error in
                 Task { @MainActor [weak self] in
                     guard let self, self.evaluationID == currentID else { return }
@@ -945,7 +936,7 @@ final class PassiveTouchIDContainerView: NSView {
                     if success {
                         // 短暂保留约 220ms 让原生 Touch ID 绿色对勾动效展示完整后再揭开幕帘。
                         try? await Task.sleep(nanoseconds: 220_000_000)
-                        guard self.evaluationID == currentID, self.isEnabled else { return }
+                        guard self.evaluationID == currentID, self.canEvaluate else { return }
                         self.onAuthenticated?()
                         return
                     }

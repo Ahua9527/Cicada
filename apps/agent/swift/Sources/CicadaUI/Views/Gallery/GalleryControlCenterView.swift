@@ -47,6 +47,7 @@ struct GalleryControlCenterView: View {
     @Environment(\.sleepHoldInstallCommand) private var sleepHoldInstallCommand
     @Environment(\.launchDaemonInstaller) private var launchDaemonInstaller
     @Environment(\.launchSleepHoldInstaller) private var launchSleepHoldInstaller
+    @Environment(\.setSleepGuard) private var setSleepGuard
     @Environment(\.openSetupGuide) private var openSetupGuide
     @Environment(\.launchAtLoginToggle) private var launchAtLoginToggle
     @Environment(\.interfaceLanguageStore) private var languageStore
@@ -66,7 +67,7 @@ struct GalleryControlCenterView: View {
 
     @State private var settingsSection: UnifiedSettingsSection = .connection
     @State private var showLockConfirmSheet = false
-    @State private var isPreparingSleepGuard = false
+    @State private var sleepGuardRequest: Bool?
     @State private var isDraggingLeaseSlider = false
     @State private var copiedPairCode = false
     @State private var copiedDaemonCmd = false
@@ -432,12 +433,16 @@ struct GalleryControlCenterView: View {
                             activeSystemImage: hardware.isDesktop ? "bolt.shield.fill" : "sunrise.fill",
                             isOn: isSleepGuardActive,
                             isDark: isDark,
-                            isBusy: isPreparingSleepGuard || appModel.localInstrument.isTogglingLidSleepPrevention
+                            isBusy: sleepGuardRequest != nil || appModel.localInstrument.isTogglingLidSleepPrevention
                         ) { newState in
-                            Task {
-                                await handleSleepGuardToggle(targetEnabled: newState)
-                            }
+                            sleepGuardRequest = newState
                         }
+                        .task(id: sleepGuardRequest) {
+                            guard let enabled = sleepGuardRequest else { return }
+                            await setSleepGuard?(appModel, enabled)
+                            if !Task.isCancelled { sleepGuardRequest = nil }
+                        }
+                        .onDisappear { sleepGuardRequest = nil }
 
                         MicroBentoTile(
                             title: "离席守护",
@@ -1896,7 +1901,7 @@ struct GalleryControlCenterView: View {
     }
 
     private var sleepGuardSubtitle: String {
-        if isPreparingSleepGuard || appModel.localInstrument.isTogglingLidSleepPrevention {
+        if sleepGuardRequest != nil || appModel.localInstrument.isTogglingLidSleepPrevention {
             return "切换中…"
         }
         if isSleepGuardActive {
@@ -1906,90 +1911,6 @@ struct GalleryControlCenterView: View {
             return "点击开启"
         }
         return "跟随系统"
-    }
-
-    /// 完整闭环处理「防合盖 / 防休眠」开关：
-    /// 1. 后台 `cicada-agent` 未启动时自动拉起；
-    /// 2. 笔记本开启防合盖时若 `cicada-sleephold` 守护未就绪，自动注册 `SMAppService.daemon` 并等待 socket 响应；
-    /// 3. 真正开启/关闭断言并刷新 `sleepHold` 真实状态，绝不谎报成功。
-    @MainActor
-    private func handleSleepGuardToggle(targetEnabled: Bool) async {
-        guard !isPreparingSleepGuard else { return }
-        isPreparingSleepGuard = true
-        defer { isPreparingSleepGuard = false }
-
-        let requireSleepHold = !hardware.isDesktop
-
-        if targetEnabled {
-            if !appModel.localInstrument.isLocalDaemonReady, let launchDaemonInstaller {
-                let daemonOutcome = await Task.detached(priority: .userInitiated) {
-                    launchDaemonInstaller()
-                }.value
-                switch daemonOutcome {
-                case .enabled:
-                    for _ in 0 ..< 8 {
-                        try? await Task.sleep(nanoseconds: 200_000_000)
-                        await appModel.localInstrument.refreshFromHostAsync(deviceId: appModel.config.draft.deviceId)
-                        if appModel.localInstrument.isLocalDaemonReady { break }
-                    }
-                case .requiresApproval:
-                    appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-                    return
-                case .failed:
-                    appModel.localInstrument.toastMessage = "后台服务启动未成功，请稍后重试"
-                    return
-                }
-            }
-
-            if requireSleepHold {
-                await appModel.sleepHold.refresh()
-                if !appModel.isSleepHoldReady {
-                    guard let launchSleepHoldInstaller else {
-                        appModel.localInstrument.toastMessage = "请先在「设置 → 系统」中开启唤醒服务"
-                        return
-                    }
-                    let installOutcome = await Task.detached(priority: .userInitiated) {
-                        launchSleepHoldInstaller()
-                    }.value
-                    switch installOutcome {
-                    case .enabled:
-                        for _ in 0 ..< 10 {
-                            try? await Task.sleep(nanoseconds: 250_000_000)
-                            if await appModel.sleepHold.refresh(), appModel.isSleepHoldReady {
-                                break
-                            }
-                        }
-                        if !appModel.isSleepHoldReady {
-                            appModel.localInstrument.toastMessage = "服务正在启动，请稍后再点一次"
-                            return
-                        }
-                    case .requiresApproval:
-                        appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-                        return
-                    case .failed:
-                        appModel.localInstrument.toastMessage = "开启防合盖服务未成功，请稍后重试"
-                        return
-                    }
-                }
-            }
-        }
-
-        let outcome = await appModel.localInstrument.toggleLidSleepPreventionAsync(
-            enabled: targetEnabled,
-            requireSleepHold: requireSleepHold
-        )
-        await appModel.sleepHold.refresh()
-
-        if targetEnabled, case .sleepHoldUnavailable = outcome, requireSleepHold {
-            if let launchSleepHoldInstaller {
-                let retryInstall = await Task.detached(priority: .userInitiated) {
-                    launchSleepHoldInstaller()
-                }.value
-                if case .requiresApproval = retryInstall {
-                    appModel.localInstrument.toastMessage = "请在系统设置「登录项与扩展」中允许后台运行"
-                }
-            }
-        }
     }
 
     private var heroHeading: some View {

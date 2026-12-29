@@ -33,6 +33,7 @@ final class PrivacyShieldInputFilter {
     private var tap: CFMachPort?
     private var interruption: ((Interruption) -> Void)?
     private var localPointer: ((CGEventType, CGPoint) -> Void)?
+    var onFirstRemoteInput: (() -> Void)?
 
     deinit {
         if let tap { CFMachPortInvalidate(tap) }
@@ -81,6 +82,7 @@ final class PrivacyShieldInputFilter {
     func stop() {
         interruption = nil
         localPointer = nil
+        onFirstRemoteInput = nil
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
@@ -107,7 +109,12 @@ final class PrivacyShieldInputFilter {
             return nil
         }
         // 放行进程合成的事件（远程控制和 GUI 自动化）。来源 PID 不能用于鉴别授权身份。
-        if event.getIntegerValueField(.eventSourceUnixProcessID) > 0 {
+        let sourcePID = event.getIntegerValueField(.eventSourceUnixProcessID)
+        if sourcePID > 0 {
+            if let releaseFocus = onFirstRemoteInput, sourcePID != getpid() {
+                onFirstRemoteInput = nil
+                releaseFocus()
+            }
             return Unmanaged.passUnretained(event)
         }
         // 只把本机事件发生时的屏幕坐标交给幕帘，点击不再投递给桌面。
