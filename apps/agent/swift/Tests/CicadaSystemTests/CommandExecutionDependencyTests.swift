@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 
 final class CommandExecutionDependencyTests: XCTestCase {
-    func testCommandExecutionLayerDoesNotCallExternalCommandBinaries() throws {
+    func testCommandExecutionOnlyAllowsFixedDisplaySleepTool() throws {
         let packageRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -23,6 +23,9 @@ final class CommandExecutionDependencyTests: XCTestCase {
             "commandExists(",
             "isProcessRunning(",
         ]
+        let displayController = packageRoot.appendingPathComponent("Sources/CicadaSystem/NativeDisplayController.swift")
+            .resolvingSymlinksInPath()
+        let displaySleep = #"ProcessRunner().run("/usr/bin/pmset", args: ["displaysleepnow"])"#
         var violations: [String] = []
 
         for root in roots {
@@ -33,7 +36,11 @@ final class CommandExecutionDependencyTests: XCTestCase {
                 if file.lastPathComponent == "CommandExecutionDependencyTests.swift" {
                     continue
                 }
-                let text = try String(contentsOf: file)
+                var text = try String(contentsOf: file, encoding: .utf8)
+                // 只允许显示器控制器中这一处固定的熄屏调用。
+                if let range = text.range(of: displaySleep), file.resolvingSymlinksInPath() == displayController {
+                    text.removeSubrange(range)
+                }
                 for token in forbidden where text.contains(token) {
                     violations.append("\(file.lastPathComponent): \(token)")
                 }

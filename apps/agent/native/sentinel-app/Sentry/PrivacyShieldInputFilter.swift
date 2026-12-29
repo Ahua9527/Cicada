@@ -32,7 +32,7 @@ final class PrivacyShieldInputFilter {
 
     private var tap: CFMachPort?
     private var interruption: ((Interruption) -> Void)?
-    private var localPointer: ((CGEventType, CGPoint, CGVector) -> Void)?
+    private var localPointer: ((CGEventType, CGPoint) -> Void)?
 
     deinit {
         if let tap { CFMachPortInvalidate(tap) }
@@ -44,7 +44,7 @@ final class PrivacyShieldInputFilter {
     }
 
     func start(
-        onLocalPointer: @escaping (CGEventType, CGPoint, CGVector) -> Void,
+        onLocalPointer: @escaping (CGEventType, CGPoint) -> Void,
         onInterruption: @escaping (Interruption) -> Void
     ) -> Bool {
         stop()
@@ -110,13 +110,12 @@ final class PrivacyShieldInputFilter {
         if event.getIntegerValueField(.eventSourceUnixProcessID) > 0 {
             return Unmanaged.passUnretained(event)
         }
-        // 本机事件仍在这里消费。只转交幕帘所需的位置和位移，不把点击重新投递给系统。
+        // 只把本机事件发生时的屏幕坐标交给幕帘，点击不再投递给桌面。
         if let tap, type == .mouseMoved || type == .leftMouseDown || type == .leftMouseDragged || type == .leftMouseUp {
             let location = event.unflippedLocation
-            let delta = CGVector(dx: event.getDoubleValueField(.mouseEventDeltaX), dy: -event.getDoubleValueField(.mouseEventDeltaY))
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.tap === tap else { return }
-                self.localPointer?(type, location, delta)
+                self.localPointer?(type, location)
             }
             return nil
         }

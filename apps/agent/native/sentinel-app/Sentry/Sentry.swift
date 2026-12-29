@@ -35,7 +35,7 @@ enum RecordingOutputURLBuilder {
 
 @MainActor
 final class Sentry: NSObject, ObservableObject {
-    typealias WindowControllerFactory = (Sentry) -> NSWindowController?
+    typealias WindowControllerFactory = @MainActor (Sentry) -> NSWindowController?
     typealias WindowCloseAnimator = (NSView, @escaping () -> Void) -> Void
     typealias BarkRequestSender = (URLRequest) -> Void
     typealias RuntimeStopper = (SentryMonitorRuntime?, @escaping () -> Void) -> Void
@@ -422,14 +422,13 @@ final class Sentry: NSObject, ObservableObject {
         }
     }
 
-    nonisolated private static func makeDefaultWindowController(for sentry: Sentry) -> NSWindowController? {
+    private static func makeDefaultWindowController(for sentry: Sentry) -> NSWindowController? {
         guard let screen = NSScreen.main else { return nil }
-        return SkyLightOperator.shared.delegateView(
-            // ⭐ P4：传入 AppModel.shared，警戒窗口在 SwiftUI Scene 之外，
-            // @EnvironmentObject 不可达，故通过参数直传。
-            AnyView(SentryView(sentry: sentry, appModel: AppModel.shared)),
-            toScreen: screen
-        )
+        let window = SentryOverlayWindow(frame: screen.frame, sentry: sentry)
+        let controller = NSWindowController(window: window)
+        SkyLightOperator.shared.delegateWindow(window)
+        window.makeKeyAndOrderFront(nil)
+        return controller
     }
 
     nonisolated private static func defaultWindowCloseAnimator(_ contentView: NSView, _ completion: @escaping () -> Void) {
@@ -447,5 +446,28 @@ final class Sentry: NSObject, ObservableObject {
                 print("[*] bark push error: \(error)")
             }
         }.resume()
+    }
+}
+
+final class SentryOverlayWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    init(frame: NSRect, sentry: Sentry) {
+        super.init(contentRect: frame, styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        isOpaque = false
+        backgroundColor = .clear
+        isMovable = false
+        hasShadow = false
+        collectionBehavior = [.fullScreenAuxiliary, .stationary, .canJoinAllSpaces, .ignoresCycle]
+        canBecomeVisibleWithoutLogin = true
+        // 保持 SkyLightWindow 原有的锁屏窗口层级。
+        level = .init(rawValue: Int(Int32.max - 2))
+
+        // 警戒卡片在全屏窗口内动画。首次显示前就关闭内容测量，避免动画反复改变窗口的最小尺寸。
+        let host = NSHostingView(rootView: SentryView(sentry: sentry, appModel: AppModel.shared))
+        host.sizingOptions = []
+        contentView = host
     }
 }

@@ -70,12 +70,13 @@ cicada advanced doctor --json
 |---|---|
 | `ping` / `status` | 连通性探测与结构化本机快照（在线态、电量、防合盖、Privacy Shield、哨兵与工作会话租约）。 |
 | `lock` | 使用 CoreGraphics/Accessibility 触发系统锁屏；缺少辅助功能权限时失败关闭。 |
-| `wake` / `sleep_displays` | 使用 IOKit 唤醒屏幕或令显示器进入空闲睡眠。 |
+| `wake` | 使用 IOKit 唤醒显示器。 |
+| `sleep_displays` | 调用 macOS 自带的 `/usr/bin/pmset displaysleepnow` 熄灭显示器，不修改电源设置。 |
 | `work_session_start` / `work_session_stop` | 开启/结束带租约计时的离开工作会话（IOPM no-sleep assertion + 可选 SleepHold 合盖防睡眠 + 可选 Privacy Shield），到期自动释放并按本机策略锁屏。 |
 | `privacy_shield_enable` / `privacy_shield_disable` | 开启/关闭全屏透光白纱隐私幕帘（支持 3 套材质主题，连续 3 次解锁失败自动升级系统锁屏）。 |
 | `sentry_start` / `sentry_stop` / `sentry_status` / `sentry_unlock` | 哨兵布防、撤防（高风险）、查询状态、解除告警（高风险）。 |
 
-Mac 命令执行层不依赖外部二进制；不要求安装 Homebrew、MacPorts、shell 脚本或系统命令包装器。合盖防睡眠能力参考 `Lakr233/SleepHoldService` 的 MIT 许可实现，源码随 agent 编译为 `cicada-sleephold`。`lock` 受 macOS 辅助功能 TCC 权限控制，权限不足时按 fail-closed 返回明确错误。
+只有熄屏可以直接调用系统工具，路径和参数固定，不经过 shell，也不接受客户端传入的执行参数。其他命令均使用原生框架，无需安装额外工具。合盖防睡眠能力参考 `Lakr233/SleepHoldService` 的 MIT 许可实现，源码随 agent 编译为 `cicada-sleephold`。`lock` 受 macOS 辅助功能 TCC 权限控制，权限不足时按 fail-closed 返回明确错误。
 
 ## SleepHold Helper
 
