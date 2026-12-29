@@ -25,8 +25,7 @@ export class SessionController {
    * Handle WebSocket connection
    */
   static async handleWebSocketConnection(context: MiddlewareContext): Promise<Response> {
-    const { request, logger, requestId } = context;
-    const url = new URL(request.url);
+    const { url, logger, requestId } = context;
 
     if (url.pathname.startsWith('/relay/')) {
       return this.handleRelayTransportConnection(context);
@@ -50,8 +49,7 @@ export class SessionController {
   private static async handleRelayTransportConnection(
     context: MiddlewareContext
   ): Promise<Response> {
-    const { request, env, logger, requestId } = context;
-    const url = new URL(request.url);
+    const { request, url, env, logger, requestId } = context;
 
     // 必须要求真实 WebSocket 升级头，避免普通 HTTP 请求被伪造成升级请求而误烧一次性注册码或踢掉在线设备。
     const upgradeHeader = request.headers.get('Upgrade') ?? '';

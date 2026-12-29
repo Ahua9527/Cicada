@@ -6,8 +6,8 @@
 import type { MiddlewareContext } from '../../types';
 import { SESSION_CONSTANTS } from '../../config/constants';
 import {
-  copyDurableObjectResponse,
   toDurableObjectRequest,
+  toWorkerResponse,
 } from '../../infrastructure/cloudflare/worker-fetch-adapter';
 import {
   handleMcpJsonRpcRequest,
@@ -54,7 +54,7 @@ function createRegistryMcpBridge(context: MiddlewareContext): McpDispatchBridge 
             })
           )
         );
-        const response = await copyDurableObjectResponse(rawResponse);
+        const response = toWorkerResponse(rawResponse);
         const body = (await response.json()) as {
           ok?: boolean;
           devices?: AuthorizedDeviceEntry[];
@@ -120,7 +120,7 @@ function createRegistryMcpBridge(context: MiddlewareContext): McpDispatchBridge 
             })
           )
         );
-        const response = await copyDurableObjectResponse(rawResponse);
+        const response = toWorkerResponse(rawResponse);
         const body = (await response.json()) as Record<string, unknown>;
         return { status: response.status, body };
       } catch (error) {
@@ -146,7 +146,8 @@ export async function handleMcpRoute(context: MiddlewareContext): Promise<Respon
   return handleMcpJsonRpcRequest(
     context.request,
     context.requestId,
-    createRegistryMcpBridge(context)
+    createRegistryMcpBridge(context),
+    context.rawBodyText ?? context.rawBodyBytes
   );
 }
 

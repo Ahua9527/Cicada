@@ -22,7 +22,7 @@ export function rejectUnlessAdmin(context: MiddlewareContext): Response | null {
   const adminToken = env.CICADA_ADMIN_TOKEN;
   if (!adminToken) {
     return Response.json(
-      { ok: false, error: 'API endpoint not found', path: new URL(request.url).pathname },
+      { ok: false, error: 'API endpoint not found', path: context.url.pathname },
       { status: 404 }
     );
   }

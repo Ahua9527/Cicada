@@ -19,9 +19,10 @@ import {
 import type { MiddlewareContext } from '../../types';
 import { SESSION_CONSTANTS } from '../../config/constants';
 import {
-  copyDurableObjectResponse,
   toDurableObjectRequest,
+  toWorkerResponse,
 } from '../../infrastructure/cloudflare/worker-fetch-adapter';
+import { parseContextJsonBody } from '../../infrastructure/middleware/types';
 import {
   createPublicServerErrorResponse,
   PUBLIC_CONTROL_ERROR_HEADER,
@@ -172,7 +173,7 @@ export async function handleControlCommandRoute(context: MiddlewareContext): Pro
 
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = await parseContextJsonBody(context);
   } catch {
     return Response.json(
       {
@@ -237,13 +238,14 @@ export async function handleControlCommandRoute(context: MiddlewareContext): Pro
     const registry = env.CICADA_SESSIONS.get(
       env.CICADA_SESSIONS.idFromName(SESSION_CONSTANTS.REGISTRY_DO_NAME)
     );
-    const headers = new Headers();
-    const authorization = request.headers.get('Authorization') ?? request.headers.get('authorization');
+    const authorization = request.headers.get('Authorization');
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Request-ID': requestId,
+    };
     if (authorization) {
-      headers.set('Authorization', authorization);
+      headers.Authorization = authorization;
     }
-    headers.set('Content-Type', 'application/json');
-    headers.set('X-Request-ID', requestId);
 
     const rawResponse = await registry.fetch(
       toDurableObjectRequest(
@@ -254,7 +256,7 @@ export async function handleControlCommandRoute(context: MiddlewareContext): Pro
         })
       )
     );
-    return copyDurableObjectResponse(rawResponse);
+    return toWorkerResponse(rawResponse);
   } catch (error) {
     context.logger.error('Control command dispatch failed', {
       requestId,

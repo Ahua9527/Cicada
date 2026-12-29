@@ -6,6 +6,27 @@
 import type { LogEntry } from './types';
 import { redactSensitiveText } from '../../utils/sensitive-error';
 
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function compileSensitiveFieldPattern(fields: readonly string[]): RegExp {
+  const lowered: string[] = [];
+  for (const field of fields) {
+    const lower = field.toLowerCase();
+    if (!lowered.includes(lower)) {
+      lowered.push(lower);
+    }
+  }
+  // Drop superstrings already matched by a shorter substring pattern (exact substring equivalence).
+  const minimal = lowered.filter(
+    candidate =>
+      candidate.length === 0 ||
+      !lowered.some(other => other.length > 0 && other.length < candidate.length && candidate.includes(other))
+  );
+  return new RegExp(minimal.map(escapeRegExp).join('|'), 'i');
+}
+
 /**
  * Sensitive data filter
  * Filters out sensitive information from log context
@@ -42,6 +63,10 @@ export class SensitiveDataFilter {
     'privateKey',
   ];
 
+  private static sensitiveFieldPattern: RegExp = compileSensitiveFieldPattern(
+    SensitiveDataFilter.SENSITIVE_FIELDS
+  );
+
   private static redactString(value: string): string {
     return redactSensitiveText(value);
   }
@@ -63,21 +88,29 @@ export class SensitiveDataFilter {
     }
 
     if (Array.isArray(obj)) {
-      return obj.map(item => this.filter(item)) as T;
+      const len = obj.length;
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) {
+        out[i] = this.filter(obj[i]);
+      }
+      return out as T;
     }
 
     const filtered: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(obj)) {
-      const lowerKey = key.toLowerCase();
-      const isSensitive = this.SENSITIVE_FIELDS.some(field =>
-        lowerKey.includes(field.toLowerCase())
-      );
-
-      if (isSensitive) {
+    const source = obj as Record<string, unknown>;
+    const pattern = this.sensitiveFieldPattern;
+    for (const key in source) {
+      if (!Object.prototype.hasOwnProperty.call(source, key)) {
+        continue;
+      }
+      if (pattern.test(key)) {
         filtered[key] = '[FILTERED]';
-      } else if (typeof value === 'string') {
+        continue;
+      }
+      const value = source[key];
+      if (typeof value === 'string') {
         filtered[key] = this.redactString(value);
-      } else if (typeof value === 'object') {
+      } else if (value !== null && typeof value === 'object') {
         filtered[key] = this.filter(value);
       } else {
         filtered[key] = value;
@@ -93,6 +126,7 @@ export class SensitiveDataFilter {
   static addSensitiveField(field: string): void {
     if (!this.SENSITIVE_FIELDS.includes(field)) {
       this.SENSITIVE_FIELDS.push(field);
+      this.sensitiveFieldPattern = compileSensitiveFieldPattern(this.SENSITIVE_FIELDS);
     }
   }
 
