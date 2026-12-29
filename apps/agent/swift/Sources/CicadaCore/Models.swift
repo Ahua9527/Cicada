@@ -1,59 +1,77 @@
 import Foundation
 
-public enum NotificationStyle: String, Codable {
-    case dynamicIsland = "dynamic_island"
-}
+public enum RelayURLNormalizer {
+    public static let placeholderRelayURL = "https://example.com"
+    public static let defaultReleaseRelayURL = "https://cicada-relay.ahua.space"
 
-public enum NotificationLevel: String, Codable {
-    case info
-    case success
-    case warning
-    case error
-}
+    /// 规范化用户输入的远程服务地址：
+    /// - 去除首尾空白；空输入返回空字符串；
+    /// - `wss://` 自动转为 `https://`，`ws://` 自动转为 `http://`；
+    /// - 缺少 scheme 且非其他 URI scheme（如 `cicada-relay.ahua.space`、`localhost:8787`）时自动补齐 `https://`；
+    /// - 保留已有路径（如 `/api`），仅剥离根路径多余尾斜杠（`https://host/` -> `https://host`）；
+    /// - 保留非法 scheme（如 `ftp://...`）或非法格式，交由校验层报错。
+    public static func normalize(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
 
-public struct NotifyRequest: Codable {
-    public let version: Int
-    public let id: String
-    public let source: String
-    public let style: NotificationStyle
-    public let level: NotificationLevel
-    public let title: String
-    public let message: String?
-    public let durationMs: Int?
-    public let timestamp: Int64
+        let lower = text.lowercased()
+        if lower.hasPrefix("wss://") {
+            text = "https://" + text.dropFirst("wss://".count)
+        } else if lower.hasPrefix("ws://") {
+            text = "http://" + text.dropFirst("ws://".count)
+        } else if !text.contains("://") {
+            let looksLikeOtherScheme: Bool = {
+                guard let colon = text.firstIndex(of: ":") else { return false }
+                let before = text[..<colon]
+                let after = text[text.index(after: colon)...]
+                guard let first = before.first, first.isASCII, first.isLetter,
+                      before.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "+.-".contains($0)) })
+                else { return false }
+                let portPart = after.prefix { $0 != "/" && $0 != "?" && $0 != "#" }
+                let isPort = !portPart.isEmpty && portPart.allSatisfy(\.isNumber)
+                return !isPort
+            }()
+            if !looksLikeOtherScheme {
+                text = "https://" + text
+            }
+        }
 
-    public init(
-        version: Int = 1,
-        id: String,
-        source: String,
-        style: NotificationStyle = .dynamicIsland,
-        level: NotificationLevel,
-        title: String,
-        message: String?,
-        durationMs: Int?,
-        timestamp: Int64
-    ) {
-        self.version = version
-        self.id = id
-        self.source = source
-        self.style = style
-        self.level = level
-        self.title = title
-        self.message = message
-        self.durationMs = durationMs
-        self.timestamp = timestamp
+        guard var components = URLComponents(string: text),
+              let scheme = components.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let host = components.host,
+              !host.isEmpty
+        else {
+            return text
+        }
+        components.scheme = scheme
+        components.host = host.lowercased()
+        if components.path == "/" && components.query == nil && components.fragment == nil {
+            components.path = ""
+        }
+        return components.string ?? text
     }
-}
 
-public struct NotifyResponse: Codable {
-    public let ok: Bool
-    public let code: String?
-    public let error: String?
-
-    public init(ok: Bool, code: String? = nil, error: String? = nil) {
-        self.ok = ok
-        self.code = code
-        self.error = error
+    /// 读取发布构建（Info.plist `CicadaDefaultRelayURL`）或环境变量 `CICADA_DEFAULT_RELAY_URL` 指定的默认中继地址。
+    public static func configuredDefaultRelayURL(
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        let candidate = environment["CICADA_DEFAULT_RELAY_URL"]
+            ?? (infoDictionary?["CicadaDefaultRelayURL"] as? String)
+        guard let candidate else { return nil }
+        let normalized = normalize(candidate)
+        guard !normalized.isEmpty,
+              let url = URL(string: normalized),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme),
+              let host = url.host?.lowercased(),
+              !host.isEmpty,
+              host != "example.com"
+        else {
+            return nil
+        }
+        return normalized
     }
 }
 
@@ -146,7 +164,6 @@ public struct CicadaConfig: Codable {
     public var relayURL: String
     public var deviceId: String
     public var autoConnect: Bool
-    public var showNotifications: Bool
     public var enableAutoReconnect: Bool
     public var reconnectInterval: Int
     public var heartbeatInterval: Int
@@ -156,7 +173,6 @@ public struct CicadaConfig: Codable {
         relayURL: String,
         deviceId: String,
         autoConnect: Bool,
-        showNotifications: Bool,
         enableAutoReconnect: Bool,
         reconnectInterval: Int,
         heartbeatInterval: Int,
@@ -165,7 +181,6 @@ public struct CicadaConfig: Codable {
         self.relayURL = relayURL
         self.deviceId = deviceId
         self.autoConnect = autoConnect
-        self.showNotifications = showNotifications
         self.enableAutoReconnect = enableAutoReconnect
         self.reconnectInterval = reconnectInterval
         self.heartbeatInterval = heartbeatInterval
@@ -174,10 +189,9 @@ public struct CicadaConfig: Codable {
 
     public static func defaultConfig() -> CicadaConfig {
         CicadaConfig(
-            relayURL: "https://example.com",
+            relayURL: RelayURLNormalizer.placeholderRelayURL,
             deviceId: Self.generateDeviceId(),
             autoConnect: true,
-            showNotifications: true,
             enableAutoReconnect: true,
             reconnectInterval: 5000,
             heartbeatInterval: 30000,
@@ -208,9 +222,9 @@ public struct CicadaConfig: Codable {
     }
 
     public func validate() throws {
-        guard let url = URL(string: relayURL), let scheme = url.scheme, ["http", "https"].contains(scheme),
+        guard let url = URL(string: relayURL), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil, url.fragment == nil else {
-            throw CicadaError.validation("请填写完整的远程服务地址，例如 https://relay.example.org")
+            throw CicadaError.validation("请填写完整的远程服务地址，例如 https://cicada-relay.ahua.space")
         }
         let normalizedDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedDeviceId.isEmpty else {
@@ -248,25 +262,5 @@ public struct CicadaConfig: Codable {
             }
             return true
         }
-    }
-}
-
-public extension NotifyRequest {
-    static func quick(
-        source: String,
-        level: NotificationLevel,
-        title: String,
-        message: String? = nil,
-        durationMs: Int? = 2500
-    ) -> NotifyRequest {
-        NotifyRequest(
-            id: "ntf_\(Int(Date().timeIntervalSince1970 * 1000))_\(Int.random(in: 1000 ... 9999))",
-            source: source,
-            level: level,
-            title: title,
-            message: message,
-            durationMs: durationMs,
-            timestamp: Int64(Date().timeIntervalSince1970 * 1000)
-        )
     }
 }

@@ -7,10 +7,7 @@ public struct SentinelAppStatus {
     public let running: Bool
     public let plistPath: String
     public let appPath: String
-    public let socketPath: String
-    public let notifierSocketPath: String
     public let sentinelSocketPath: String
-    public let notifierSocketReady: Bool
     public let sentinelSocketReady: Bool
 
     public init(
@@ -18,19 +15,14 @@ public struct SentinelAppStatus {
         running: Bool,
         plistPath: String,
         appPath: String,
-        socketPath: String,
         sentinelSocketPath: String = RuntimePaths.sentinelSocketPath,
-        notifierSocketReady: Bool = false,
         sentinelSocketReady: Bool = false
     ) {
         self.installed = installed
         self.running = running
         self.plistPath = plistPath
         self.appPath = appPath
-        self.socketPath = socketPath
-        self.notifierSocketPath = socketPath
         self.sentinelSocketPath = sentinelSocketPath
-        self.notifierSocketReady = notifierSocketReady
         self.sentinelSocketReady = sentinelSocketReady
     }
 }
@@ -44,7 +36,6 @@ struct SentinelAppRuntimePaths {
     let sentinelPlistPath: String
     let sentinelStdoutPath: String
     let sentinelStderrPath: String
-    let notifierSocketPath: String
     let sentinelSocketPath: String
     let daemonSocketPath: String
     let legacyNotifierLabel: String
@@ -60,7 +51,6 @@ struct SentinelAppRuntimePaths {
         sentinelPlistPath: RuntimePaths.sentinelPlistPath,
         sentinelStdoutPath: RuntimePaths.sentinelStdoutPath,
         sentinelStderrPath: RuntimePaths.sentinelStderrPath,
-        notifierSocketPath: RuntimePaths.notifierSocketPath,
         sentinelSocketPath: RuntimePaths.sentinelSocketPath,
         daemonSocketPath: RuntimePaths.daemonSocketPath,
         legacyNotifierLabel: "com.cicada.notifier",
@@ -73,25 +63,25 @@ public final class SentinelAppManager {
     private let runner: any ProcessRunning
     private let fm = FileManager.default
     private let paths: SentinelAppRuntimePaths
-    private let waitForNotifierAttempts: Int
+    private let waitForSentinelAttempts: Int
     private let waitIntervalMicros: useconds_t
 
     public init(runner: any ProcessRunning = ProcessRunner()) {
         self.runner = runner
         self.paths = .live
-        self.waitForNotifierAttempts = 20
+        self.waitForSentinelAttempts = 20
         self.waitIntervalMicros = 100_000
     }
 
     init(
         runner: any ProcessRunning,
         paths: SentinelAppRuntimePaths,
-        waitForNotifierAttempts: Int = 20,
+        waitForSentinelAttempts: Int = 20,
         waitIntervalMicros: useconds_t = 100_000
     ) {
         self.runner = runner
         self.paths = paths
-        self.waitForNotifierAttempts = waitForNotifierAttempts
+        self.waitForSentinelAttempts = waitForSentinelAttempts
         self.waitIntervalMicros = waitIntervalMicros
     }
 
@@ -129,7 +119,7 @@ public final class SentinelAppManager {
         let launchedDirectly = try launchSentinelProcess()
         if launchedDirectly {
             _ = waitForAnySocketReady(
-                paths: [paths.sentinelSocketPath, paths.notifierSocketPath],
+                paths: [paths.sentinelSocketPath],
                 timeoutMs: configuredWaitTimeoutMs(minAttempts: 20)
             )
         }
@@ -155,7 +145,7 @@ public final class SentinelAppManager {
     public func stop() {
         _ = runner.run("/bin/launchctl", args: ["stop", paths.sentinelLabel], timeoutMs: 5_000)
         _ = runner.run("/bin/launchctl", args: ["stop", paths.legacyNotifierLabel], timeoutMs: 5_000)
-        if isSocketReady(paths.sentinelSocketPath) || isSocketReady(paths.notifierSocketPath) {
+        if isSocketReady(paths.sentinelSocketPath) {
             terminateDirectAppInstancesIfRunning()
         }
         waitForSentinelSocketsToClose()
@@ -201,7 +191,7 @@ public final class SentinelAppManager {
             return false
         }
 
-        if current.notifierSocketReady {
+        if current.sentinelSocketReady {
             return true
         }
 
@@ -213,7 +203,7 @@ public final class SentinelAppManager {
         }
 
         return waitForSocketReady(
-            path: paths.notifierSocketPath,
+            path: paths.sentinelSocketPath,
             timeoutMs: configuredWaitTimeoutMs()
         )
     }
@@ -259,10 +249,9 @@ public final class SentinelAppManager {
     public func status() -> SentinelAppStatus {
         let appExists = fm.fileExists(atPath: executablePath(appPath: paths.sentinelAppPath))
         let plistExists = fm.fileExists(atPath: paths.sentinelPlistPath)
-        let notifierSocketReady = isSocketReady(paths.notifierSocketPath)
         let sentinelSocketReady = isSocketReady(paths.sentinelSocketPath)
         let listed: Bool
-        if notifierSocketReady && sentinelSocketReady {
+        if sentinelSocketReady {
             let listResult = runner.run("/bin/launchctl", args: ["list"], timeoutMs: 5_000)
             listed = listResult.code == 0
                 && (listResult.stdout.contains(paths.sentinelLabel)
@@ -270,7 +259,7 @@ public final class SentinelAppManager {
         } else {
             listed = false
         }
-        let running = listed && notifierSocketReady && sentinelSocketReady
+        let running = listed && sentinelSocketReady
         // 兼容直接安装运行的 DMG Cicada.app（无需旧版 LaunchAgent plist）。
         let installed = appExists || (plistExists && appExists) || running
 
@@ -279,9 +268,7 @@ public final class SentinelAppManager {
             running: running,
             plistPath: paths.sentinelPlistPath,
             appPath: paths.sentinelAppPath,
-            socketPath: paths.notifierSocketPath,
             sentinelSocketPath: paths.sentinelSocketPath,
-            notifierSocketReady: notifierSocketReady,
             sentinelSocketReady: sentinelSocketReady
         )
     }
@@ -387,8 +374,6 @@ public final class SentinelAppManager {
           <dict>
             <key>CICADA_DAEMON_SOCKET</key>
             <string>\(paths.daemonSocketPath)</string>
-            <key>CICADA_NOTIFIER_SOCKET</key>
-            <string>\(paths.notifierSocketPath)</string>
             <key>CICADA_SENTINEL_SOCKET</key>
             <string>\(paths.sentinelSocketPath)</string>
           </dict>
@@ -439,8 +424,8 @@ public final class SentinelAppManager {
     }
 
     private func waitForSentinelSocketsToClose() {
-        for _ in 0 ..< waitForNotifierAttempts {
-            if !isSocketReady(paths.notifierSocketPath), !isSocketReady(paths.sentinelSocketPath) {
+        for _ in 0 ..< waitForSentinelAttempts {
+            if !isSocketReady(paths.sentinelSocketPath) {
                 return
             }
             usleep(waitIntervalMicros)
@@ -448,7 +433,7 @@ public final class SentinelAppManager {
     }
 
     private func configuredWaitTimeoutMs(minAttempts: Int? = nil) -> Int {
-        let attempts = minAttempts.map { max(waitForNotifierAttempts, $0) } ?? waitForNotifierAttempts
+        let attempts = minAttempts.map { max(waitForSentinelAttempts, $0) } ?? waitForSentinelAttempts
         let totalMicros = UInt64(max(attempts, 0)) * UInt64(waitIntervalMicros)
         return Int(totalMicros / 1_000)
     }

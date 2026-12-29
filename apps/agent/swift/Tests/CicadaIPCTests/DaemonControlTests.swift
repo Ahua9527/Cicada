@@ -341,7 +341,6 @@ final class DaemonControlTests: XCTestCase {
             environmentVariables,
             [
                 "CICADA_DAEMON_SOCKET": fixture.paths.daemonSocketPath,
-                "CICADA_NOTIFIER_SOCKET": fixture.paths.notifierSocketPath,
                 "CICADA_SENTINEL_SOCKET": fixture.paths.sentinelSocketPath,
             ]
         )
@@ -389,7 +388,7 @@ final class DaemonControlTests: XCTestCase {
         XCTAssertFalse(fixture.runner.calls.contains(.init("/bin/launchctl", ["unload", fixture.paths.sentinelPlistPath])))
     }
 
-    func testSentinelEnsureStartedWaitsForNotifierSocketInsteadOfControlSocketOnly() throws {
+    func testSentinelStatusIgnoresStaleControlSocketFile() throws {
         let fixture = try SentinelAppManagerFixture()
         try fixture.createInstalledSentinel()
         try FileManager.default.createDirectory(
@@ -399,44 +398,27 @@ final class DaemonControlTests: XCTestCase {
         FileManager.default.createFile(atPath: fixture.paths.sentinelSocketPath, contents: Data())
         fixture.runner.listStdout = fixture.paths.sentinelLabel
 
-        XCTAssertFalse(fixture.manager.ensureStarted())
-    }
-
-    func testSentinelStatusIgnoresStaleNotifierSocketFile() throws {
-        let fixture = try SentinelAppManagerFixture()
-        try fixture.createInstalledSentinel()
-        try FileManager.default.createDirectory(
-            atPath: (fixture.paths.notifierSocketPath as NSString).deletingLastPathComponent,
-            withIntermediateDirectories: true
-        )
-        FileManager.default.createFile(atPath: fixture.paths.notifierSocketPath, contents: Data())
-        fixture.runner.listStdout = fixture.paths.sentinelLabel
-
         let status = fixture.manager.status()
 
-        XCTAssertFalse(status.notifierSocketReady)
+        XCTAssertFalse(status.sentinelSocketReady)
         XCTAssertFalse(status.running)
         XCTAssertFalse(fixture.manager.ensureStarted())
     }
 
-    func testSentinelStatusRequiresNotifierAndControlSockets() throws {
+    func testSentinelStatusRequiresControlSocket() throws {
         let fixture = try SentinelAppManagerFixture()
         try fixture.createInstalledSentinel()
         fixture.runner.listStdout = fixture.paths.sentinelLabel
 
-        let notifierServer = try UnixSocketServer(path: fixture.paths.notifierSocketPath)
         var status = fixture.manager.status()
-        XCTAssertTrue(status.notifierSocketReady)
         XCTAssertFalse(status.sentinelSocketReady)
         XCTAssertFalse(status.running)
 
         let sentinelServer = try UnixSocketServer(path: fixture.paths.sentinelSocketPath)
         status = fixture.manager.status()
-        XCTAssertTrue(status.notifierSocketReady)
         XCTAssertTrue(status.sentinelSocketReady)
         XCTAssertTrue(status.running)
 
-        _ = notifierServer
         _ = sentinelServer
     }
 
@@ -444,15 +426,12 @@ final class DaemonControlTests: XCTestCase {
         let fixture = try SentinelAppManagerFixture()
         fixture.runner.listStdout = "12345\t0\tapplication.com.ahua.cicada.999999.1000000"
 
-        let notifierServer = try UnixSocketServer(path: fixture.paths.notifierSocketPath)
         let sentinelServer = try UnixSocketServer(path: fixture.paths.sentinelSocketPath)
         let status = fixture.manager.status()
 
-        XCTAssertTrue(status.notifierSocketReady)
         XCTAssertTrue(status.sentinelSocketReady)
         XCTAssertTrue(status.running)
 
-        _ = notifierServer
         _ = sentinelServer
     }
 
@@ -527,7 +506,6 @@ private final class SentinelAppManagerFixture {
             sentinelPlistPath: launchAgentsDir.appendingPathComponent("com.cicada.sentinel.test.plist").path,
             sentinelStdoutPath: cicadaHome.appendingPathComponent("sentinel.stdout.log").path,
             sentinelStderrPath: cicadaHome.appendingPathComponent("sentinel.stderr.log").path,
-            notifierSocketPath: runDir.appendingPathComponent("notifier.sock").path,
             sentinelSocketPath: runDir.appendingPathComponent("sentinel.sock").path,
             daemonSocketPath: runDir.appendingPathComponent("daemon.sock").path,
             legacyNotifierLabel: "com.cicada.notifier.test",
@@ -538,7 +516,7 @@ private final class SentinelAppManagerFixture {
         manager = SentinelAppManager(
             runner: runner,
             paths: paths,
-            waitForNotifierAttempts: 1,
+            waitForSentinelAttempts: 1,
             waitIntervalMicros: 0
         )
     }

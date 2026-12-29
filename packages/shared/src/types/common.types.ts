@@ -114,7 +114,6 @@ export interface CicadaAgentConfig {
   relayURL: string;
   deviceId: string;
   autoConnect: boolean;
-  showNotifications: boolean;
   enableAutoReconnect?: boolean;
   reconnectInterval?: number;
   maxReconnectAttempts?: number;

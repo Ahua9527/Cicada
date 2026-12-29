@@ -130,7 +130,6 @@ public final class CicadaCLI {
     private let sleepHoldManager: any SleepHoldManaging
     private let daemonControlClient: any DaemonControlClienting
     private let commandExecutor: any LocalCommandExecuting
-    private let notifier: any NotifierSending
     private let nativeCapabilities: () -> [String: Any]
     private let runtimeSnapshotLoader: () -> [String: Any]?
 
@@ -142,7 +141,6 @@ public final class CicadaCLI {
             sleepHoldManager: SleepHoldServiceManager(),
             daemonControlClient: UdsDaemonControlClient(),
             commandExecutor: MacOSCommandGateway(),
-            notifier: UdsNotifier(autoStart: false),
             nativeCapabilities: { NativeCapabilityReporter().snapshot().dictionary() },
             runtimeSnapshotLoader: Self.loadDaemonRuntimeSnapshot
         )
@@ -155,7 +153,6 @@ public final class CicadaCLI {
         sleepHoldManager: any SleepHoldManaging,
         daemonControlClient: any DaemonControlClienting,
         commandExecutor: any LocalCommandExecuting,
-        notifier: any NotifierSending = UdsNotifier(),
         nativeCapabilities: @escaping () -> [String: Any],
         runtimeSnapshotLoader: @escaping () -> [String: Any]?
     ) {
@@ -165,7 +162,6 @@ public final class CicadaCLI {
         self.sleepHoldManager = sleepHoldManager
         self.daemonControlClient = daemonControlClient
         self.commandExecutor = commandExecutor
-        self.notifier = notifier
         self.nativeCapabilities = nativeCapabilities
         self.runtimeSnapshotLoader = runtimeSnapshotLoader
     }
@@ -250,7 +246,8 @@ public final class CicadaCLI {
             let config = configStore.exists() ? try configStore.load() : CicadaConfig.defaultConfig()
             var updated = config
             if let relayURL {
-                updated.relayURL = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                let normalized = RelayURLNormalizer.normalize(relayURL)
+                updated.relayURL = normalized.isEmpty ? RelayURLNormalizer.placeholderRelayURL : normalized
                 updated.autoConnect = !updated.isPlaceholderRelayURL
             }
             let trimmedEnrollment = enrollmentCode?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -536,16 +533,6 @@ public final class CicadaCLI {
             result = base
         } else {
             result = commandExecutor.execute(command: command, params: params)
-        }
-        if let config = try? configStore.load(), config.showNotifications {
-            let level: NotificationLevel = result.success ? .success : .error
-            _ = notifier.notifyQuick(
-                source: "cli",
-                level: level,
-                title: NotificationTitles.command(command),
-                message: result.message,
-                durationMs: 2500
-            )
         }
         return cliResult(from: result)
     }
@@ -866,7 +853,6 @@ public final class CicadaCLI {
             "relayURL": config.relayURL,
             "deviceId": config.deviceId,
             "autoConnect": config.autoConnect,
-            "showNotifications": config.showNotifications,
             "enableAutoReconnect": config.enableAutoReconnect,
             "reconnectInterval": config.reconnectInterval,
             "heartbeatInterval": config.heartbeatInterval,
@@ -889,9 +875,6 @@ public final class CicadaCLI {
             "running": status.running,
             "plistPath": status.plistPath,
             "appPath": status.appPath,
-            "socketPath": status.socketPath,
-            "notifierSocketPath": status.notifierSocketPath,
-            "notifierSocketReady": status.notifierSocketReady,
             "controlSocketPath": status.sentinelSocketPath,
             "controlSocketReady": status.sentinelSocketReady,
         ]

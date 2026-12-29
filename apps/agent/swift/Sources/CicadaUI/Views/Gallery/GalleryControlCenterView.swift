@@ -51,6 +51,7 @@ struct GalleryControlCenterView: View {
     @Environment(\.launchAtLoginToggle) private var launchAtLoginToggle
     @Environment(\.interfaceLanguageStore) private var languageStore
     @Environment(\.menuBarIconStore) private var menuBarIconStore
+    @Environment(\.appUpdateStore) private var appUpdateStore
     @Environment(\.folderActions) private var folderActions
     @Environment(\.runStartupChecks) private var runStartupChecks
     @Environment(\.copyTextToPasteboard) private var copyTextToPasteboard
@@ -162,7 +163,36 @@ struct GalleryControlCenterView: View {
 
     private func syncRelayURLDraftFromConfig() {
         let raw = config.draft.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        relayURLDraft = (raw.lowercased() == "https://example.com") ? "" : raw
+        relayURLDraft = (raw.lowercased() == RelayURLNormalizer.placeholderRelayURL) ? "" : raw
+    }
+
+    private var defaultRelayOptionURL: String {
+        RelayURLNormalizer.configuredDefaultRelayURL() ?? RelayURLNormalizer.defaultReleaseRelayURL
+    }
+
+    private func saveConnectionFromUI() {
+        guard !isSavingConnection else { return }
+        let normalized = RelayURLNormalizer.normalize(relayURLDraft)
+        if !normalized.isEmpty {
+            relayURLDraft = normalized
+        }
+        Task {
+            await appModel.config.saveConnection(relayURL: relayURLDraft)
+            switch appModel.config.connectionSaveState {
+            case .ok:
+                syncRelayURLDraftFromConfig()
+                let message = appModel.config.draft.isPlaceholderRelayURL
+                    ? "已关闭远程转发，仅使用同网直连"
+                    : "远程地址已保存"
+                connectionSaveBanner = (true, message)
+                appModel.localInstrument.toastMessage = message
+                appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
+            case let .err(msg):
+                connectionSaveBanner = (false, msg)
+            default:
+                break
+            }
+        }
     }
 
     private var isSavingConnection: Bool {
@@ -966,11 +996,14 @@ struct GalleryControlCenterView: View {
 
                 VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s2) {
                     HStack(spacing: DesignMetrics.Spacing.s3) {
-                        TextField("远程服务地址", text: $relayURLDraft)
+                        TextField(defaultRelayOptionURL, text: $relayURLDraft)
                             .textFieldStyle(.plain)
                             .font(CicadaTypography.code)
                             .foregroundStyle(inkPrimary)
                             .focused($relayURLFocused)
+                            .onSubmit {
+                                saveConnectionFromUI()
+                            }
                             .padding(.horizontal, DesignMetrics.Spacing.s4)
                             .frame(height: 42)
                             .background(recessedWell)
@@ -989,24 +1022,7 @@ struct GalleryControlCenterView: View {
                             .animation(CicadaMotion.focusGlow, value: relayURLFocused)
 
                         Button {
-                            guard !isSavingConnection else { return }
-                            Task {
-                                await appModel.config.saveConnection(relayURL: relayURLDraft)
-                                switch appModel.config.connectionSaveState {
-                                case .ok:
-                                    syncRelayURLDraftFromConfig()
-                                    let message = appModel.config.draft.isPlaceholderRelayURL
-                                        ? "已关闭远程转发，仅使用同网直连"
-                                        : "远程地址已保存"
-                                    connectionSaveBanner = (true, message)
-                                    appModel.localInstrument.toastMessage = message
-                                    appModel.localInstrument.refreshFromHost(deviceId: appModel.config.draft.deviceId)
-                                case let .err(msg):
-                                    connectionSaveBanner = (false, msg)
-                                default:
-                                    break
-                                }
-                            }
+                            saveConnectionFromUI()
                         } label: {
                             HStack(spacing: 6) {
                                 if isSavingConnection {
@@ -1020,6 +1036,24 @@ struct GalleryControlCenterView: View {
                         }
                         .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 42, cornerRadius: DesignMetrics.Radius.md))
                         .disabled(isSavingConnection)
+                    }
+
+                    if RelayURLNormalizer.normalize(relayURLDraft).lowercased() != defaultRelayOptionURL.lowercased() {
+                        HStack(spacing: DesignMetrics.Spacing.s2) {
+                            Text("可直接填写域名（自动补齐 https://），或")
+                                .font(CicadaTypography.caption)
+                                .foregroundStyle(inkTertiary)
+                            Button {
+                                relayURLDraft = defaultRelayOptionURL
+                                saveConnectionFromUI()
+                            } label: {
+                                Text("使用默认地址（\(defaultRelayOptionURL.replacingOccurrences(of: "https://", with: ""))）")
+                                    .font(CicadaTypography.caption)
+                                    .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isSavingConnection)
+                        }
                     }
 
                     if let banner = connectionSaveBanner {
@@ -1532,6 +1566,18 @@ struct GalleryControlCenterView: View {
                     }
                     .padding(.vertical, 9)
 
+                    if let appUpdateStore {
+                        Rectangle().fill(hairline).frame(height: 1)
+
+                        UnifiedAppUpdateRow(
+                            store: appUpdateStore,
+                            isDark: isDark,
+                            inkPrimary: inkPrimary,
+                            inkSecondary: inkSecondary
+                        )
+                        .padding(.vertical, 9)
+                    }
+
                     if let openSetupGuide {
                         Rectangle().fill(hairline).frame(height: 1)
 
@@ -2018,6 +2064,34 @@ private struct UnifiedMenuBarIconToggle: View {
 
     var body: some View {
         CicadaFluidToggle(isOn: $store.isVisible, isDark: isDark, width: 46, height: 25)
+    }
+}
+
+private struct UnifiedAppUpdateRow: View {
+    @ObservedObject var store: AppUpdateStore
+    let isDark: Bool
+    let inkPrimary: Color
+    let inkSecondary: Color
+
+    var body: some View {
+        HStack(spacing: DesignMetrics.Spacing.s3) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("软件更新")
+                    .font(CicadaTypography.bodyStrong)
+                    .foregroundStyle(inkPrimary)
+                Text(store.currentVersion.isEmpty ? "通过 AOTA 自动检查新版本" : "当前版本 \(store.currentVersion)")
+                    .font(CicadaTypography.caption)
+                    .foregroundStyle(inkSecondary)
+            }
+            Spacer()
+            Button {
+                store.checkForUpdates()
+            } label: {
+                Text("检查更新").padding(.horizontal, DesignMetrics.Spacing.s3)
+            }
+            .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 30))
+            .disabled(!store.canCheckForUpdates)
+        }
     }
 }
 

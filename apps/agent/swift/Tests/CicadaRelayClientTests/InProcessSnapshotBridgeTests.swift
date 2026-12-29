@@ -16,7 +16,6 @@ final class InProcessSnapshotBridgeTests: XCTestCase {
         let statePath = dir.appendingPathComponent("state.json").path
         let logPath = dir.appendingPathComponent("daemon.log").path
         let socketPath = dir.appendingPathComponent("d.sock").path
-        let notifierPath = dir.appendingPathComponent("n.sock").path
 
         let configStore = ConfigStore(path: configPath)
         let config = try configStore.initializeLocalDefaultIfNeeded()
@@ -78,7 +77,6 @@ final class InProcessSnapshotBridgeTests: XCTestCase {
             grantStore: grantStore,
             identityStore: identityStore,
             daemonSocketPath: socketPath,
-            notifierSocketPath: notifierPath,
             daemonLogPath: logPath,
             daemonStatePath: statePath,
             enableLocalNetworkServer: false

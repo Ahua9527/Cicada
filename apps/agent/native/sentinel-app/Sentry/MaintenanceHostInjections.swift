@@ -282,6 +282,7 @@ struct HostMaintenanceInjectionsModifier: ViewModifier {
             .environment(\.cameraAuthorizationStatus, MaintenanceHostInjections.cameraAuthorizationStatus)
             .environment(\.interfaceLanguageStore, .shared)
             .environment(\.menuBarIconStore, .shared)
+            .environment(\.appUpdateStore, AppUpdateController.shared.uiStore)
             .environment(\.requestCameraPermission) {
                 await MaintenanceHostInjections.requestCameraPermission()
             }

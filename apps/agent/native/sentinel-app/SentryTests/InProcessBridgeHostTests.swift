@@ -19,7 +19,6 @@ final class InProcessBridgeHostTests: XCTestCase {
             grantStore: ClientGrantStore(path: dir.appendingPathComponent("grants.json").path),
             identityStore: RelayIdentityStore(path: dir.appendingPathComponent("identity.json").path),
             daemonSocketPath: dir.appendingPathComponent("d.sock").path,
-            notifierSocketPath: dir.appendingPathComponent("n.sock").path,
             daemonLogPath: dir.appendingPathComponent("daemon.log").path,
             daemonStatePath: dir.appendingPathComponent("state.json").path,
             enableLocalNetworkServer: false
@@ -111,7 +110,6 @@ final class InProcessBridgeHostTests: XCTestCase {
             grantStore: ClientGrantStore(path: dir.appendingPathComponent("grants.json").path),
             identityStore: RelayIdentityStore(path: dir.appendingPathComponent("identity.json").path),
             daemonSocketPath: dir.appendingPathComponent("d.sock").path,
-            notifierSocketPath: dir.appendingPathComponent("n.sock").path,
             daemonLogPath: dir.appendingPathComponent("daemon.log").path,
             daemonStatePath: dir.appendingPathComponent("state.json").path,
             enableLocalNetworkServer: false

@@ -36,9 +36,7 @@ private final class FakeSentinelAppManager: SentinelAppManaging {
         running: true,
         plistPath: "/tmp/sentinel.plist",
         appPath: "/Applications/Cicada.app",
-        socketPath: "/tmp/notifier.sock",
         sentinelSocketPath: "/tmp/sentinel.sock",
-        notifierSocketReady: true,
         sentinelSocketReady: true
     )
     var recordCall: ((String) -> Void)?
@@ -253,6 +251,17 @@ final class CicadaCLITests: XCTestCase {
         XCTAssertTrue(result.stdout.contains("cicada start"))
     }
 
+    func testSetupAutoCompletesBareRelayHostname() throws {
+        let fixture = CLIFixture()
+
+        let result = fixture.cli.run(arguments: ["setup", "--relay-url", "cicada-relay.ahua.space"])
+
+        XCTAssertEqual(result.exitCode, 0)
+        let config = try fixture.configStore.load()
+        XCTAssertEqual(config.relayURL, "https://cicada-relay.ahua.space")
+        XCTAssertTrue(config.autoConnect)
+    }
+
     func testSetupWithRelayURLMigratesLegacyApiKeyConfig() throws {
         let fixture = CLIFixture()
         let raw = """
@@ -294,7 +303,7 @@ final class CicadaCLITests: XCTestCase {
             running: false,
             plistPath: "/tmp/sentinel.plist",
             appPath: "/Applications/Cicada.app",
-            socketPath: "/tmp/notifier.sock"
+            sentinelSocketPath: "/tmp/sentinel.sock"
         )
 
         let result = fixture.cli.run(arguments: ["start"])
@@ -316,8 +325,8 @@ final class CicadaCLITests: XCTestCase {
         XCTAssertNotNil(object["config"])
         XCTAssertNotNil(object["daemon"])
         let sentinel = try XCTUnwrap(object["sentinel"] as? [String: Any])
-        XCTAssertEqual(sentinel["notifierSocketPath"] as? String, "/tmp/notifier.sock")
-        XCTAssertEqual(sentinel["notifierSocketReady"] as? Bool, true)
+        XCTAssertNil(sentinel["notifierSocketPath"])
+        XCTAssertNil(sentinel["notifierSocketReady"])
         XCTAssertEqual(sentinel["controlSocketPath"] as? String, "/tmp/sentinel.sock")
         XCTAssertEqual(sentinel["controlSocketReady"] as? Bool, true)
         XCTAssertNotNil(object["nativeCapabilities"])

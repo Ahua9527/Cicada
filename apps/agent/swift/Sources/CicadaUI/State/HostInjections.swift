@@ -305,6 +305,52 @@ extension EnvironmentValues {
     }
 }
 
+// MARK: - App Updates (Sparkle)
+
+@MainActor
+public final class AppUpdateStore: ObservableObject {
+    @Published public var canCheckForUpdates: Bool
+    @Published public var automaticallyChecksForUpdates: Bool {
+        didSet {
+            guard oldValue != automaticallyChecksForUpdates else { return }
+            onAutomaticChecksChange(automaticallyChecksForUpdates)
+        }
+    }
+
+    public let currentVersion: String
+    private let onCheckForUpdates: () -> Void
+    private let onAutomaticChecksChange: (Bool) -> Void
+
+    public init(
+        currentVersion: String,
+        canCheckForUpdates: Bool = false,
+        automaticallyChecksForUpdates: Bool = true,
+        onCheckForUpdates: @escaping () -> Void = {},
+        onAutomaticChecksChange: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.currentVersion = currentVersion
+        self.canCheckForUpdates = canCheckForUpdates
+        self.automaticallyChecksForUpdates = automaticallyChecksForUpdates
+        self.onCheckForUpdates = onCheckForUpdates
+        self.onAutomaticChecksChange = onAutomaticChecksChange
+    }
+
+    public func checkForUpdates() {
+        onCheckForUpdates()
+    }
+}
+
+private struct AppUpdateStoreKey: EnvironmentKey {
+    static let defaultValue: AppUpdateStore? = nil
+}
+
+extension EnvironmentValues {
+    public var appUpdateStore: AppUpdateStore? {
+        get { self[AppUpdateStoreKey.self] }
+        set { self[AppUpdateStoreKey.self] = newValue }
+    }
+}
+
 // MARK: - Open Control Center
 
 private struct OpenControlCenterKey: EnvironmentKey {

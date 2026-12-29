@@ -8,7 +8,6 @@ The AppKit/SwiftUI host lives in `native/sentinel-app` and builds `/Applications
 
 - In-process `CicadaDaemonRuntime` (`EmbeddedDaemonHost`) for Relay outbound WebSocket, Bonjour/LAN/VPN local control (`_cicada._tcp`), and `~/.cicada/run/daemon.sock` — requiring zero manual `SMAppService.agent` background approval.
 - Sentinel control socket (`~/.cicada/run/sentinel.sock`) for Away Sentry, SkyLight lock-screen overlay, and full-screen optical Privacy Shield windows.
-- Notch notification socket (`~/.cicada/run/notifier.sock`) for dynamic-island style status banners.
 
 Bundled helper binaries (`cicada`, `cicada-agent`, `cicada-sleephold`) are embedded under `Contents/Helpers`, and `Contents/Library/LaunchDaemons/com.cicada.sleephold.plist` supports one-click `SMAppService.daemon` registration for MacBook lid-close sleep prevention. `~/.cicada` is reserved strictly for user config, logs, sockets, and runtime state.
 

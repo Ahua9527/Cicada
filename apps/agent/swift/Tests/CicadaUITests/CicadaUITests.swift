@@ -435,6 +435,29 @@ final class CicadaUITests: XCTestCase {
         XCTAssertEqual(model.draft.deviceId, "MAC_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
     }
 
+    @MainActor
+    func testSaveConnectionAutoCompletesBareRelayHostname() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let configPath = directory.appendingPathComponent("config.json").path
+        let store = ConfigStore(path: configPath)
+        _ = try store.initializeLocalDefaultIfNeeded(defaultRelayURL: nil)
+
+        let model = ConfigModel(
+            store: store,
+            sentryStore: SentryConfigStore(path: directory.appendingPathComponent("sentry-config.json").path)
+        )
+
+        await model.saveConnection(relayURL: "cicada-relay.ahua.space")
+
+        XCTAssertEqual(model.connectionSaveState, .ok)
+        XCTAssertEqual(model.draft.relayURL, "https://cicada-relay.ahua.space")
+        XCTAssertTrue(model.draft.autoConnect)
+        let reloaded = try store.load()
+        XCTAssertEqual(reloaded.relayURL, "https://cicada-relay.ahua.space")
+        XCTAssertTrue(reloaded.autoConnect)
+    }
+
     func testFolderActionDoesNotRequireHoldByDefault() {
         let action = FolderAction(systemImage: "trash", label: "Clear", isDanger: true, action: {})
 

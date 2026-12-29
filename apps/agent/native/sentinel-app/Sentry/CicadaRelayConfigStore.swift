@@ -1,3 +1,4 @@
+import CicadaCore
 import Darwin
 import Foundation
 
@@ -5,7 +6,6 @@ struct CicadaRelayConfig: Codable, Equatable {
     var relayURL: String
     var deviceId: String
     var autoConnect: Bool
-    var showNotifications: Bool
     var enableAutoReconnect: Bool
     var reconnectInterval: Int
     var heartbeatInterval: Int
@@ -13,10 +13,9 @@ struct CicadaRelayConfig: Codable, Equatable {
 
     static func defaultConfig() -> CicadaRelayConfig {
         CicadaRelayConfig(
-            relayURL: "https://example.com",
+            relayURL: RelayURLNormalizer.placeholderRelayURL,
             deviceId: generateDeviceId(),
             autoConnect: true,
-            showNotifications: true,
             enableAutoReconnect: true,
             reconnectInterval: 5000,
             heartbeatInterval: 30000,
@@ -83,7 +82,7 @@ final class CicadaRelayConfigStore {
 
     @discardableResult
     func saveRelayURL(_ rawRelayURL: String) throws -> CicadaRelayConfig {
-        let relayURL = rawRelayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let relayURL = RelayURLNormalizer.normalize(rawRelayURL)
         try validateRelayURL(relayURL)
 
         var config = try loadOrCreate()

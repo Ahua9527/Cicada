@@ -16,21 +16,6 @@ private final class MockCommandGateway: CommandExecuting {
     }
 }
 
-private final class MockNotifier: NotifierSending {
-    private(set) var notifyCount = 0
-
-    func notifyQuick(
-        source: String,
-        level: NotificationLevel,
-        title: String,
-        message: String?,
-        durationMs: Int?
-    ) -> NotifyResponse {
-        notifyCount += 1
-        return NotifyResponse(ok: true)
-    }
-}
-
 final class RelayDaemonServiceTests: XCTestCase {
     func testConnectionLifecycleChoosesStopOrReconnect() {
         XCTAssertEqual(
@@ -150,8 +135,7 @@ final class RelayDaemonServiceTests: XCTestCase {
     func testStartStaysIdleWhenAutoConnectDisabled() {
         let config = makeConfig(autoConnect: false)
         let commandGateway = MockCommandGateway()
-        let notifier = MockNotifier()
-        let service = RelayDaemonService(config: config, commandGateway: commandGateway, notifier: notifier)
+        let service = RelayDaemonService(config: config, commandGateway: commandGateway)
 
         service.start()
 
@@ -161,68 +145,33 @@ final class RelayDaemonServiceTests: XCTestCase {
         service.stop()
     }
 
-    func testShowNotificationsDisabledSkipsNotifierOnCommand() throws {
-        let config = makeConfig(autoConnect: false, showNotifications: false)
+    func testPongMessageDoesNotExecuteCommand() {
+        let config = makeConfig(autoConnect: false)
         let commandGateway = MockCommandGateway()
-        let notifier = MockNotifier()
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-grant-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let grantStore = ClientGrantStore(path: tempDir.appendingPathComponent("client-grants.json").path)
-        let grant = try grantStore.create(
-            deviceId: config.deviceId,
-            name: "test",
-            commands: ["ping"],
-            ttlMs: 60_000
-        ).grant
-        let service = RelayDaemonService(
-            config: config,
-            commandGateway: commandGateway,
-            notifier: notifier,
-            clientGrantStore: grantStore
-        )
-
-        service.debugHandleRawMessage("""
-        {"type":"control_command","id":"req-1","data":{"requestId":"req-1","grantId":"\(grant.grantId)","command":"ping"}}
-        """)
-
-        XCTAssertEqual(commandGateway.executedCommands, ["ping"])
-        XCTAssertEqual(notifier.notifyCount, 0)
-
-        service.stop()
-    }
-
-    func testPongMessageDoesNotExecuteCommandOrNotify() {
-        let config = makeConfig(autoConnect: false, showNotifications: true)
-        let commandGateway = MockCommandGateway()
-        let notifier = MockNotifier()
-        let service = RelayDaemonService(config: config, commandGateway: commandGateway, notifier: notifier)
+        let service = RelayDaemonService(config: config, commandGateway: commandGateway)
 
         service.debugHandleRawMessage("{\"type\":\"pong\",\"timestamp\":123,\"data\":{\"deviceId\":\"MAC_0123456789ABCDEF0123456789ABCDEF\"}}")
 
         XCTAssertEqual(commandGateway.executedCommands, [])
-        XCTAssertEqual(notifier.notifyCount, 0)
 
         service.stop()
     }
 
-    func testGrantUpdateAckDoesNotExecuteCommandOrNotify() {
-        let config = makeConfig(autoConnect: false, showNotifications: true)
+    func testGrantUpdateAckDoesNotExecuteCommand() {
+        let config = makeConfig(autoConnect: false)
         let commandGateway = MockCommandGateway()
-        let notifier = MockNotifier()
-        let service = RelayDaemonService(config: config, commandGateway: commandGateway, notifier: notifier)
+        let service = RelayDaemonService(config: config, commandGateway: commandGateway)
 
         service.debugHandleRawMessage("{\"type\":\"grant_update_ack\",\"ok\":true,\"sent_at\":123}")
 
         XCTAssertEqual(commandGateway.executedCommands, [])
-        XCTAssertEqual(notifier.notifyCount, 0)
 
         service.stop()
     }
 
     func testControlCommandExecutesAndReturnsPlainResult() throws {
-        let config = makeConfig(autoConnect: false, showNotifications: false)
+        let config = makeConfig(autoConnect: false)
         let commandGateway = MockCommandGateway()
-        let notifier = MockNotifier()
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-grant-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let grantStore = ClientGrantStore(path: tempDir.appendingPathComponent("client-grants.json").path)
@@ -235,7 +184,6 @@ final class RelayDaemonServiceTests: XCTestCase {
         let service = RelayDaemonService(
             config: config,
             commandGateway: commandGateway,
-            notifier: notifier,
             clientGrantStore: grantStore
         )
 
@@ -256,7 +204,7 @@ final class RelayDaemonServiceTests: XCTestCase {
     }
 
     func testControlCommandDeniedByScopeDoesNotExecute() throws {
-        let config = makeConfig(autoConnect: false, showNotifications: false)
+        let config = makeConfig(autoConnect: false)
         let commandGateway = MockCommandGateway()
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-grant-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -270,7 +218,6 @@ final class RelayDaemonServiceTests: XCTestCase {
         let service = RelayDaemonService(
             config: config,
             commandGateway: commandGateway,
-            notifier: MockNotifier(),
             clientGrantStore: grantStore
         )
 
@@ -288,12 +235,11 @@ final class RelayDaemonServiceTests: XCTestCase {
     }
 
     func testExecuteLocalCommandUsesCommandGateway() {
-        let config = makeConfig(autoConnect: false, showNotifications: false)
+        let config = makeConfig(autoConnect: false)
         let commandGateway = MockCommandGateway()
         let service = RelayDaemonService(
             config: config,
-            commandGateway: commandGateway,
-            notifier: MockNotifier()
+            commandGateway: commandGateway
         )
 
         let result = service.executeLocalCommand("work_session_start")
@@ -306,15 +252,13 @@ final class RelayDaemonServiceTests: XCTestCase {
     func testConnectionTimeoutTransitionsToReconnectWait() {
         let config = makeConfig(
             autoConnect: true,
-            showNotifications: true,
             enableAutoReconnect: true,
             reconnectInterval: 5000,
             connectionTimeout: 2000
         )
         let service = RelayDaemonService(
             config: config,
-            commandGateway: MockCommandGateway(),
-            notifier: MockNotifier()
+            commandGateway: MockCommandGateway()
         )
 
         service.debugSetConnectionState(.connected)
@@ -329,15 +273,13 @@ final class RelayDaemonServiceTests: XCTestCase {
     func testStaleTaskPongTimeoutDoesNotTearDownActiveConnection() {
         let config = makeConfig(
             autoConnect: true,
-            showNotifications: false,
             enableAutoReconnect: true,
             reconnectInterval: 5000,
             connectionTimeout: 2000
         )
         let service = RelayDaemonService(
             config: config,
-            commandGateway: MockCommandGateway(),
-            notifier: MockNotifier()
+            commandGateway: MockCommandGateway()
         )
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
@@ -360,68 +302,6 @@ final class RelayDaemonServiceTests: XCTestCase {
         service.debugCheckConnectionHealth(now: Date(timeIntervalSince1970: 10), expectedTask: currentTask)
         XCTAssertEqual(service.connectionState, .reconnectWait)
 
-        service.stop()
-    }
-
-    func testControlResultIsSentBeforeSlowNotifierCompletes() throws {
-        final class SlowMockNotifier: NotifierSending {
-            private let lock = NSLock()
-            let exp: XCTestExpectation
-            let delayMs: Int
-            private(set) var calls = 0
-            init(delayMs: Int, exp: XCTestExpectation) {
-                self.delayMs = delayMs
-                self.exp = exp
-            }
-            func notifyQuick(
-                source: String,
-                level: NotificationLevel,
-                title: String,
-                message: String?,
-                durationMs: Int?
-            ) -> NotifyResponse {
-                usleep(useconds_t(delayMs * 1000))
-                lock.withLock { calls += 1 }
-                exp.fulfill()
-                return NotifyResponse(ok: true)
-            }
-        }
-
-        let config = makeConfig(autoConnect: false, showNotifications: true)
-        let commandGateway = MockCommandGateway()
-        let notifyExp = expectation(description: "async notifier completes in background")
-        let slowNotifier = SlowMockNotifier(delayMs: 250, exp: notifyExp)
-
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-nonblock-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let grantStore = ClientGrantStore(path: tempDir.appendingPathComponent("client-grants.json").path)
-        let grant = try grantStore.create(
-            deviceId: config.deviceId,
-            name: "test",
-            commands: ["ping"],
-            ttlMs: 60_000
-        ).grant
-        let service = RelayDaemonService(
-            config: config,
-            commandGateway: commandGateway,
-            notifier: slowNotifier,
-            clientGrantStore: grantStore,
-            statePath: tempDir.appendingPathComponent("daemon.state.json").path
-        )
-
-        let t0 = Date()
-        service.debugHandleRawMessage("""
-        {"type":"control_command","id":"req-fast","data":{"requestId":"req-fast","grantId":"\(grant.grantId)","command":"ping"}}
-        """)
-        let elapsed = Date().timeIntervalSince(t0)
-
-        // Reply MUST already be queued without waiting for the 250ms notifier stall.
-        XCTAssertEqual(service.debugOutgoingMessages().count, 1)
-        XCTAssertLessThan(elapsed, 0.1, "control_result must not block on UdsNotifier")
-
-        // Background notification still gets delivered asynchronously.
-        wait(for: [notifyExp], timeout: 1.5)
-        XCTAssertEqual(slowNotifier.calls, 1)
         service.stop()
     }
 
@@ -478,9 +358,8 @@ final class RelayDaemonServiceTests: XCTestCase {
         let statePath = tempDir.appendingPathComponent("daemon.state.json").path
 
         let service = RelayDaemonService(
-            config: makeConfig(autoConnect: false, showNotifications: false),
+            config: makeConfig(autoConnect: false),
             commandGateway: MockCommandGateway(),
-            notifier: MockNotifier(),
             statePath: statePath
         )
 
@@ -515,7 +394,6 @@ final class RelayDaemonServiceTests: XCTestCase {
 
     private func makeConfig(
         autoConnect: Bool,
-        showNotifications: Bool = true,
         enableAutoReconnect: Bool = true,
         reconnectInterval: Int = 5000,
         connectionTimeout: Int = 10000
@@ -524,7 +402,6 @@ final class RelayDaemonServiceTests: XCTestCase {
             relayURL: "https://relay.example.com",
             deviceId: "MAC_0123456789ABCDEF0123456789ABCDEF",
             autoConnect: autoConnect,
-            showNotifications: showNotifications,
             enableAutoReconnect: enableAutoReconnect,
             reconnectInterval: reconnectInterval,
             heartbeatInterval: 30000,

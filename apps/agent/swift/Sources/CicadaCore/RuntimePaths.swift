@@ -26,7 +26,6 @@ public enum RuntimePaths {
     public static let localPolicyPath = cicadaHome + "/local-policy.json"
     public static let agentIdentityPath = cicadaHome + "/agent.identity.json"
     public static let clientGrantPath = cicadaHome + "/client-grants.json"
-    public static let notifierSocketPath = runDir + "/notifier.sock"
     public static let daemonSocketPath = runDir + "/daemon.sock"
     public static let sentinelSocketPath = runDir + "/sentinel.sock"
     public static let sentinelAppPath = applicationsDir + "/" + sentinelAppName

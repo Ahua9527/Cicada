@@ -186,12 +186,12 @@ public final class ConfigModel: ObservableObject {
         }
         do {
             var latest = store.exists() ? try store.load() : draft
-            let trimmedURL = (relayURL ?? draft.relayURL).trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedURL.isEmpty {
-                latest.relayURL = "https://example.com"
+            let normalizedURL = RelayURLNormalizer.normalize(relayURL ?? draft.relayURL)
+            if normalizedURL.isEmpty {
+                latest.relayURL = RelayURLNormalizer.placeholderRelayURL
                 latest.autoConnect = false
             } else {
-                latest.relayURL = trimmedURL
+                latest.relayURL = normalizedURL
                 latest.autoConnect = !latest.isPlaceholderRelayURL
             }
             try store.save(latest)
@@ -284,7 +284,6 @@ public final class ConfigModel: ObservableObject {
         lhs.relayURL == rhs.relayURL
             && lhs.deviceId == rhs.deviceId
             && lhs.autoConnect == rhs.autoConnect
-            && lhs.showNotifications == rhs.showNotifications
             && lhs.enableAutoReconnect == rhs.enableAutoReconnect
             && lhs.reconnectInterval == rhs.reconnectInterval
             && lhs.heartbeatInterval == rhs.heartbeatInterval

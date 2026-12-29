@@ -12,7 +12,6 @@ final class CicadaDaemonRuntimeTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let socketPath = dir.appendingPathComponent("d.sock").path
-        let notifierPath = dir.appendingPathComponent("n.sock").path
         let configPath = dir.appendingPathComponent("config.json").path
         let policyPath = dir.appendingPathComponent("policy.json").path
         let grantPath = dir.appendingPathComponent("grants.json").path
@@ -26,7 +25,6 @@ final class CicadaDaemonRuntimeTests: XCTestCase {
             grantStore: ClientGrantStore(path: grantPath),
             identityStore: RelayIdentityStore(path: identityPath),
             daemonSocketPath: socketPath,
-            notifierSocketPath: notifierPath,
             daemonLogPath: logPath,
             daemonStatePath: statePath,
             enableLocalNetworkServer: false
@@ -44,7 +42,6 @@ final class CicadaDaemonRuntimeTests: XCTestCase {
             grantStore: ClientGrantStore(path: grantPath),
             identityStore: RelayIdentityStore(path: identityPath),
             daemonSocketPath: socketPath,
-            notifierSocketPath: notifierPath,
             daemonLogPath: logPath,
             daemonStatePath: statePath,
             enableLocalNetworkServer: false

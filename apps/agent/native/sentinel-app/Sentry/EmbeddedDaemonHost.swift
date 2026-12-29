@@ -41,7 +41,6 @@ final class EmbeddedDaemonHost {
         let cicadaHome = CicadaSentinelPaths.cicadaHomeDirectory().path
         let daemonSocketPath = CicadaSentinelPaths.daemonSocketPath()
         let sentinelSocketPath = CicadaSentinelPaths.sentinelSocketPath()
-        let notifierSocketPath = CicadaSentinelPaths.notifierSocketPath()
         let policyPath = cicadaHome + "/local-policy.json"
 
         let runtime = CicadaDaemonRuntime(
@@ -50,9 +49,13 @@ final class EmbeddedDaemonHost {
             grantStore: ClientGrantStore(path: cicadaHome + "/client-grants.json"),
             identityStore: RelayIdentityStore(path: cicadaHome + "/agent.identity.json"),
             daemonSocketPath: daemonSocketPath,
-            notifierSocketPath: notifierSocketPath,
             daemonLogPath: cicadaHome + "/daemon.log",
             daemonStatePath: cicadaHome + "/daemon.state.json",
+            onPairingRequestReceived: {
+                Task { @MainActor in
+                    AppModel.shared.localInstrument.refreshFromHost()
+                }
+            },
             commandGatewayFactory: {
                 MacOSCommandGateway(
                     sentinelSocketPath: sentinelSocketPath,

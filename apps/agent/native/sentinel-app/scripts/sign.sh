@@ -55,8 +55,21 @@ if [ ! -f "$APP_PATH/Contents/embedded.provisionprofile" ] && grep -q "com.apple
   EFFECTIVE_ENTITLEMENTS="$TEMP_ENTITLEMENTS"
 fi
 
-# 由内到外：先动态库，再 .framework bundle，再 helpers，最后主程序（Hardened Runtime + entitlements）。
+# 由内到外：先签 framework 内的嵌套 XPC / App / 独立工具（如 Sparkle 的 Downloader/Installer/Updater/Autoupdate），
+# 再签动态库与 .framework bundle，再签 helpers，最后签主程序（Hardened Runtime + entitlements）。
 if [ -d "$APP_PATH/Contents/Frameworks" ]; then
+  while IFS= read -r XPC; do
+    codesign "${SIGN_FLAGS[@]}" "$XPC"
+  done < <(find "$APP_PATH/Contents/Frameworks" -type d -name "*.xpc" | sort -r)
+
+  while IFS= read -r NESTED_APP; do
+    codesign "${SIGN_FLAGS[@]}" "$NESTED_APP"
+  done < <(find "$APP_PATH/Contents/Frameworks" -type d -name "*.app" | sort -r)
+
+  while IFS= read -r AUTOUPDATE; do
+    codesign "${SIGN_FLAGS[@]}" "$AUTOUPDATE"
+  done < <(find "$APP_PATH/Contents/Frameworks" -type f -name "Autoupdate" | sort)
+
   while IFS= read -r DYLIB; do
     codesign "${SIGN_FLAGS[@]}" "$DYLIB"
   done < <(find "$APP_PATH/Contents/Frameworks" -type f -name "*.dylib" | sort)

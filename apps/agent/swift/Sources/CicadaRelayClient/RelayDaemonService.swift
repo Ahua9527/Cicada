@@ -9,22 +9,11 @@ public protocol CommandExecuting {
     func execute(command rawCommand: String, params: [String: String]) -> CommandExecutionResult
 }
 
-public protocol NotifierSending {
-    func notifyQuick(
-        source: String,
-        level: NotificationLevel,
-        title: String,
-        message: String?,
-        durationMs: Int?
-    ) -> NotifyResponse
-}
-
 extension MacOSCommandGateway: CommandExecuting {
     public func execute(command rawCommand: String, params: [String: String]) -> CommandExecutionResult {
         execute(command: rawCommand, params: params as [String: Any])
     }
 }
-extension UdsNotifier: NotifierSending {}
 
 public enum RelayConnectionState: String, Codable {
     case idle
@@ -37,7 +26,6 @@ public enum RelayConnectionState: String, Codable {
 
 private struct DaemonRuntimeEffectiveConfig: Codable {
     let autoConnect: Bool
-    let showNotifications: Bool
     let enableAutoReconnect: Bool
     let reconnectInterval: Int
     let heartbeatInterval: Int
@@ -66,7 +54,6 @@ public final class RelayDaemonService: NSObject {
         let publicKeyFingerprint: String?
         let hasRtt: Bool
         let autoConnect: Bool
-        let showNotifications: Bool
         let enableAutoReconnect: Bool
         let reconnectInterval: Int
         let heartbeatInterval: Int
@@ -77,14 +64,12 @@ public final class RelayDaemonService: NSObject {
 
     private var config: CicadaConfig
     private let commandGateway: any CommandExecuting
-    private let notifier: any NotifierSending
     private let identityStore: RelayIdentityStore
     private let clientGrantStore: ClientGrantStore
     private let statePath: String
     private let stateLock = NSLock()
     private let commandQueue = DispatchQueue(label: "com.cicada.relay.command-exec", qos: .userInitiated, attributes: .concurrent)
     private let logQueue = DispatchQueue(label: "com.cicada.relay.log", qos: .utility)
-    private let notifyQueue = DispatchQueue(label: "com.cicada.relay.notify", qos: .utility)
     private let networkMonitorQueue = DispatchQueue(label: "com.cicada.relay.network-monitor", qos: .utility)
 
     private var session: URLSession?
@@ -118,7 +103,6 @@ public final class RelayDaemonService: NSObject {
     public init(
         config: CicadaConfig,
         commandGateway: any CommandExecuting,
-        notifier: any NotifierSending,
         identityStore: RelayIdentityStore = RelayIdentityStore(),
         clientGrantStore: ClientGrantStore = ClientGrantStore(),
         enrollmentCode: String? = ProcessInfo.processInfo.environment["CICADA_ENROLLMENT_CODE"],
@@ -126,7 +110,6 @@ public final class RelayDaemonService: NSObject {
     ) {
         self.config = config
         self.commandGateway = commandGateway
-        self.notifier = notifier
         self.identityStore = identityStore
         self.clientGrantStore = clientGrantStore
         self.statePath = statePath
@@ -576,22 +559,6 @@ public final class RelayDaemonService: NSObject {
                 )
             }
         }
-        guard currentConfig.showNotifications, command != RemoteCommand.status.rawValue else { return }
-        let notifier = self.notifier
-        notifyQueue.async { [weak self] in
-            if let self, self.stateLock.withLock({ self.isStopping }) {
-                return
-            }
-            let level: NotificationLevel = result.success ? .success : .error
-            let title = NotificationTitles.command(command)
-            _ = notifier.notifyQuick(
-                source: "daemon",
-                level: level,
-                title: title,
-                message: result.message,
-                durationMs: 2500
-            )
-        }
     }
 
     private func sendControlResult(
@@ -636,22 +603,6 @@ public final class RelayDaemonService: NSObject {
         transition(to: .connected, reason: "connected")
         publishActiveClientGrants()
         Logger.info("RelayDaemon", "connected", data: ["deviceId": cfg.deviceId])
-        if cfg.showNotifications {
-            let notifier = self.notifier
-            let deviceId = cfg.deviceId
-            notifyQueue.async { [weak self] in
-                if let self, self.stateLock.withLock({ self.isStopping }) {
-                    return
-                }
-                _ = notifier.notifyQuick(
-                    source: "daemon",
-                    level: .success,
-                    title: "Cicada 已连接",
-                    message: deviceId,
-                    durationMs: 2500
-                )
-            }
-        }
     }
 
     private func publishActiveClientGrants() {
@@ -866,7 +817,6 @@ public final class RelayDaemonService: NSObject {
                 publicKeyFingerprint: identity?.publicKeyFingerprint,
                 hasRtt: lastRttMs != nil,
                 autoConnect: config.autoConnect,
-                showNotifications: config.showNotifications,
                 enableAutoReconnect: config.enableAutoReconnect,
                 reconnectInterval: config.reconnectInterval,
                 heartbeatInterval: config.heartbeatInterval,
@@ -890,7 +840,6 @@ public final class RelayDaemonService: NSObject {
                 publicKeyFingerprint: identity?.publicKeyFingerprint,
                 effectiveConfig: DaemonRuntimeEffectiveConfig(
                     autoConnect: config.autoConnect,
-                    showNotifications: config.showNotifications,
                     enableAutoReconnect: config.enableAutoReconnect,
                     reconnectInterval: config.reconnectInterval,
                     heartbeatInterval: config.heartbeatInterval,

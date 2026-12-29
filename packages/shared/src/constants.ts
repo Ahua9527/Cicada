@@ -1,8 +1,7 @@
 // 默认配置
 export const DEFAULT_CONFIG = {
-  relayURL: 'https://cicada-relay.example.com',
+  relayURL: 'https://cicada-relay.ahua.space',
   autoConnect: true,
-  showNotifications: true,
 } as const;
 
 // WebSocket 配置

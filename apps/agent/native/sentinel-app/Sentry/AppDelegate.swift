@@ -106,10 +106,9 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             }
         if !isRunningTests {
             MenuBarStatusItemController.shared.setVisible(showMenuBarIcon)
-            // 先拉起本机 IPC 服务，再启动进程内控制服务，确保远程指令能立即访问 Sentinel/通知通道。
-            NotchNotificationCoordinator.shared.start()
+            AppUpdateController.shared.startIfConfigured()
+            // 先拉起本机 IPC 服务，再启动进程内控制服务，确保远程指令能立即访问 Sentinel 控制通道。
             SentinelIPCServer.shared.start()
-            SentinelNotifierServer.shared.start()
             CameraDiscoveryCache.shared.warmUp()
             Task.detached(priority: .userInitiated) {
                 _ = EmbeddedDaemonHost.shared.ensureRunning()
@@ -144,9 +143,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         if !isRunningTests {
             EmbeddedDaemonHost.shared.stop()
         }
-        SentinelNotifierServer.shared.stop()
         SentinelIPCServer.shared.stop()
-        NotchNotificationCoordinator.shared.stop()
         SentryConfigurationManager.shared.disconnectFromSleepHold()
     }
 
