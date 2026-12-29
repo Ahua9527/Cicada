@@ -5,8 +5,7 @@
 1. 与 CicadaRelay 建立 agent WebSocket 长连接
 2. 发布客户端能力授权（client capability grants）
 3. 接收 `control_command`（Relay）和局域网 `/v1/local/command` 请求并在本机执行
-4. 通过 UDS 将结果发送到 Sentinel 内置 notifier socket
-5. 可选安装 root `cicada-sleephold` helper，用于合盖防睡眠
+4. 可选安装 root `cicada-sleephold` helper，用于合盖防睡眠
 
 ## 配置文件
 
@@ -18,10 +17,9 @@
 
 ```json
 {
-  "relayURL": "https://your-cicada-relay.workers.dev",
+  "relayURL": "https://cicada-relay.ahua.space",
   "deviceId": "MAC_0123456789ABCDEF0123456789ABCDEF",
   "autoConnect": true,
-  "showNotifications": true,
   "enableAutoReconnect": true,
   "reconnectInterval": 5000,
   "heartbeatInterval": 30000,

@@ -1,8 +1,7 @@
 # CicadaAgent
 
 Native macOS agent components for Cicada. The SwiftPM package under `swift/`
-builds the CLI, daemon, and shared IPC/system modules. Notification rendering is
-served by the Sentinel app over the existing Unix socket contract.
+builds the CLI, daemon, and shared IPC/system modules.
 
 ## Sentinel App
 
@@ -27,6 +26,5 @@ bun run test:agent
 local runtime. The delivered app root is `/Applications/Cicada.app`; its CLI,
 daemon, and SleepHold helper live under `Contents/Helpers`. Runtime control is
 exposed through the daemon/CLI commands `sentry_start`, `sentry_stop`,
-`sentry_status`, and `sentry_unlock`. The app also hosts the
-notifier socket at `~/.cicada/run/notifier.sock` for notch notification
-rendering; `~/.cicada` is reserved for user data, logs, sockets, and cache.
+`sentry_status`, and `sentry_unlock`. `~/.cicada` is reserved for user data,
+logs, sockets, and cache.

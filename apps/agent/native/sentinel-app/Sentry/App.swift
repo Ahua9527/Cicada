@@ -11,6 +11,7 @@ import SwiftUI
 
 struct CicadaApp: SwiftUI.App {
     @NSApplicationDelegateAdaptor var appDelegate: AppDelegate
+    @ObservedObject private var updateController = AppUpdateController.shared
     // 只在启动时决定首屏。授权状态在引导中变化时，仍由用户决定何时进入主界面。
     @State private var showInitialSetup = !isRunningTests && OnboardingCompletionPolicy.shouldAutoPresent()
 
@@ -32,6 +33,12 @@ struct CicadaApp: SwiftUI.App {
             .background(MainWindowOpenBridge().frame(width: 0, height: 0))
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button(String(localized: "Check for Updates…")) {
+                    updateController.checkForUpdates()
+                }
+                .disabled(!updateController.canCheckForUpdates)
+            }
             CommandGroup(replacing: .newItem) {}
             CommandGroup(replacing: .appSettings) {
                 Button(String(localized: "Settings")) {

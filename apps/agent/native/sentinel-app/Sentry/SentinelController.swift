@@ -147,8 +147,8 @@ final class SentinelController: ObservableObject, AlarmEngineDelegate {
     }
 
     /// 控制中心窗口特征:常规层级、可成 key、非面板(排除 NSOpenPanel/NSAlert/菜单栏
-    /// 面板)、非子窗口(排除 sheet)、宽度 ≥800(控制中心 minWidth 880;警戒窗 700、
-    /// 刘海窗 level 33 均不命中)。internal 供 @testable 测试复用同一谓词。
+    /// 面板)、非子窗口(排除 sheet)、宽度 ≥800(控制中心 minWidth 880;警戒窗 700
+    /// 均不命中)。internal 供 @testable 测试复用同一谓词。
     static func isControlCenterWindow(_ window: NSWindow) -> Bool {
         window.level == .normal
             && window.canBecomeKey

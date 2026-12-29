@@ -9,12 +9,12 @@ Sentry vendor notice
   - `ThirdParty/Sentry/` contains provenance only; the production source is not an SPM dependency and is not stored in this directory.
 - Imported surface:
   - Sentry macOS app source, resources, project files, README, LICENSE, and .gitignore.
-  - Upstream Sentry localization keys are preserved exactly; Cicada adds extra keys for Cicada UI and notch notification rendering.
+  - Upstream Sentry localization keys are preserved exactly; Cicada adds extra keys for Cicada UI.
 - Local integration:
   - Changed bundle identity/signing metadata to the Cicada Sentinel app.
-  - Added Sentinel menu bar lifecycle, CicadaUI settings integration, daemon/CLI IPC, and notifier Unix socket server for notch notification rendering.
+  - Added Sentinel menu bar lifecycle, CicadaUI settings integration, daemon/CLI IPC, and Sparkle update integration.
   - Replaced the upstream external SleepHold HTTP client path with Cicada daemon power assertion IPC.
-  - Added local regression tests and small testability/stability seams around startup diagnostics, runtime state, recording, and notification handling.
+  - Added local regression tests and small testability/stability seams around startup diagnostics, runtime state, and recording.
 
 The entries above are the maintained local-change inventory. Generate an exact source diff before an update with:
 

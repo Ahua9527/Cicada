@@ -69,4 +69,64 @@ final class ConfigStoreTests: XCTestCase {
         config.connectionTimeout = 0
         XCTAssertThrowsError(try config.validate())
     }
+
+    func testRelayURLNormalizerAutoCompletesBareHostAndPreservesValidURLs() {
+        XCTAssertEqual(RelayURLNormalizer.normalize("cicada-relay.ahua.space"), "https://cicada-relay.ahua.space")
+        XCTAssertEqual(RelayURLNormalizer.normalize("  cicada-relay.ahua.space/  "), "https://cicada-relay.ahua.space")
+        XCTAssertEqual(RelayURLNormalizer.normalize("cicada-relay.ahua.space/api"), "https://cicada-relay.ahua.space/api")
+        XCTAssertEqual(RelayURLNormalizer.normalize("wss://cicada-relay.ahua.space"), "https://cicada-relay.ahua.space")
+        XCTAssertEqual(RelayURLNormalizer.normalize("ws://localhost:8787"), "http://localhost:8787")
+        XCTAssertEqual(RelayURLNormalizer.normalize("localhost:8787"), "https://localhost:8787")
+        XCTAssertEqual(RelayURLNormalizer.normalize("http://localhost:8787/"), "http://localhost:8787")
+        XCTAssertEqual(RelayURLNormalizer.normalize("ftp://relay.example.com"), "ftp://relay.example.com")
+        XCTAssertEqual(RelayURLNormalizer.normalize("ftp:relay.example.com"), "ftp:relay.example.com")
+        XCTAssertEqual(RelayURLNormalizer.normalize("   "), "")
+    }
+
+    func testInitializeLocalDefaultUsesConfiguredReleaseRelayURLWhenPresent() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-swift-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = ConfigStore(path: tempDir.appendingPathComponent("config.json").path)
+        let config = try store.initializeLocalDefaultIfNeeded(defaultRelayURL: "cicada-relay.ahua.space")
+        XCTAssertEqual(config.relayURL, "https://cicada-relay.ahua.space")
+        XCTAssertTrue(config.autoConnect)
+        XCTAssertEqual(config.activeRelayURL, "https://cicada-relay.ahua.space")
+    }
+
+    func testInitializeLocalDefaultDisablesAutoConnectWhenNoDefaultRelayConfigured() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cicada-swift-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = ConfigStore(path: tempDir.appendingPathComponent("config.json").path)
+        let config = try store.initializeLocalDefaultIfNeeded(defaultRelayURL: nil)
+        XCTAssertEqual(config.relayURL, RelayURLNormalizer.placeholderRelayURL)
+        XCTAssertFalse(config.autoConnect)
+        XCTAssertNil(config.activeRelayURL)
+    }
+
+    func testConfiguredDefaultRelayURLReadsInfoPlistAndEnvironment() {
+        XCTAssertEqual(
+            RelayURLNormalizer.configuredDefaultRelayURL(
+                infoDictionary: ["CicadaDefaultRelayURL": "cicada-relay.ahua.space"],
+                environment: [:]
+            ),
+            "https://cicada-relay.ahua.space"
+        )
+        XCTAssertEqual(
+            RelayURLNormalizer.configuredDefaultRelayURL(
+                infoDictionary: ["CicadaDefaultRelayURL": "https://cicada-relay.ahua.space"],
+                environment: ["CICADA_DEFAULT_RELAY_URL": ""]
+            ),
+            nil
+        )
+        XCTAssertNil(
+            RelayURLNormalizer.configuredDefaultRelayURL(
+                infoDictionary: ["CicadaDefaultRelayURL": "https://example.com"],
+                environment: [:]
+            )
+        )
+    }
 }

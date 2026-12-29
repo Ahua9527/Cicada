@@ -9,22 +9,11 @@ public protocol CommandExecuting {
     func execute(command rawCommand: String, params: [String: String]) -> CommandExecutionResult
 }
 
-public protocol NotifierSending {
-    func notifyQuick(
-        source: String,
-        level: NotificationLevel,
-        title: String,
-        message: String?,
-        durationMs: Int?
-    ) -> NotifyResponse
-}
-
 extension MacOSCommandGateway: CommandExecuting {
     public func execute(command rawCommand: String, params: [String: String]) -> CommandExecutionResult {
         execute(command: rawCommand, params: params as [String: Any])
     }
 }
-extension UdsNotifier: NotifierSending {}
 
 public enum RelayConnectionState: String, Codable {
     case idle
@@ -37,7 +26,6 @@ public enum RelayConnectionState: String, Codable {
 
 private struct DaemonRuntimeEffectiveConfig: Codable {
     let autoConnect: Bool
-    let showNotifications: Bool
     let enableAutoReconnect: Bool
     let reconnectInterval: Int
     let heartbeatInterval: Int
@@ -59,7 +47,6 @@ private struct DaemonRuntimeSnapshot: Codable {
 public final class RelayDaemonService: NSObject {
     private var config: CicadaConfig
     private let commandGateway: any CommandExecuting
-    private let notifier: any NotifierSending
     private let identityStore: RelayIdentityStore
     private let clientGrantStore: ClientGrantStore
     private let statePath: String
@@ -95,7 +82,6 @@ public final class RelayDaemonService: NSObject {
     public init(
         config: CicadaConfig,
         commandGateway: any CommandExecuting,
-        notifier: any NotifierSending,
         identityStore: RelayIdentityStore = RelayIdentityStore(),
         clientGrantStore: ClientGrantStore = ClientGrantStore(),
         enrollmentCode: String? = ProcessInfo.processInfo.environment["CICADA_ENROLLMENT_CODE"],
@@ -103,7 +89,6 @@ public final class RelayDaemonService: NSObject {
     ) {
         self.config = config
         self.commandGateway = commandGateway
-        self.notifier = notifier
         self.identityStore = identityStore
         self.clientGrantStore = clientGrantStore
         self.statePath = statePath
@@ -539,17 +524,6 @@ public final class RelayDaemonService: NSObject {
         let result = params.isEmpty
             ? commandGateway.execute(command: command)
             : commandGateway.execute(command: command, params: params)
-        if currentConfig.showNotifications, command != RemoteCommand.status.rawValue {
-            let level: NotificationLevel = result.success ? .success : .error
-            let title = NotificationTitles.command(command)
-            _ = notifier.notifyQuick(
-                source: "daemon",
-                level: level,
-                title: title,
-                message: result.message,
-                durationMs: 2500
-            )
-        }
 
         appendDaemonLog(command: command, result: result)
         return result
@@ -614,15 +588,6 @@ public final class RelayDaemonService: NSObject {
         transition(to: .connected, reason: "connected")
         publishActiveClientGrants()
         Logger.info("RelayDaemon", "connected", data: ["deviceId": cfg.deviceId])
-        if cfg.showNotifications {
-            _ = notifier.notifyQuick(
-                source: "daemon",
-                level: .success,
-                title: "Cicada 已连接",
-                message: cfg.deviceId,
-                durationMs: 2500
-            )
-        }
     }
 
     private func publishActiveClientGrants() {
@@ -816,7 +781,6 @@ public final class RelayDaemonService: NSObject {
                 publicKeyFingerprint: identity?.publicKeyFingerprint,
                 effectiveConfig: DaemonRuntimeEffectiveConfig(
                     autoConnect: config.autoConnect,
-                    showNotifications: config.showNotifications,
                     enableAutoReconnect: config.enableAutoReconnect,
                     reconnectInterval: config.reconnectInterval,
                     heartbeatInterval: config.heartbeatInterval,

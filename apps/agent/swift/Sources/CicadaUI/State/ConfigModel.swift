@@ -67,12 +67,12 @@ public final class ConfigModel: ObservableObject {
         connectionSaveState = .saving
         do {
             var latest = store.exists() ? try store.load() : draft
-            let trimmedURL = (relayURL ?? draft.relayURL).trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedURL.isEmpty {
-                latest.relayURL = "https://example.com"
+            let normalizedURL = RelayURLNormalizer.normalize(relayURL ?? draft.relayURL)
+            if normalizedURL.isEmpty {
+                latest.relayURL = RelayURLNormalizer.placeholderRelayURL
                 latest.autoConnect = false
             } else {
-                latest.relayURL = trimmedURL
+                latest.relayURL = normalizedURL
                 latest.autoConnect = !latest.isPlaceholderRelayURL
             }
             try store.save(latest)

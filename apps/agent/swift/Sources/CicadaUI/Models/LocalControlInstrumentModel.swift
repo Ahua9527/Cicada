@@ -639,7 +639,7 @@ public final class LocalInstrumentModel: ObservableObject {
         Task { await resolvePendingPairing(requestId: requestId, allow: false) }
     }
 
-    /// 灵动岛、引导页和控制中心共用同一条审批路径，收到后台确认后再移除请求。
+    /// 引导页和控制中心共用同一条审批路径，收到后台确认后再移除请求。
     @discardableResult
     public func resolvePendingPairing(requestId: String, allow: Bool) async -> Bool {
         guard let daemonClient else {
@@ -731,7 +731,6 @@ public final class LocalInstrumentModel: ObservableObject {
             relayURL: trimmedRelay,
             deviceId: deviceId,
             autoConnect: false,
-            showNotifications: false,
             enableAutoReconnect: false,
             reconnectInterval: 5000,
             heartbeatInterval: 30000,

@@ -9,13 +9,6 @@ enum CicadaSentinelPaths {
         environment["CICADA_DAEMON_SOCKET"] ?? runPath("daemon.sock", environment: environment, homeDirectory: homeDirectory)
     }
 
-    static func notifierSocketPath(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        homeDirectory: String = RuntimePaths.home
-    ) -> String {
-        environment["CICADA_NOTIFIER_SOCKET"] ?? runPath("notifier.sock", environment: environment, homeDirectory: homeDirectory)
-    }
-
     static func sentinelSocketPath(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = RuntimePaths.home

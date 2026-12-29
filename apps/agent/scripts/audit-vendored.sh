@@ -60,7 +60,6 @@ emit_diff() {
   clone_upstream "$work_dir"
 
   cp -R "$APP_ROOT/Sentry" "$work_dir/CicadaSentry"
-  rm -rf "$work_dir/CicadaSentry/NotchNotification"
 
   set +e
   (cd "$work_dir" && git diff --no-index --src-prefix=upstream/ --dst-prefix=cicada/ Sentry/Sentry CicadaSentry)

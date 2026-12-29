@@ -68,13 +68,27 @@ public final class ConfigStore {
         return config
     }
 
-    /// 局域网优先首次启动初始化：若尚未配置 config.json，自动生成本机 deviceId 并关闭默认 Relay 自动重连。
-    public func initializeLocalDefaultIfNeeded() throws -> CicadaConfig {
+    /// 首次启动初始化：若尚未配置 config.json，自动生成本机 deviceId；
+    /// 若发布构建配置了默认 Relay 地址（如 `https://cicada-relay.ahua.space`），则默认启用该远程地址（未配对前保持静默待命），
+    /// 否则关闭默认 Relay 自动重连，保持仅同网直连。
+    public func initializeLocalDefaultIfNeeded(
+        defaultRelayURL: String? = RelayURLNormalizer.configuredDefaultRelayURL()
+    ) throws -> CicadaConfig {
         if exists() {
             return try load()
         }
         var config = CicadaConfig.defaultConfig()
-        config.autoConnect = false
+        if let defaultRelayURL {
+            let normalized = RelayURLNormalizer.normalize(defaultRelayURL)
+            if !normalized.isEmpty {
+                config.relayURL = normalized
+                config.autoConnect = !config.isPlaceholderRelayURL
+            } else {
+                config.autoConnect = false
+            }
+        } else {
+            config.autoConnect = false
+        }
         try save(config)
         return config
     }
@@ -83,13 +97,11 @@ public final class ConfigStore {
         var config = try load()
         switch key {
         case "relayURL":
-            config.relayURL = value
+            config.relayURL = RelayURLNormalizer.normalize(value)
         case "deviceId":
             config.deviceId = value
         case "autoConnect":
             config.autoConnect = try parseBool(value, key: key)
-        case "showNotifications":
-            config.showNotifications = try parseBool(value, key: key)
         case "enableAutoReconnect":
             config.enableAutoReconnect = try parseBool(value, key: key)
         case "reconnectInterval":
@@ -113,8 +125,6 @@ public final class ConfigStore {
             return config.deviceId
         case "autoConnect":
             return String(config.autoConnect)
-        case "showNotifications":
-            return String(config.showNotifications)
         case "enableAutoReconnect":
             return String(config.enableAutoReconnect)
         case "reconnectInterval":

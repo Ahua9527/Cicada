@@ -753,37 +753,6 @@ final class SentryStabilityTests: XCTestCase {
     }
 
     @MainActor
-    func testSentinelNotifierHandlerValidatesPayloadAndRenders() throws {
-        let renderer = RecordingNotificationRenderer()
-        let handler = SentinelNotifierRequestHandler(renderer: renderer)
-        let request = SentinelNotifyRequest(
-            version: 1,
-            id: "notify-1",
-            source: "test",
-            style: "dynamic_island",
-            level: "warning",
-            title: "Wake up",
-            message: "Motion detected",
-            durationMs: 100,
-            timestamp: 1
-        )
-
-        let ok = handler.handle(line: String(data: try JSONEncoder().encode(request), encoding: .utf8)!)
-        let invalid = handler.handle(line: "{\"version\":1,\"title\":\"   \"}")
-
-        XCTAssertEqual(ok, SentinelNotifyResponse(ok: true, code: nil, error: nil))
-        XCTAssertEqual(invalid.code, "INVALID_PAYLOAD")
-        XCTAssertEqual(renderer.rendered, [
-            NotchNotificationPayload(
-                level: .warning,
-                title: "Wake up",
-                message: "Motion detected",
-                durationMs: 500
-            ),
-        ])
-    }
-
-    @MainActor
     func testSentryOverlayKeepsScreenFrameAcrossAlarmTransitions() throws {
         let sentry = Sentry(configuration: .init(), onAlarmingActivaty: { _ in }, shouldStartRuntimeLoop: false)
         let frame = NSRect(x: -1920, y: 0, width: 1920, height: 1080)
@@ -822,126 +791,9 @@ final class SentryStabilityTests: XCTestCase {
         }
     }
 
-    /// 刘海窗口几何护栏:窗口必须贴合交互区,不再用全屏宽 frame 横贯屏幕顶部
-    /// (旧 1512×200 透明无边框窗口吞掉其下方所有窗口的点击——控制中心顶部死区即此因)。
-    func testNotchWindowFramesHugInteractiveRegion() {
-        let screenFrame = CGRect(x: 0, y: 0, width: 1512, height: 982)
-        let notchRect = CGRect(x: 656, y: 945, width: 200, height: 37)
-
-        let compact = NotchNotificationWindowController.compactFrame(
-            screenFrame: screenFrame,
-            notchRect: notchRect
-        )
-        XCTAssertEqual(compact, notchRect)
-        XCTAssertEqual(compact.maxY, screenFrame.maxY)
-        XCTAssertEqual(compact.midX, screenFrame.midX, accuracy: 0.5)
-
-        let opened = NotchNotificationWindowController.openedFrame(
-            screenFrame: screenFrame,
-            openedSize: CGSize(width: 600, height: 160)
-        )
-        XCTAssertEqual(opened.size, CGSize(width: 700, height: 200))
-        XCTAssertEqual(opened.maxY, screenFrame.maxY)
-        XCTAssertEqual(opened.midX, screenFrame.midX, accuracy: 0.5)
-    }
-
-    @MainActor
-    func testNotchNotificationViewModelShowAndDismissFiresOnDismissOnce() {
-        let vm = NotchNotificationViewModel()
-        let payload = NotchNotificationPayload(
-            level: .success,
-            title: "Saved",
-            message: "Config updated",
-            durationMs: 1200
-        )
-        var dismissCount = 0
-        vm.onDismiss = {
-            dismissCount += 1
-        }
-
-        vm.showNotification(payload)
-        XCTAssertEqual(vm.status, .opened)
-        XCTAssertEqual(vm.payload, payload)
-
-        vm.dismissNotification()
-        XCTAssertEqual(vm.status, .closed)
-        XCTAssertNil(vm.payload)
-        XCTAssertEqual(dismissCount, 1)
-
-        vm.dismissNotification()
-        vm.clearNotificationIfNeeded()
-        XCTAssertEqual(dismissCount, 1)
-    }
-
-    @MainActor
-    func testNotchNotificationCoordinatorSerializesNotifications() {
-        let presenter = ManualCompletionNotchNotificationPresenter()
-        let coordinator = NotchNotificationCoordinator(presenter: presenter)
-        let first = NotchNotificationPayload(
-            level: .info,
-            title: "First",
-            message: nil,
-            durationMs: 750
-        )
-        let second = NotchNotificationPayload(
-            level: .warning,
-            title: "Second",
-            message: nil,
-            durationMs: 750
-        )
-
-        coordinator.render(first)
-        XCTAssertEqual(presenter.presentedNotifications, [first])
-        XCTAssertEqual(coordinator.pendingNotificationCount, 0)
-
-        coordinator.render(second)
-        XCTAssertEqual(presenter.presentedNotifications, [first])
-        XCTAssertEqual(coordinator.pendingNotificationCount, 1)
-
-        presenter.completeNext()
-        XCTAssertEqual(presenter.presentedNotifications, [first, second])
-        XCTAssertEqual(coordinator.pendingNotificationCount, 0)
-
-        presenter.completeNext()
-    }
-
-    @MainActor
-    func testNotchNotificationCoordinatorCapsPendingQueueAt100AndDropsOldest() {
-        let presenter = ManualCompletionNotchNotificationPresenter()
-        let coordinator = NotchNotificationCoordinator(presenter: presenter)
-
-        coordinator.render(NotchNotificationPayload(
-            level: .info,
-            title: "InFlight",
-            message: nil,
-            durationMs: 750
-        ))
-        for index in 1 ... 105 {
-            coordinator.render(NotchNotificationPayload(
-                level: .info,
-                title: "Queued-\(index)",
-                message: nil,
-                durationMs: 750
-            ))
-        }
-
-        XCTAssertEqual(coordinator.pendingNotificationCount, 100)
-
-        presenter.completeNext()
-        XCTAssertEqual(presenter.presentedNotifications.last?.title, "Queued-6")
-        XCTAssertEqual(coordinator.pendingNotificationCount, 99)
-
-        while presenter.hasPendingCompletion {
-            presenter.completeNext()
-        }
-        XCTAssertEqual(presenter.presentedNotifications.last?.title, "Queued-105")
-        XCTAssertEqual(presenter.presentedNotifications.count, 101)
-    }
-
     func testSentinelRuntimePathsUseInjectedEnvironment() {
         let environment = [
             "CICADA_DAEMON_SOCKET": "/tmp/cicada-daemon.sock",
-            "CICADA_NOTIFIER_SOCKET": "/tmp/cicada-notifier.sock",
             "CICADA_SENTINEL_SOCKET": "/tmp/cicada-sentinel.sock",
             "CICADA_HOME": "/tmp/cicada-home",
         ]
@@ -949,10 +801,6 @@ final class SentryStabilityTests: XCTestCase {
         XCTAssertEqual(
             CicadaSentinelPaths.daemonSocketPath(environment: environment, homeDirectory: "/Users/alice"),
             "/tmp/cicada-daemon.sock"
-        )
-        XCTAssertEqual(
-            CicadaSentinelPaths.notifierSocketPath(environment: environment, homeDirectory: "/Users/alice"),
-            "/tmp/cicada-notifier.sock"
         )
         XCTAssertEqual(
             CicadaSentinelPaths.sentinelSocketPath(environment: environment, homeDirectory: "/Users/alice"),
@@ -1002,6 +850,10 @@ final class SentryStabilityTests: XCTestCase {
 
         XCTAssertEqual(saved.relayURL, "https://relay.example.com/api")
         XCTAssertEqual(try store.loadOrCreate().relayURL, "https://relay.example.com/api")
+
+        let normalized = try store.saveRelayURL("  cicada-relay.ahua.space  ")
+        XCTAssertEqual(normalized.relayURL, "https://cicada-relay.ahua.space")
+        XCTAssertEqual(try store.loadOrCreate().relayURL, "https://cicada-relay.ahua.space")
     }
 
     func testRelayConfigStoreRejectsInvalidRelayURLWithoutOverwriting() throws {
@@ -1035,7 +887,6 @@ final class SentryStabilityTests: XCTestCase {
             relayURL: "https://old.example.com",
             deviceId: "MAC_0123456789ABCDEF0123456789ABCDEF",
             autoConnect: false,
-            showNotifications: false,
             enableAutoReconnect: false,
             reconnectInterval: 7000,
             heartbeatInterval: 45000,
@@ -1050,11 +901,41 @@ final class SentryStabilityTests: XCTestCase {
         XCTAssertEqual(saved.relayURL, "https://new.example.com")
         XCTAssertEqual(saved.deviceId, existing.deviceId)
         XCTAssertEqual(saved.autoConnect, existing.autoConnect)
-        XCTAssertEqual(saved.showNotifications, existing.showNotifications)
         XCTAssertEqual(saved.enableAutoReconnect, existing.enableAutoReconnect)
         XCTAssertEqual(saved.reconnectInterval, existing.reconnectInterval)
         XCTAssertEqual(saved.heartbeatInterval, existing.heartbeatInterval)
         XCTAssertEqual(saved.connectionTimeout, existing.connectionTimeout)
+    }
+
+    func testAppUpdateConfigurationResolvesValidSparkleFeedAndPublicKey() {
+        let validKey = "coBv9oNAmi9c2Kr1MCNgcQLIAoZ7wV39D68b0pmgmkc="
+        let resolved = AppUpdateConfiguration.resolve(infoDictionary: [
+            "SUFeedURL": "https://ota.ahua.space/sparkle/cicada/appcast.xml",
+            "SUPublicEDKey": validKey,
+        ])
+        XCTAssertEqual(
+            resolved,
+            AppUpdateConfiguration(
+                feedURL: URL(string: "https://ota.ahua.space/sparkle/cicada/appcast.xml")!,
+                publicEDKey: validKey
+            )
+        )
+
+        XCTAssertNil(AppUpdateConfiguration.resolve(infoDictionary: [
+            "SUFeedURL": "http://ota.ahua.space/sparkle/cicada/appcast.xml",
+            "SUPublicEDKey": validKey,
+        ]))
+        XCTAssertNil(AppUpdateConfiguration.resolve(infoDictionary: [
+            "SUFeedURL": "https://ota.ahua.space/sparkle/cicada/appcast.xml",
+            "SUPublicEDKey": "not-a-valid-ed25519-key",
+        ]))
+        XCTAssertEqual(
+            AppUpdateConfiguration.formattedAppVersion(infoDictionary: [
+                "CFBundleShortVersionString": "1.3.5",
+                "CFBundleVersion": "21",
+            ]),
+            "v1.3.5 (21)"
+        )
     }
 
     func testDaemonSleepHoldClientReportsUnavailableSocket() async {
@@ -1430,35 +1311,6 @@ private final class SnapshotFeeder {
             index += 1
         }
         return snapshots[currentIndex]
-    }
-}
-
-@MainActor
-private final class RecordingNotificationRenderer: SentinelNotificationRendering {
-    private(set) var rendered: [NotchNotificationPayload] = []
-
-    func render(_ payload: NotchNotificationPayload) {
-        rendered.append(payload)
-    }
-}
-
-@MainActor
-private final class ManualCompletionNotchNotificationPresenter: NotchNotificationPresenting {
-    private(set) var presentedNotifications: [NotchNotificationPayload] = []
-    private var completions: [() -> Void] = []
-
-    var hasPendingCompletion: Bool {
-        !completions.isEmpty
-    }
-
-    func presentNotification(_ payload: NotchNotificationPayload, completion: @escaping () -> Void) {
-        presentedNotifications.append(payload)
-        completions.append(completion)
-    }
-
-    func completeNext() {
-        guard !completions.isEmpty else { return }
-        completions.removeFirst()()
     }
 }
 

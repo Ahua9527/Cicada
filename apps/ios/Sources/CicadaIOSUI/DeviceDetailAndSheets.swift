@@ -1259,7 +1259,7 @@ public final class RouteSheetViewController: UIViewController, UITextFieldDelega
             titleLbl.font = GalleryTypography.sectionHeader
             titleLbl.textColor = GalleryPalette.inkPrimary
 
-            relayField.placeholder = "https://your-relay.workers.dev"
+            relayField.placeholder = "https://cicada-relay.ahua.space"
             relayField.text = active.relayEndpoint?.absoluteString
             relayField.font = GalleryTypography.code
             relayField.autocapitalizationType = .none

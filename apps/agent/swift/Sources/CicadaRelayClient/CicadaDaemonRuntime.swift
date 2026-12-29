@@ -20,10 +20,10 @@ public final class CicadaDaemonRuntime {
     private let grantStore: ClientGrantStore
     private let identityStore: RelayIdentityStore
     private let daemonSocketPath: String
-    private let notifierSocketPath: String
     private let daemonLogPath: String
     private let daemonStatePath: String
     private let enableLocalNetworkServer: Bool
+    private let onPairingRequestReceived: (@Sendable () -> Void)?
     private let commandGatewayFactory: () -> MacOSCommandGateway
 
     private let lifecycleLock = NSLock()
@@ -41,10 +41,10 @@ public final class CicadaDaemonRuntime {
         grantStore: ClientGrantStore = ClientGrantStore(),
         identityStore: RelayIdentityStore = RelayIdentityStore(),
         daemonSocketPath: String = RuntimePaths.daemonSocketPath,
-        notifierSocketPath: String = RuntimePaths.notifierSocketPath,
         daemonLogPath: String = RuntimePaths.daemonLogPath,
         daemonStatePath: String = RuntimePaths.daemonStatePath,
         enableLocalNetworkServer: Bool = true,
+        onPairingRequestReceived: (@Sendable () -> Void)? = nil,
         commandGatewayFactory: @escaping () -> MacOSCommandGateway = { MacOSCommandGateway() }
     ) {
         self.configStore = configStore
@@ -52,10 +52,10 @@ public final class CicadaDaemonRuntime {
         self.grantStore = grantStore
         self.identityStore = identityStore
         self.daemonSocketPath = daemonSocketPath
-        self.notifierSocketPath = notifierSocketPath
         self.daemonLogPath = daemonLogPath
         self.daemonStatePath = daemonStatePath
         self.enableLocalNetworkServer = enableLocalNetworkServer
+        self.onPairingRequestReceived = onPairingRequestReceived
         self.commandGatewayFactory = commandGatewayFactory
     }
 
@@ -95,11 +95,9 @@ public final class CicadaDaemonRuntime {
         }
 
         let gateway = commandGatewayFactory()
-        let notifier = UdsNotifier(socketPath: notifierSocketPath, autoStart: false)
         let relayService = RelayDaemonService(
             config: config,
             commandGateway: gateway,
-            notifier: notifier,
             identityStore: identityStore,
             clientGrantStore: grantStore,
             statePath: daemonStatePath
@@ -109,7 +107,6 @@ public final class CicadaDaemonRuntime {
             ? makeAndStartLocalControlServer(
                 config: config,
                 gateway: gateway,
-                notifier: notifier,
                 relayService: relayService
             )
             : nil
@@ -213,7 +210,6 @@ public final class CicadaDaemonRuntime {
     private func makeAndStartLocalControlServer(
         config: CicadaConfig,
         gateway: MacOSCommandGateway,
-        notifier: UdsNotifier,
         relayService: RelayDaemonService
     ) -> LocalControlServer {
         let identity = try? identityStore.loadOrCreate(identityId: config.deviceId)
@@ -224,14 +220,9 @@ public final class CicadaDaemonRuntime {
             displayName: displayName,
             publicKeyFingerprint: fingerprint
         )
-        let coordinator = LocalPairingCoordinator { pending in
-            _ = notifier.notifyQuick(
-                source: "pairing",
-                level: .warning,
-                title: "收到新配对请求",
-                message: "\(pending.clientName) 请求控制这台 Mac",
-                durationMs: 6000
-            )
+        let onPairing = onPairingRequestReceived
+        let coordinator = LocalPairingCoordinator { _ in
+            onPairing?()
         }
         let server = LocalControlServer(
             metadata: metadata,

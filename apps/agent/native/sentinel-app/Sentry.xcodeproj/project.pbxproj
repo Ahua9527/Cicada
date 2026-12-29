@@ -15,6 +15,7 @@
 		50D0PF032DE3000000BB8467 /* PermissionFlow in Frameworks */ = {isa = PBXBuildFile; productRef = 50D0PF022DE3000000BB8467 /* PermissionFlow */; };
 		50D0PF052DE3000000BB8467 /* SystemSettingsKit in Frameworks */ = {isa = PBXBuildFile; productRef = 50D0PF042DE3000000BB8467 /* SystemSettingsKit */; };
 		50D0PF072DE3000000BB8467 /* PermissionFlowCameraStatus in Frameworks */ = {isa = PBXBuildFile; productRef = 50D0PF062DE3000000BB8467 /* PermissionFlowCameraStatus */; };
+		50D0SP032DE4000000BB8467 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 50D0SP022DE4000000BB8467 /* Sparkle */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -80,6 +81,7 @@
 				50D0PF032DE3000000BB8467 /* PermissionFlow in Frameworks */,
 				50D0PF052DE3000000BB8467 /* SystemSettingsKit in Frameworks */,
 				50D0PF072DE3000000BB8467 /* PermissionFlowCameraStatus in Frameworks */,
+				50D0SP032DE4000000BB8467 /* Sparkle in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -155,6 +157,7 @@
 				50D0PF022DE3000000BB8467 /* PermissionFlow */,
 				50D0PF042DE3000000BB8467 /* SystemSettingsKit */,
 				50D0PF062DE3000000BB8467 /* PermissionFlowCameraStatus */,
+				50D0SP022DE4000000BB8467 /* Sparkle */,
 			);
 			productName = Sentry;
 			productReference = 50D0FD622DE0ED6000BB8467 /* Cicada.app */;
@@ -194,6 +197,7 @@
 				50D002022DE1000000BB8467 /* XCRemoteSwiftPackageReference "LaunchAtLogin-Modern" */,
 				50D0AA012DE2000000BB8467 /* XCLocalSwiftPackageReference "CicadaSwift" */,
 				50D0PF012DE3000000BB8467 /* XCRemoteSwiftPackageReference "PermissionFlow" */,
+				50D0SP012DE4000000BB8467 /* XCRemoteSwiftPackageReference "Sparkle" */,
 			);
 			preferredProjectObjectVersion = 77;
 			projectDirPath = "";
@@ -424,6 +428,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CICADA_DEFAULT_RELAY_URL = "";
+				CICADA_SPARKLE_FEED_URL = "https://ota.ahua.space/sparkle/cicada/appcast.xml";
+				CICADA_SPARKLE_PUBLIC_ED_KEY = "coBv9oNAmi9c2Kr1MCNgcQLIAoZ7wV39D68b0pmgmkc=";
 				CODE_SIGN_ENTITLEMENTS = Sentry/Sentry.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
@@ -458,6 +465,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CICADA_DEFAULT_RELAY_URL = "https://cicada-relay.ahua.space";
+				CICADA_SPARKLE_FEED_URL = "https://ota.ahua.space/sparkle/cicada/appcast.xml";
+				CICADA_SPARKLE_PUBLIC_ED_KEY = "coBv9oNAmi9c2Kr1MCNgcQLIAoZ7wV39D68b0pmgmkc=";
 				CODE_SIGN_ENTITLEMENTS = Sentry/Sentry.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
@@ -558,6 +568,14 @@
 				minimumVersion = 2.9.1;
 			};
 		};
+		50D0SP012DE4000000BB8467 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.6.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -595,6 +613,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 50D0PF012DE3000000BB8467 /* XCRemoteSwiftPackageReference "PermissionFlow" */;
 			productName = PermissionFlowCameraStatus;
+		};
+		50D0SP022DE4000000BB8467 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 50D0SP012DE4000000BB8467 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
