@@ -22,38 +22,16 @@ import LaunchAtLogin
 import ServiceManagement
 import SwiftUI
 
-/// 首屏只看用户是否已结束引导或配置过后台服务。权限与服务实时状态由引导页刷新。
+/// macOS 可能在卸载后保留后台许可。只有用户主动完成或跳过引导，后续启动才直接进入主界面。
 enum OnboardingCompletionPolicy {
-    static let completedDefaultsKey = "cicada.onboarding.completed.v1"
+    private static let completedDefaultsKey = "cicada.onboarding.completed.v1"
 
-    static func isCompleted(defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: completedDefaultsKey)
+    static func shouldAutoPresent(defaults: UserDefaults = .standard) -> Bool {
+        !defaults.bool(forKey: completedDefaultsKey)
     }
 
     static func markCompleted(defaults: UserDefaults = .standard) {
         defaults.set(true, forKey: completedDefaultsKey)
-    }
-
-    static func hasAllRequiredAuthorizations(
-        isDaemonReady: Bool,
-        isDesktop: Bool,
-        isSleepHoldReady: Bool,
-        isLocationAuthorized: Bool,
-        isCameraAuthorized: Bool
-    ) -> Bool {
-        guard isDaemonReady else { return false }
-        let sleepReady = isDesktop || isSleepHoldReady
-        return sleepReady && isLocationAuthorized && isCameraAuthorized
-    }
-
-    static func shouldAutoPresent(
-        defaults: UserDefaults = .standard,
-        hasConfiguredAgent: () -> Bool = {
-            SMAppService.agent(plistName: "com.cicada.agent.plist").status == .enabled
-                || FileManager.default.fileExists(atPath: RuntimePaths.daemonPlistPath)
-        }
-    ) -> Bool {
-        !isCompleted(defaults: defaults) && !hasConfiguredAgent()
     }
 }
 

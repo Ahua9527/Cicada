@@ -956,15 +956,6 @@ struct OnboardingPermissionsSheet: View {
         isSleepHoldSocketReady = await Task.detached(priority: .utility) {
             candidateSockets.contains { Self.probeSleepHoldPing(path: $0) }
         }.value
-        if OnboardingCompletionPolicy.hasAllRequiredAuthorizations(
-            isDaemonReady: isAgentReady,
-            isDesktop: hardware.isDesktop,
-            isSleepHoldReady: isSleepHoldReady,
-            isLocationAuthorized: locationPermission.isAuthorized,
-            isCameraAuthorized: cameraAuthStatus == .authorized
-        ) {
-            OnboardingCompletionPolicy.markCompleted()
-        }
     }
 
     private nonisolated static func probeSleepHoldPing(path: String) -> Bool {
