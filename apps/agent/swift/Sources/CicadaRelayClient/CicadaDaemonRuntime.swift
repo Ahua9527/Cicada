@@ -1,0 +1,543 @@
+import CicadaCore
+import CicadaIPC
+import CicadaSystem
+import Darwin
+import Foundation
+
+public enum CicadaDaemonStartOutcome: Equatable, Sendable {
+    case started
+    case alreadyRunning
+    case lockHeldByAnotherProcess
+    case failed(String)
+}
+
+/// 可复用的 Cicada 后台控制运行时：
+/// - 在 `Cicada.app` 内自动随主程序启动，免去 `SMAppService.agent` 在「登录项与扩展」的手动授权；
+/// - 同时也供独立 CLI 可执行文件 `cicada-agent` 复用同一套 Relay / LocalControl / UDS 控制实现。
+public final class CicadaDaemonRuntime {
+    private let configStore: ConfigStore
+    private let policyStore: LocalPolicyStore
+    private let grantStore: ClientGrantStore
+    private let identityStore: RelayIdentityStore
+    private let daemonSocketPath: String
+    private let notifierSocketPath: String
+    private let daemonLogPath: String
+    private let daemonStatePath: String
+    private let enableLocalNetworkServer: Bool
+    private let commandGatewayFactory: () -> MacOSCommandGateway
+
+    private let lifecycleLock = NSLock()
+    private let stateLock = NSLock()
+    private var running = false
+    private var service: RelayDaemonService?
+    private var controlServer: UdsDaemonControlServer?
+    private var localServer: LocalControlServer?
+    private var commandGateway: MacOSCommandGateway?
+    private var instanceLockFD: Int32 = -1
+
+    public init(
+        configStore: ConfigStore = ConfigStore(),
+        policyStore: LocalPolicyStore = LocalPolicyStore(),
+        grantStore: ClientGrantStore = ClientGrantStore(),
+        identityStore: RelayIdentityStore = RelayIdentityStore(),
+        daemonSocketPath: String = RuntimePaths.daemonSocketPath,
+        notifierSocketPath: String = RuntimePaths.notifierSocketPath,
+        daemonLogPath: String = RuntimePaths.daemonLogPath,
+        daemonStatePath: String = RuntimePaths.daemonStatePath,
+        enableLocalNetworkServer: Bool = true,
+        commandGatewayFactory: @escaping () -> MacOSCommandGateway = { MacOSCommandGateway() }
+    ) {
+        self.configStore = configStore
+        self.policyStore = policyStore
+        self.grantStore = grantStore
+        self.identityStore = identityStore
+        self.daemonSocketPath = daemonSocketPath
+        self.notifierSocketPath = notifierSocketPath
+        self.daemonLogPath = daemonLogPath
+        self.daemonStatePath = daemonStatePath
+        self.enableLocalNetworkServer = enableLocalNetworkServer
+        self.commandGatewayFactory = commandGatewayFactory
+    }
+
+    deinit {
+        stop()
+    }
+
+    public var isRunning: Bool {
+        stateLock.withLock { running }
+    }
+
+    public func start(enableFileLogging: Bool = true) -> CicadaDaemonStartOutcome {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        signal(SIGPIPE, SIG_IGN)
+        if stateLock.withLock({ running }) {
+            return .alreadyRunning
+        }
+
+        if enableFileLogging {
+            Logger.enableFileLogging(at: daemonLogPath)
+        }
+
+        guard let lockFD = acquireInstanceLock() else {
+            Logger.info("Daemon", "cicada-agent already running (lock held), skipping duplicate start")
+            return .lockHeldByAnotherProcess
+        }
+
+        let config: CicadaConfig
+        do {
+            config = try configStore.initializeLocalDefaultIfNeeded()
+        } catch {
+            releaseInstanceLock(lockFD)
+            Logger.error("Daemon", "启动失败: 配置读取错误", data: ["error": String(describing: error)])
+            return .failed("配置读取错误: \(error.localizedDescription)")
+        }
+
+        let gateway = commandGatewayFactory()
+        let notifier = UdsNotifier(socketPath: notifierSocketPath, autoStart: false)
+        let relayService = RelayDaemonService(
+            config: config,
+            commandGateway: gateway,
+            notifier: notifier,
+            identityStore: identityStore,
+            clientGrantStore: grantStore,
+            statePath: daemonStatePath
+        )
+
+        let localControlServer: LocalControlServer? = enableLocalNetworkServer
+            ? makeAndStartLocalControlServer(
+                config: config,
+                gateway: gateway,
+                notifier: notifier,
+                relayService: relayService
+            )
+            : nil
+
+        let udsServer: UdsDaemonControlServer
+        do {
+            udsServer = try makeAndStartControlServer(
+                relayService: relayService,
+                gateway: gateway,
+                localServer: localControlServer
+            )
+        } catch {
+            localControlServer?.stop()
+            gateway.shutdown()
+            releaseInstanceLock(lockFD)
+            Logger.error("Daemon", "daemon control server failed", data: ["error": String(describing: error)])
+            return .failed("控制通道启动失败: \(String(describing: error))")
+        }
+
+        relayService.start()
+
+        stateLock.withLock {
+            instanceLockFD = lockFD
+            commandGateway = gateway
+            localServer = localControlServer
+            controlServer = udsServer
+            service = relayService
+            running = true
+        }
+
+        Logger.info(
+            "Daemon",
+            "cicada-agent started",
+            data: [
+                "deviceId": config.deviceId,
+                "mode": relayService.mode,
+                "connectionState": relayService.connectionState.rawValue,
+            ]
+        )
+        return .started
+    }
+
+    public func stop() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        let state: (
+            gateway: MacOSCommandGateway?,
+            localServer: LocalControlServer?,
+            controlServer: UdsDaemonControlServer?,
+            service: RelayDaemonService?,
+            lockFD: Int32,
+            wasRunning: Bool
+        ) = stateLock.withLock {
+            let captured = (commandGateway, localServer, controlServer, service, instanceLockFD, running)
+            commandGateway = nil
+            localServer = nil
+            controlServer = nil
+            service = nil
+            instanceLockFD = -1
+            running = false
+            return captured
+        }
+
+        state.gateway?.shutdown()
+        state.localServer?.stop()
+        state.controlServer?.stop()
+        state.service?.stop()
+        if state.lockFD >= 0 {
+            releaseInstanceLock(state.lockFD)
+        }
+        if state.wasRunning {
+            Logger.info("Daemon", "cicada-agent stopped")
+        }
+    }
+
+    private func acquireInstanceLock() -> Int32? {
+        let lockPath = daemonSocketPath + ".lock"
+        let dir = (lockPath as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return -1 }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return nil
+        }
+        let pidStr = "\(getpid())\n"
+        _ = ftruncate(fd, 0)
+        _ = pidStr.withCString { ptr in
+            write(fd, ptr, strlen(ptr))
+        }
+        return fd
+    }
+
+    private func releaseInstanceLock(_ fd: Int32) {
+        guard fd >= 0 else { return }
+        _ = flock(fd, LOCK_UN)
+        close(fd)
+    }
+
+    private func makeAndStartLocalControlServer(
+        config: CicadaConfig,
+        gateway: MacOSCommandGateway,
+        notifier: UdsNotifier,
+        relayService: RelayDaemonService
+    ) -> LocalControlServer {
+        let identity = try? identityStore.loadOrCreate(identityId: config.deviceId)
+        let fingerprint = identity?.publicKeyFingerprint ?? "unknown"
+        let displayName = Host.current().localizedName ?? "Mac"
+        let metadata = BonjourAdvertisementMetadata(
+            deviceId: config.deviceId,
+            displayName: displayName,
+            publicKeyFingerprint: fingerprint
+        )
+        let coordinator = LocalPairingCoordinator { pending in
+            _ = notifier.notifyQuick(
+                source: "pairing",
+                level: .warning,
+                title: "收到新配对请求",
+                message: "\(pending.clientName) 请求控制这台 Mac",
+                durationMs: 6000
+            )
+        }
+        let server = LocalControlServer(
+            metadata: metadata,
+            identity: identity,
+            grantStore: grantStore,
+            pairingCoordinator: coordinator,
+            relayURLProvider: { [weak relayService] in relayService?.activeRelayURL },
+            modelTag: MacHardwareProfile.current.pairingModelTag,
+            commandExecutor: { command, params in
+                gateway.execute(command: command, params: params)
+            }
+        )
+
+        let policy = policyStore.load()
+        if policy.bonjourEnabled {
+            do {
+                try server.start(advertiseBonjour: true, port: 18787)
+            } catch {
+                Logger.warn("Daemon", "preferred local port 18787 busy, falling back to ephemeral port", data: ["error": String(describing: error)])
+                do {
+                    try server.start(advertiseBonjour: true, port: nil)
+                } catch {
+                    Logger.warn("Daemon", "local control server start failed", data: ["error": String(describing: error)])
+                }
+            }
+        }
+        return server
+    }
+
+    private func makeAndStartControlServer(
+        relayService: RelayDaemonService,
+        gateway: MacOSCommandGateway,
+        localServer: LocalControlServer?
+    ) throws -> UdsDaemonControlServer {
+        let dir = (daemonSocketPath as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
+        let server = UdsDaemonControlServer(socketPath: daemonSocketPath)
+        try server.start { [weak self, weak relayService, weak gateway, weak localServer] request in
+            guard let self, let relayService else {
+                return DaemonControlResponse(ok: false, code: "daemon_stopping", error: "daemon stopping")
+            }
+            switch request.action {
+            case .grantCreate:
+                do {
+                    let result = try relayService.createClientGrant(
+                        name: request.name ?? "Client",
+                        commands: request.commands ?? ["ping", "status"],
+                        ttlMs: request.ttlMs ?? ClientGrantStore.defaultTtlMs,
+                        existingToken: request.existingToken
+                    )
+                    return DaemonControlResponse(
+                        ok: true,
+                        clientToken: result.token,
+                        clientGrant: result.grant
+                    )
+                } catch {
+                    return DaemonControlResponse(
+                        ok: false,
+                        code: "grant_create_failed",
+                        error: String(describing: error)
+                    )
+                }
+            case .grantList:
+                do {
+                    return DaemonControlResponse(ok: true, clientGrants: try relayService.listClientGrants())
+                } catch {
+                    return DaemonControlResponse(
+                        ok: false,
+                        code: "grant_list_failed",
+                        error: String(describing: error)
+                    )
+                }
+            case .grantRevoke:
+                guard let grantId = request.grantId else {
+                    return DaemonControlResponse(
+                        ok: false,
+                        code: "grant_id_required",
+                        error: "grantId is required"
+                    )
+                }
+                do {
+                    let grant = try relayService.revokeClientGrant(grantId: grantId)
+                    return DaemonControlResponse(ok: true, clientGrant: grant)
+                } catch {
+                    return DaemonControlResponse(
+                        ok: false,
+                        code: "grant_revoke_failed",
+                        error: String(describing: error)
+                    )
+                }
+            case .powerAssertionStart:
+                let holder = request.holder ?? "manual"
+                let result = gateway?.acquirePowerHold(holder: holder)
+                    ?? CommandExecutionResult(success: false, message: "gateway unavailable")
+                return DaemonControlResponse(
+                    ok: result.success,
+                    code: result.success ? nil : "power_assertion_start_failed",
+                    error: result.success ? nil : result.message,
+                    commandResult: result
+                )
+            case .powerAssertionStop:
+                let holder = request.holder ?? "manual"
+                let result = gateway?.releasePowerHold(holder: holder)
+                    ?? CommandExecutionResult(success: false, message: "gateway unavailable")
+                return DaemonControlResponse(
+                    ok: result.success,
+                    code: result.success ? nil : "power_assertion_stop_failed",
+                    error: result.success ? nil : result.message,
+                    commandResult: result
+                )
+            case .sentryStart, .sentryStop, .sentryStatus, .sentryUnlock:
+                let result = relayService.executeLocalCommand(request.action.rawValue)
+                return DaemonControlResponse(
+                    ok: result.success,
+                    code: result.success ? nil : "sentry_command_failed",
+                    error: result.success ? nil : result.message,
+                    commandResult: result
+                )
+            case .localPolicyGet:
+                return DaemonControlResponse(
+                    ok: true,
+                    localPolicy: self.policyStore.load(),
+                    localControlPort: localServer?.listeningPort
+                )
+            case .localPolicySet:
+                guard let policy = request.localPolicy else {
+                    return DaemonControlResponse(
+                        ok: false,
+                        code: "local_policy_required",
+                        error: "localPolicy is required"
+                    )
+                }
+                do {
+                    try self.policyStore.save(policy)
+                    if policy.bonjourEnabled {
+                        if localServer?.isRunning != true {
+                            do {
+                                try localServer?.start(advertiseBonjour: true, port: 18787)
+                            } catch {
+                                try? localServer?.start(advertiseBonjour: true, port: nil)
+                            }
+                        }
+                    } else {
+                        localServer?.stop()
+                    }
+                    return DaemonControlResponse(
+                        ok: true,
+                        localPolicy: policy,
+                        localControlPort: localServer?.listeningPort
+                    )
+                } catch {
+                    return DaemonControlResponse(
+                        ok: false,
+                        code: "local_policy_save_failed",
+                        error: String(describing: error)
+                    )
+                }
+            case .pairingChallengeCreate:
+                guard let localServer,
+                      localServer.isRunning,
+                      let boundPort = localServer.listeningPort
+                else {
+                    return DaemonControlResponse(
+                        ok: false,
+                        code: "local_server_disabled",
+                        error: "同网直连未开启或局域网端口未就绪，请先开启同网直连"
+                    )
+                }
+                let challenge = localServer.pairingCoordinator.createChallenge()
+                return DaemonControlResponse(
+                    ok: true,
+                    pairingCode: challenge.displayCode,
+                    pairingExpiresAtMs: challenge.expiresAtMs,
+                    localControlPort: boundPort
+                )
+            case .pairingPendingList:
+                let pending = localServer?.pairingCoordinator.pendingRequests() ?? []
+                let activeChallenge = localServer?.pairingCoordinator.currentChallenge()
+                return DaemonControlResponse(
+                    ok: true,
+                    pairingCode: activeChallenge?.displayCode,
+                    pairingExpiresAtMs: activeChallenge?.expiresAtMs,
+                    pendingPairingRequests: pending,
+                    localControlPort: localServer?.listeningPort
+                )
+            case .pairingApprove:
+                guard let requestId = request.pairingRequestId,
+                      let coordinator = localServer?.pairingCoordinator
+                else {
+                    return DaemonControlResponse(
+                        ok: false,
+                        code: "pairing_request_id_required",
+                        error: "pairingRequestId is required"
+                    )
+                }
+                let allowedCommands = request.approvedPairingCommands
+                guard !allowedCommands.isEmpty else {
+                    return DaemonControlResponse(ok: false, code: "pairing_approve_failed", error: "请在 Mac 上确认允许控制")
+                }
+                switch coordinator.approve(requestId: requestId, issueGrant: { pending in
+                    try relayService.createClientGrant(
+                        name: pending.clientName,
+                        clientId: pending.clientId,
+                        commands: allowedCommands,
+                        ttlMs: ClientGrantStore.defaultTtlMs,
+                        replaceExistingMatchingClient: true
+                    )
+                }) {
+                case let .success(grant):
+                    return DaemonControlResponse(ok: true, clientGrant: grant)
+                case let .failure(error):
+                    return DaemonControlResponse(ok: false, code: "pairing_approve_failed", error: error.message)
+                }
+            case .pairingReject:
+                guard let requestId = request.pairingRequestId,
+                      let coordinator = localServer?.pairingCoordinator
+                else {
+                    return DaemonControlResponse(
+                        ok: false,
+                        code: "pairing_request_id_required",
+                        error: "pairingRequestId is required"
+                    )
+                }
+                let ok = coordinator.reject(requestId: requestId)
+                return DaemonControlResponse(
+                    ok: ok,
+                    code: ok ? nil : "pairing_not_found",
+                    error: ok ? nil : "Pending pairing request not found"
+                )
+            case .workSessionStart:
+                let minutes = request.leaseMinutes ?? self.policyStore.load().defaultLeaseMinutes
+                var execParams: [String: Any] = ["lease_minutes": minutes]
+                if let extra = request.params {
+                    for (k, v) in extra {
+                        execParams[k] = v
+                    }
+                }
+                let result = gateway?.execute(
+                    command: RemoteCommand.workSessionStart.rawValue,
+                    params: execParams
+                ) ?? CommandExecutionResult(success: false, message: "gateway unavailable")
+                let remaining = gateway?.workSessionManager.currentSnapshot()?.remainingSeconds
+                return DaemonControlResponse(
+                    ok: result.success,
+                    code: result.success ? nil : "work_session_start_failed",
+                    error: result.success ? nil : result.message,
+                    commandResult: result,
+                    workSessionRemainingSeconds: remaining
+                )
+            case .workSessionStop:
+                var execParams: [String: Any] = ["disable_privacy_shield": false]
+                if let extra = request.params {
+                    for (k, v) in extra {
+                        execParams[k] = v
+                    }
+                }
+                let result = gateway?.execute(
+                    command: RemoteCommand.workSessionStop.rawValue,
+                    params: execParams
+                ) ?? CommandExecutionResult(success: false, message: "gateway unavailable")
+                return DaemonControlResponse(
+                    ok: result.success,
+                    code: result.success ? nil : "work_session_stop_failed",
+                    error: result.success ? nil : result.message,
+                    commandResult: result,
+                    workSessionRemainingSeconds: 0
+                )
+            case .workSessionStatus:
+                let snapshot = gateway?.workSessionManager.currentSnapshot()
+                let remaining = snapshot?.remainingSeconds ?? 0
+                let cap = gateway?.nativeCapabilitySnapshot()
+                let noSleepActive = (cap?.noSleepAssertionActive == true) || (cap?.sleepHoldActive == true)
+                var statusData = gateway?.powerStatus ?? [:]
+                statusData["no_sleep_active"] = String(noSleepActive)
+                statusData["sleep_hold_active"] = String(cap?.sleepHoldActive == true)
+                if let snapshot {
+                    statusData["work_session_id"] = snapshot.sessionId
+                    statusData["lease_minutes"] = String(snapshot.leaseMinutes)
+                }
+                return DaemonControlResponse(
+                    ok: true,
+                    commandResult: CommandExecutionResult(
+                        success: true,
+                        message: "ok",
+                        data: statusData
+                    ),
+                    workSessionRemainingSeconds: remaining
+                )
+            case .relayConfigReload:
+                do {
+                    let updatedConfig = try self.configStore.load()
+                    relayService.reloadConfiguration(
+                        updatedConfig,
+                        enrollmentCode: request.enrollmentCode
+                    )
+                    return DaemonControlResponse(ok: true)
+                } catch {
+                    return DaemonControlResponse(
+                        ok: false,
+                        code: "relay_config_reload_failed",
+                        error: String(describing: error)
+                    )
+                }
+            }
+        }
+        return server
+    }
+}

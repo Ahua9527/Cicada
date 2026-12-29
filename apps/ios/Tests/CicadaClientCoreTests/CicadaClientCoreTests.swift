@@ -861,4 +861,57 @@ final class CicadaClientCoreTests: XCTestCase {
         XCTAssertEqual(res, .failure(.clockSkew))
         XCTAssertEqual(directory.device(for: deviceA)?.isOnline, true)
     }
+
+    func testSleepDisplaysResponseHydratesSystemLockAndSentryState() async throws {
+        let lanURL = try XCTUnwrap(URL(string: "http://192.168.1.41:18787"))
+        let http = StubHTTPPerformer { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/v1/local/health") {
+                let body = """
+                {"ok":true,"auth_required":true,"device_id":"\(self.deviceA)","public_key_fingerprint":"\(self.fpA)"}
+                """
+                return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            let body = """
+            {"ok":true,"command":"sleep_displays","message":"已锁屏、开启离席守护并熄灭屏幕","data":{"away_mode":"system_lock","shield_active":"false","sentry_state":"running"}}
+            """
+            return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let directory = DeviceDirectory(initialDevices: [
+            MacDeviceRecord(
+                deviceId: deviceA,
+                displayName: "Studio Mac",
+                formFactor: .macStudio,
+                publicKeyFingerprint: fpA,
+                lanEndpoint: lanURL,
+                isOnline: true,
+                protectionMode: .privacyShield,
+                sentryArmed: false
+            ),
+        ])
+        let store = AuthorizationStore(keychain: InMemoryKeychainStore())
+        try store.save(
+            DeviceAuthorizationGrant(
+                grantId: "g-sleep-displays",
+                deviceId: deviceA,
+                publicKeyFingerprint: fpA,
+                bearerToken: "cicada_tk_sleep_displays",
+                scopes: ClientScope.allCases,
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+        )
+        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http, requireSignedHealth: false))
+        let client = CicadaControlClient(directory: directory, authorizationStore: store, routeSelector: selector, http: http)
+
+        let out = try await client.execute(
+            ControlCommandRequest(deviceId: deviceA, command: "sleep_displays"),
+            isHighRisk: true
+        ).get()
+        XCTAssertTrue(out.response.ok)
+        let hydrated = try XCTUnwrap(directory.device(for: deviceA))
+        XCTAssertEqual(hydrated.protectionMode, .systemLock)
+        XCTAssertTrue(hydrated.sentryArmed)
+        XCTAssertFalse(hydrated.sentryAlarming)
+    }
 }

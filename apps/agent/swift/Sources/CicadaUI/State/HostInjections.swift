@@ -108,7 +108,7 @@ private struct CopyTextToPasteboardKey: EnvironmentKey {
     static let defaultValue: ((String) -> Void)? = nil
 }
 
-/// 原生后台服务（SMAppService.agent）注册与启动结果。
+/// 后台服务（进程内控制服务或 SMAppService.daemon）启动与注册结果。
 public enum DaemonServiceInstallOutcome: Equatable, Sendable {
     case enabled
     case requiresApproval
@@ -121,7 +121,7 @@ private struct DaemonInstallCommandKey: EnvironmentKey {
 }
 
 private struct LaunchDaemonInstallerKey: EnvironmentKey {
-    /// 宿主注入的原生 SMAppService 后台代理启用闭包。
+    /// 宿主注入的本机控制服务启动闭包（由主程序进程内托管，无需手动后台授权）。
     static let defaultValue: (() -> DaemonServiceInstallOutcome)? = nil
 }
 
@@ -153,7 +153,7 @@ extension EnvironmentValues {
         set { self[DaemonInstallCommandKey.self] = newValue }
     }
 
-    /// 原生启用本机后台控制服务（SMAppService.agent）。
+    /// 启动/恢复本机控制服务（由主程序进程内托管）。
     public var launchDaemonInstaller: (() -> DaemonServiceInstallOutcome)? {
         get { self[LaunchDaemonInstallerKey.self] }
         set { self[LaunchDaemonInstallerKey.self] = newValue }

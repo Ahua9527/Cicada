@@ -216,7 +216,7 @@ public final class DeviceDetailViewController: UIViewController {
                 self?.triggerCommand("wake", domain: "protection")
             },
             makeActionButton(title: "熄灭屏幕", symbol: "moon.zzz.fill") { [weak self] in
-                self?.triggerCommand("sleep_displays", domain: "protection")
+                self?.triggerCommand("sleep_displays", domain: "protection", isHighRisk: true)
             },
         ])
         displayRow.axis = .horizontal

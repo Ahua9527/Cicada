@@ -99,12 +99,18 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         }
         if !isRunningTests {
             MenuBarStatusItemController.shared.setVisible(showMenuBarIcon)
-            // 先拉起本机 IPC 服务再启动轮询，避免首次轮询撞上 socket 尚未监听的启动竞态。
+            // 先拉起本机 IPC 服务，再启动进程内控制服务，确保远程指令能立即访问 Sentinel/通知通道。
             NotchNotificationCoordinator.shared.start()
             SentinelIPCServer.shared.start()
             SentinelNotifierServer.shared.start()
-            Task.detached(priority: .utility) {
-                MaintenanceHostInjections.refreshStaleDaemonIfNeeded()
+            Task.detached(priority: .userInitiated) {
+                _ = EmbeddedDaemonHost.shared.ensureRunning()
+                await MainActor.run {
+                    let deviceId = AppModel.shared.config.draft.deviceId
+                    Task {
+                        await AppModel.shared.localInstrument.refreshFromHostAsync(deviceId: deviceId)
+                    }
+                }
             }
             runStartupChecks()
         }
@@ -122,6 +128,9 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             windowCloseObserver = nil
         }
         PrivacyShieldWindowController.shared.dismissAllScreens()
+        if !isRunningTests {
+            EmbeddedDaemonHost.shared.stop()
+        }
         SentinelNotifierServer.shared.stop()
         SentinelIPCServer.shared.stop()
         NotchNotificationCoordinator.shared.stop()

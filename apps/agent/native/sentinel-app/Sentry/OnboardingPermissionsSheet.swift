@@ -78,9 +78,8 @@ private final class OnboardingLocationPermissionController: NSObject, Observable
 
 private enum OnboardingStep: Int, CaseIterable, Identifiable {
     case welcome = 0
-    case engine = 1
-    case protection = 2
-    case pair = 3
+    case protection = 1
+    case pair = 2
 
     var id: Int { rawValue }
 }
@@ -92,15 +91,13 @@ struct OnboardingPermissionsSheet: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.launchAtLoginToggle) private var launchAtLoginToggle
     @Environment(\.launchDaemonInstaller) private var launchDaemonInstaller
     @Environment(\.setSleepGuard) private var setSleepGuard
-    @Environment(\.daemonInstallCommand) private var daemonInstallCommand
-    @Environment(\.copyTextToPasteboard) private var copyTextToPasteboard
 
     private let hardware = MacHardwareProfile.current
 
     @State private var step: OnboardingStep = .welcome
-    @State private var agentSMStatus: SMAppService.Status = .notFound
     @State private var sleepHoldSMStatus: SMAppService.Status = .notFound
     @State private var cameraAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var controlAuthorized = PrivacyShieldInputFilter.isAuthorized
@@ -110,7 +107,6 @@ struct OnboardingPermissionsSheet: View {
     @State private var sleepGuardRequest: Bool?
     @State private var actionFeedback: String?
     @State private var copiedPairCode = false
-    @State private var copiedFallbackCmd = false
     @State private var sleepToggleEnabled = false
     @State private var sentryToggleEnabled = false
     @StateObject private var locationPermission = OnboardingLocationPermissionController()
@@ -156,17 +152,10 @@ struct OnboardingPermissionsSheet: View {
                     switch step {
                     case .welcome:
                         welcomeStage
-                    case .engine:
-                        splitStage(
-                            title: "后台服务",
-                            subtitle: "开机自动就绪，随时响应手机连接与保护。"
-                        ) {
-                            engineRightStage
-                        }
                     case .protection:
                         splitStage(
-                            title: "离席保护",
-                            subtitle: "按需开启常用保护，随时可在主界面调整。"
+                            title: "常用设置与保护",
+                            subtitle: "控制服务已随应用自动就绪，按需开启自启与常用保护即可。"
                         ) {
                             protectionRightStage
                         }
@@ -182,7 +171,7 @@ struct OnboardingPermissionsSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .animation(reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.36, dampingFraction: 0.86), value: step)
 
-                // 固定 92pt 底部导航槽（Steps 1-3 按钮位置完全锁死，绝不跳动）
+                // 固定 92pt 底部导航槽（Steps 1-2 按钮位置完全锁死，绝不跳动）
                 if step != .welcome {
                     bottomNavigationDock
                 }
@@ -228,7 +217,7 @@ struct OnboardingPermissionsSheet: View {
 
             Spacer()
 
-            // 四段式翡翠青进度胶囊
+            // 三段式翡翠青进度胶囊
             HStack(spacing: 6) {
                 ForEach(OnboardingStep.allCases) { item in
                     let active = item.rawValue <= step.rawValue
@@ -302,7 +291,7 @@ struct OnboardingPermissionsSheet: View {
             // 「开始设置」按钮适度上移，留出优雅呼吸底距
             Button {
                 withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.36, dampingFraction: 0.86)) {
-                    step = .engine
+                    step = .protection
                 }
             } label: {
                 HStack(spacing: DesignMetrics.Spacing.s2) {
@@ -320,7 +309,7 @@ struct OnboardingPermissionsSheet: View {
         .padding(.horizontal, DesignMetrics.Spacing.s12)
     }
 
-    // MARK: - Unified Split Grid (Steps 1–3, Identical Left Column + Top Baseline)
+    // MARK: - Unified Split Grid (Steps 1–2, Identical Left Column + Top Baseline)
 
     private func splitStage<RightContent: View>(
         title: String,
@@ -373,96 +362,29 @@ struct OnboardingPermissionsSheet: View {
         .padding(.bottom, DesignMetrics.Spacing.s5)
     }
 
-    // MARK: - Step 1 Right: 后台引擎
-
-    private var engineRightStage: some View {
-        VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s5) {
-            HStack(spacing: DesignMetrics.Spacing.s4) {
-                ZStack {
-                    Circle()
-                        .fill(isAgentReady ? CicadaPalette.jadeMid.opacity(isDark ? 0.20 : 0.12) : CicadaPalette.emberMid.opacity(isDark ? 0.20 : 0.12))
-                        .frame(width: 52, height: 52)
-                    Image(systemName: isAgentReady ? "checkmark.circle.fill" : "bolt.horizontal.circle.fill")
-                        .font(.system(size: 24, weight: .semibold))
-                        .foregroundStyle(isAgentReady ? CicadaPalette.jadeAccent(isDark: isDark) : CicadaPalette.emberMid)
-                }
-
-                VStack(alignment: .leading, spacing: DesignMetrics.Spacing.s1) {
-                    Text(isAgentReady ? "服务已开" : "服务未开")
-                        .font(CicadaTypography.sectionTitle)
-                        .foregroundStyle(inkPrimary)
-                    Text(
-                        isAgentReady
-                            ? "后台运行正常，点击下一步继续。"
-                            : "一键开启后台服务，无需复杂配置。"
-                    )
-                    .font(CicadaTypography.body)
-                    .foregroundStyle(inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            Rectangle()
-                .fill(hairline)
-                .frame(height: 1)
-
-            if isAgentReady {
-                HStack(spacing: DesignMetrics.Spacing.s2) {
-                    Image(systemName: "checkmark.seal.fill")
-                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                    Text("已准备就绪，请点右下角「下一步」")
-                        .font(CicadaTypography.bodyStrong)
-                        .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-                }
-            } else {
-                HStack(spacing: DesignMetrics.Spacing.s3) {
-                    Button {
-                        enableAgentService()
-                    } label: {
-                        HStack(spacing: 7) {
-                            if isInstallingAgent {
-                                ProgressView().controlSize(.small).tint(.white)
-                            } else {
-                                Image(systemName: "bolt.fill").font(.system(size: 12, weight: .semibold))
-                            }
-                            Text(agentSMStatus == .requiresApproval ? "前往允许" : "开启服务")
-                        }
-                        .padding(.horizontal, DesignMetrics.Spacing.s5)
-                    }
-                    .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: isDark, height: 42))
-                    .disabled(isInstallingAgent)
-
-                    Button {
-                        let copy = copyTextToPasteboard ?? MaintenanceHostInjections.copyTextToPasteboard
-                        copy(daemonInstallCommand)
-                        copiedFallbackCmd = true
-                        actionFeedback = "已复制备用命令"
-                    } label: {
-                        Text(copiedFallbackCmd ? "已复制 ✓" : "复制命令")
-                            .padding(.horizontal, DesignMetrics.Spacing.s4)
-                    }
-                    .buttonStyle(CicadaSoftPillButtonStyle(isDark: isDark, height: 42))
-                }
-            }
-
-            if let feedback = actionFeedback {
-                Text(feedback)
-                    .font(CicadaTypography.caption)
-                    .foregroundStyle(CicadaPalette.jadeAccent(isDark: isDark))
-            }
-
-            Spacer()
-        }
-        .padding(DesignMetrics.Spacing.s6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .cicadaGalleryCard(isDark: isDark, cornerRadius: DesignMetrics.Radius.xl)
-    }
-
-    // MARK: - Step 2 Right: 权限与离席防护
+    // MARK: - Step 1 Right: 常用设置与离席防护
 
     private var protectionRightStage: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 0) {
+                // 登录时自动启动（主程序托管控制服务，开机自启即可随时响应手机控制）
+                HStack(spacing: DesignMetrics.Spacing.s4) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("开机自动启动")
+                            .font(CicadaTypography.cardTitle)
+                            .foregroundStyle(inkPrimary)
+                        Text("登录电脑时自动在菜单栏运行，随时响应手机连接与控制")
+                            .font(CicadaTypography.caption)
+                            .foregroundStyle(inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: DesignMetrics.Spacing.s4)
+                    launchAtLoginToggle.makeView()
+                }
+                .padding(.vertical, DesignMetrics.Spacing.s4)
+
+                Rectangle().fill(hairline).frame(height: 1)
+
                 // 合盖/熄屏防休眠守护（台式机直接走系统防休眠断言，无需安装 root 级合盖守护）
                 HStack(spacing: DesignMetrics.Spacing.s4) {
                     VStack(alignment: .leading, spacing: 3) {
@@ -778,15 +700,17 @@ struct OnboardingPermissionsSheet: View {
                     Image(systemName: "qrcode")
                         .font(.system(size: 40, weight: .ultraLight))
                         .foregroundStyle(Color.white.opacity(0.56))
-                    Text("请先开启后台服务以生成二维码")
+                    Text("控制服务暂未就绪，点击重试启动")
                         .font(CicadaTypography.body)
                         .foregroundStyle(Color.white.opacity(0.72))
                     Button {
                         enableAgentService()
                     } label: {
-                        Text("开启服务").padding(.horizontal, DesignMetrics.Spacing.s5)
+                        Text(isInstallingAgent ? "启动中…" : "重新启动")
+                            .padding(.horizontal, DesignMetrics.Spacing.s5)
                     }
                     .buttonStyle(CicadaPrimaryJadeButtonStyle(isDark: true, height: 36))
+                    .disabled(isInstallingAgent)
                 }
             }
 
@@ -908,7 +832,7 @@ struct OnboardingPermissionsSheet: View {
 
     private func enableAgentService() {
         isInstallingAgent = true
-        actionFeedback = "正在开启后台服务…"
+        actionFeedback = "正在启动控制服务…"
         let installer = launchDaemonInstaller ?? MaintenanceHostInjections.launchDaemonInstaller
         Task {
             let outcome = await Task.detached(priority: .userInitiated) {
@@ -916,13 +840,13 @@ struct OnboardingPermissionsSheet: View {
             }.value
             switch outcome {
             case .enabled:
-                actionFeedback = "后台服务已开启"
+                actionFeedback = "控制服务已就绪"
             case .requiresApproval:
                 actionFeedback = "请在系统设置「登录项与扩展」中允许后台运行"
-            case .failed:
-                actionFeedback = "开启未成功，可复制备用命令在终端执行"
+            case let .failed(reason):
+                actionFeedback = "启动未成功：\(reason)"
             }
-            try? await Task.sleep(nanoseconds: 800_000_000)
+            try? await Task.sleep(nanoseconds: 500_000_000)
             await refreshAllStatuses()
             isInstallingAgent = false
         }
@@ -937,7 +861,6 @@ struct OnboardingPermissionsSheet: View {
 
     private func refreshAllStatuses() async {
         controlAuthorized = PrivacyShieldInputFilter.isAuthorized
-        agentSMStatus = SMAppService.agent(plistName: "com.cicada.agent.plist").status
         sleepHoldSMStatus = SMAppService.daemon(plistName: "com.cicada.sleephold.plist").status
         cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
         locationPermission.refreshStatus()

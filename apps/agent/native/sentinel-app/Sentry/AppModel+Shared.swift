@@ -27,6 +27,6 @@ extension AppModel {
         sleepHoldClient: .init(),
         configStore: .init(path: CicadaSentinelPaths.configPath()),
         sentryConfigStore: .init(path: CicadaSentinelPaths.sentryConfigPath()),
-        daemonClient: .init()
+        daemonClient: .init(socketPath: CicadaSentinelPaths.daemonSocketPath())
     )
 }

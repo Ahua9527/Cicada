@@ -429,8 +429,9 @@ public final class CicadaControlClient: @unchecked Sendable {
                                 (data["continuous"] != "false" || record.leaseMinutes > 0)
                         }
                     }
-                    if command.command == "status", let data = response.data {
-                        if route.channel != .relay,
+                    if (command.command == "status" || command.command == "sleep_displays"), let data = response.data {
+                        if command.command == "status",
+                           route.channel != .relay,
                            let update = RelayEndpointNormalizer.SignedUpdate(
                                data, deviceId: device.deviceId, requestId: command.requestId,
                                fingerprint: grant.publicKeyFingerprint

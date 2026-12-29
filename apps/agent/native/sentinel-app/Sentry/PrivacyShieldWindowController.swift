@@ -37,7 +37,7 @@ final class PrivacyShieldWindowController: NSObject {
         }
         workspace.addObserver(self, selector: #selector(displayDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(
-            self, selector: #selector(suspendInput), name: .init("com.apple.screenIsLocked"), object: nil
+            self, selector: #selector(systemScreenDidLock), name: .init("com.apple.screenIsLocked"), object: nil
         )
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(displayDidWake), name: .init("com.apple.screenIsUnlocked"), object: nil
@@ -133,6 +133,15 @@ final class PrivacyShieldWindowController: NSObject {
         // 亮屏后恢复原本等待指纹的窗口。远程键鼠已接管时不抢回焦点。
         if let primaryWindow, primaryWindow.acceptsTouchIDFocus, !primaryWindow.isKeyWindow {
             activatePrimaryWindow()
+        }
+    }
+
+    @objc private func systemScreenDidLock() {
+        // 系统已真正锁屏时立即撤帘并交给锁屏守护，避免后续解锁 macOS 后还要再解一次幕帘。
+        if DeviceCheck.isMacLocked() == true {
+            SentinelController.shared.systemLockConfirmed()
+        } else {
+            suspendInput()
         }
     }
 

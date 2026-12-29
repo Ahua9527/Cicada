@@ -10,7 +10,7 @@
 |---|---|---|
 | `lock` | 确认系统锁屏后解除幕帘 |  |
 | `ping` | 连接测试 |  |
-| `sleep_displays` | 熄灭屏幕，唤醒后保留幕帘 |  |
+| `sleep_displays` | 锁屏并开启离席守护后熄灭屏幕 |  |
 | `status` | 获取设备状态 |  |
 | `sentry_start` | 启动离席守护 |  |
 | `sentry_stop` | 停止离席守护 | 高风险 |
@@ -32,9 +32,10 @@ high-risk commands. The pairing page, setup guide, and notification use the
 same approval action. Separate CLI and automation grants retain their scopes.
 
 - `lock` releases an existing curtain only after macOS confirms the lock.
-  `sleep_displays` leaves an already locked Mac locked. Otherwise, with curtain
-  control, it prepares the current curtain before sleeping the display.
-  The Mac's own lock policy still applies.
+  `sleep_displays` locks the Mac (releasing any existing curtain once macOS
+  confirms the lock), starts monitoring for this session (when authorized for
+  `lock` and `sentry_start`), and then sleeps the displays via
+  `/usr/bin/pmset displaysleepnow` so waking requires only one system unlock.
 - `work_session_start` with `continuous=true` replaces the timer with a manual
   hold. Otherwise `lease_minutes` starts a timer and replaces the manual hold.
   Mac and iPhone sliders use 30–240 minutes. Automation accepts 15–480 minutes.
