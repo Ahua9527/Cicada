@@ -37,7 +37,65 @@ if [[ "$IDENTITY" == Developer\ ID* ]]; then
   SIGN_FLAGS+=(--timestamp)
 fi
 
-# 若未嵌入 provisioning profile，去除受限 entitlement（com.apple.developer.weatherkit），避免 AMFI 启动即 SIGKILL。
+# 若为 Developer ID 签名且包内尚未嵌入描述文件，尝试自动匹配本机 Direct Distribution provisioning profile（用于保留 WeatherKit 等受限能力）。
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo "com.ahua.cicada")"
+if [ ! -f "$APP_PATH/Contents/embedded.provisionprofile" ]; then
+  if [ -n "${CICADA_PROVISIONING_PROFILE:-}" ] && [ -f "$CICADA_PROVISIONING_PROFILE" ]; then
+    cp -f "$CICADA_PROVISIONING_PROFILE" "$APP_PATH/Contents/embedded.provisionprofile"
+    echo "[sign] embedded provisioning profile from CICADA_PROVISIONING_PROFILE"
+  elif [[ "$IDENTITY" == Developer\ ID* ]]; then
+    PROFILE_TEAM="$(printf '%s' "$IDENTITY" | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p')"
+    MATCHED_PROFILE="$(python3 - "$BUNDLE_ID" "$PROFILE_TEAM" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" << 'PY'
+import datetime, glob, os, plistlib, subprocess, sys
+
+bundle_id, team_id, profiles_dir = sys.argv[1:4]
+if not os.path.isdir(profiles_dir):
+    sys.exit(0)
+
+now = datetime.datetime.now(datetime.timezone.utc)
+best_path = None
+best_exp = None
+for path in glob.glob(os.path.join(profiles_dir, "*.provisionprofile")):
+    res = subprocess.run(["security", "cms", "-D", "-i", path], capture_output=True)
+    if res.returncode != 0:
+        continue
+    try:
+        plist = plistlib.loads(res.stdout)
+    except Exception:
+        continue
+    if not plist.get("ProvisionsAllDevices"):
+        continue
+    exp = plist.get("ExpirationDate")
+    if isinstance(exp, datetime.datetime):
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=datetime.timezone.utc)
+        if exp <= now:
+            continue
+    ent = plist.get("Entitlements", {})
+    app_id = ent.get("com.apple.application-identifier", "")
+    prof_team = ent.get("com.apple.developer.team-identifier", "")
+    if team_id and prof_team != team_id:
+        continue
+    if app_id != f"{prof_team}.{bundle_id}":
+        continue
+    if best_exp is None or (exp and exp > best_exp):
+        best_path = path
+        best_exp = exp
+
+if best_path:
+    print(best_path)
+PY
+)"
+    if [ -n "$MATCHED_PROFILE" ] && [ -f "$MATCHED_PROFILE" ]; then
+      cp -f "$MATCHED_PROFILE" "$APP_PATH/Contents/embedded.provisionprofile"
+      echo "[sign] embedded Direct provisioning profile: $(basename "$MATCHED_PROFILE")"
+    fi
+  fi
+fi
+
+# 根据是否存在 embedded.provisionprofile 准备最终 entitlements：
+# - 有 profile：补齐 application-identifier / team-identifier（与 xcodebuild -exportArchive 对齐），完整保留 WeatherKit 权限；
+# - 无 profile：去除受限 entitlement（com.apple.developer.weatherkit），避免 AMFI 启动即 SIGKILL。
 EFFECTIVE_ENTITLEMENTS="$APP_ENTITLEMENTS"
 TEMP_ENTITLEMENTS=""
 cleanup_entitlements() {
@@ -47,7 +105,25 @@ cleanup_entitlements() {
 }
 trap cleanup_entitlements EXIT
 
-if [ ! -f "$APP_PATH/Contents/embedded.provisionprofile" ] && grep -q "com.apple.developer.weatherkit" "$APP_ENTITLEMENTS"; then
+if [ -f "$APP_PATH/Contents/embedded.provisionprofile" ]; then
+  TEMP_ENTITLEMENTS="$(mktemp -t cicada-entitlements.XXXXXX.plist)"
+  python3 - "$APP_ENTITLEMENTS" "$APP_PATH/Contents/embedded.provisionprofile" "$TEMP_ENTITLEMENTS" << 'PY'
+import plistlib, subprocess, sys
+
+ent_path, prof_path, out_path = sys.argv[1:4]
+with open(ent_path, "rb") as fh:
+    ent = plistlib.load(fh)
+res = subprocess.run(["security", "cms", "-D", "-i", prof_path], capture_output=True, check=True)
+prof = plistlib.loads(res.stdout)
+prof_ent = prof.get("Entitlements", {})
+for key in ("com.apple.application-identifier", "com.apple.developer.team-identifier"):
+    if key in prof_ent and key not in ent:
+        ent[key] = prof_ent[key]
+with open(out_path, "wb") as fh:
+    plistlib.dump(ent, fh, fmt=plistlib.FMT_XML)
+PY
+  EFFECTIVE_ENTITLEMENTS="$TEMP_ENTITLEMENTS"
+elif grep -q "com.apple.developer.weatherkit" "$APP_ENTITLEMENTS"; then
   echo "[sign] warning: no embedded.provisionprofile found; stripping com.apple.developer.weatherkit for launchable local signing"
   TEMP_ENTITLEMENTS="$(mktemp -t cicada-entitlements.XXXXXX.plist)"
   cp "$APP_ENTITLEMENTS" "$TEMP_ENTITLEMENTS"

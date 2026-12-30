@@ -104,6 +104,23 @@ check_version iOS "$work/ios.plist"
     echo "macOS 安装包缺少 Sparkle 配置（SUFeedURL / SUPublicEDKey），无法发布自动更新。" >&2
     exit 1
   fi
+  mac_app="$work/mac/Cicada.app"
+  if [[ "$MODE" == --publish ]]; then
+    mac_codesign_info="$(codesign -dvv "$mac_app" 2>&1 || true)"
+    if [[ "$mac_codesign_info" != *"Authority=Developer ID Application:"* ]]; then
+      echo "macOS 安装包必须使用 Developer ID Application 证书正式签名，禁止发布开发证书构建。" >&2
+      exit 1
+    fi
+    if ! xcrun stapler validate "$MAC_DMG_ABS" >/dev/null 2>&1; then
+      echo "macOS DMG 尚未完成 Apple 公证并装订票据（stapler validate 失败）。" >&2
+      exit 1
+    fi
+    mac_entitlements="$(codesign -d --entitlements :- "$mac_app" 2>/dev/null || true)"
+    if [[ ! -f "$mac_app/Contents/embedded.provisionprofile" ]] || [[ "$mac_entitlements" != *"com.apple.developer.weatherkit"* ]]; then
+      echo "macOS 安装包缺少 embedded.provisionprofile 或 com.apple.developer.weatherkit 权限，发布后会退回本机模拟天气。" >&2
+      exit 1
+    fi
+  fi
 )
 
 SPARKLE_SIG=""
