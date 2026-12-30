@@ -227,6 +227,9 @@ private struct MenuBarDropdownContent: View {
         if privacyShield.isEngaged {
             return privacyShield.activeTheme.displayName
         }
+        if localInstrument.isContinuousProtectionActive {
+            return MacHardwareProfile.current.isDesktop ? "无限防休眠" : "无限防合盖"
+        }
         let isAwakeActive = sleepHold.isActive
             || localInstrument.nativePowerAssertionActive
             || localInstrument.activeLeaseRemainingSeconds > 0

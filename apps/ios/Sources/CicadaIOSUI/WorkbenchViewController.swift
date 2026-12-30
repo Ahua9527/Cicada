@@ -83,7 +83,7 @@ final class DeviceStatusSync {
         switch device.protectionMode {
         case .systemLock: interval = 3
         case .privacyShield: interval = 5
-        case .awake where device.sentryArmed || device.sentryAlarming || device.leaseMinutes > 0: interval = 10
+        case .awake where device.sentryArmed || device.sentryAlarming || device.leaseMinutes > 0 || device.continuousProtection || device.lidCloseGuardEnabled: interval = 10
         case .awake: interval = 15
         }
         guard timer?.timeInterval != interval else { return }
@@ -157,6 +157,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         let protectionMode: ProtectionVisualMode
         let leaseProgress: Float
         let isActivelyHolding: Bool
+        let isContinuous: Bool
 
         init(device: MacDeviceRecord, isSelected: Bool) {
             self.deviceId = device.deviceId
@@ -169,11 +170,13 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             self.sentryAlarming = device.sentryAlarming
             self.activeRoute = device.activeRoute
             self.protectionMode = device.protectionMode
-            let holding = device.isOnline && device.leaseMinutes > 0
+            let continuous = device.isOnline && (device.continuousProtection || (device.leaseMinutes == 0 && device.lidCloseGuardEnabled))
+            let holding = device.isOnline && (device.leaseMinutes > 0 || continuous)
+            self.isContinuous = continuous
             self.isActivelyHolding = holding
-            self.leaseProgress = holding
-                ? Float(min(max(Double(device.leaseMinutes) / 240.0, 0.08), 1.0))
-                : 0.0
+            self.leaseProgress = continuous
+                ? 1.0
+                : (holding ? Float(min(max(Double(device.leaseMinutes) / 240.0, 0.08), 1.0)) : 0.0)
         }
     }
 
@@ -220,7 +223,10 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     private let alarmBannerSubtitleLabel = UILabel()
 
     // Lease & Protection Controls
+    private let leaseCard = GalleryCardView(cornerRadius: GalleryMetrics.Radius.xl)
+    private let leaseCaptionLabel = UILabel()
     private let leaseValueLabel = UILabel()
+    private let leaseInfinityGlyph = GalleryInfinityGlyphView()
     private let leaseMinutesBadge = UILabel()
     private let leaseSlider = GalleryLeaseSlider()
     private let protectionSegment = GallerySegmentedControl(
@@ -306,6 +312,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             }
             self.client.routeSelector.invalidateAllRoutes()
             self.startBonjourEndpointRefresher()
+            self.leaseSlider.setAmbientAnimationsActive(true)
             self.syncActiveDeviceStatusSilently()
         }
         backgroundObserver = NotificationCenter.default.addObserver(
@@ -313,7 +320,10 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.statusSync.stop() }
+            MainActor.assumeIsolated {
+                self?.statusSync.stop()
+                self?.leaseSlider.setAmbientAnimationsActive(false)
+            }
             self?.refreshControl.endRefreshing()
             self?.bonjourBrowser?.stop()
             self?.bonjourBrowser = nil
@@ -378,6 +388,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         super.viewWillAppear(animated)
         navigationController?.setNavigationBarHidden(true, animated: animated)
         statusSync.isVisible = true
+        leaseSlider.setAmbientAnimationsActive(true)
         if needsReloadOnAppear {
             needsReloadOnAppear = false
             reloadFromDirectory()
@@ -388,6 +399,7 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         statusSync.isVisible = false
+        leaseSlider.setAmbientAnimationsActive(false)
         needsReloadOnAppear = true
         refreshControl.endRefreshing()
     }
@@ -791,28 +803,39 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     private func makeLeaseControlCard() -> UIView {
-        let card = GalleryCardView(cornerRadius: GalleryMetrics.Radius.xl)
-
-        let caption = UILabel()
-        caption.text = "唤醒时长"
-        caption.font = GalleryTypography.sectionHeader
-        caption.adjustsFontForContentSizeCategory = true
-        caption.textColor = GalleryPalette.inkSecondary
+        leaseCaptionLabel.text = "唤醒时长"
+        leaseCaptionLabel.font = GalleryTypography.sectionHeader
+        leaseCaptionLabel.adjustsFontForContentSizeCategory = true
+        leaseCaptionLabel.textColor = GalleryPalette.inkSecondary
 
         leaseValueLabel.font = GalleryTypography.displayMetric
         leaseValueLabel.adjustsFontForContentSizeCategory = true
         leaseValueLabel.textColor = GalleryPalette.inkPrimary
+
+        leaseInfinityGlyph.strokeColor = GalleryPalette.jadeText
+        leaseInfinityGlyph.lineWidth = 2.6
+        leaseInfinityGlyph.isHidden = true
+        leaseInfinityGlyph.isAccessibilityElement = true
+        leaseInfinityGlyph.accessibilityLabel = "无限时长"
+        leaseInfinityGlyph.translatesAutoresizingMaskIntoConstraints = false
+        leaseInfinityGlyph.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        leaseInfinityGlyph.heightAnchor.constraint(equalToConstant: 18).isActive = true
 
         leaseMinutesBadge.font = GalleryTypography.tabularCaption
         leaseMinutesBadge.adjustsFontForContentSizeCategory = true
         leaseMinutesBadge.textColor = GalleryPalette.jadeText
         leaseMinutesBadge.text = "合盖保持运行"
 
-        let leftStack = UIStackView(arrangedSubviews: [caption, leaseMinutesBadge])
+        let leftStack = UIStackView(arrangedSubviews: [leaseCaptionLabel, leaseMinutesBadge])
         leftStack.axis = .vertical
         leftStack.spacing = GalleryMetrics.Spacing.s1
 
-        let header = UIStackView(arrangedSubviews: [leftStack, UIView(), leaseValueLabel])
+        let metricStack = UIStackView(arrangedSubviews: [leaseValueLabel, leaseInfinityGlyph])
+        metricStack.axis = .horizontal
+        metricStack.alignment = .center
+        metricStack.heightAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
+
+        let header = UIStackView(arrangedSubviews: [leftStack, UIView(), metricStack])
         header.axis = .horizontal
         header.alignment = .center
 
@@ -820,15 +843,15 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         vbox.axis = .vertical
         vbox.spacing = GalleryMetrics.Spacing.s4
         vbox.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(vbox)
+        leaseCard.addSubview(vbox)
 
         NSLayoutConstraint.activate([
-            vbox.topAnchor.constraint(equalTo: card.topAnchor, constant: GalleryMetrics.Spacing.s5),
-            vbox.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: GalleryMetrics.Spacing.s5),
-            vbox.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -GalleryMetrics.Spacing.s5),
-            vbox.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -GalleryMetrics.Spacing.s5),
+            vbox.topAnchor.constraint(equalTo: leaseCard.topAnchor, constant: GalleryMetrics.Spacing.s5),
+            vbox.leadingAnchor.constraint(equalTo: leaseCard.leadingAnchor, constant: GalleryMetrics.Spacing.s5),
+            vbox.trailingAnchor.constraint(equalTo: leaseCard.trailingAnchor, constant: -GalleryMetrics.Spacing.s5),
+            vbox.bottomAnchor.constraint(equalTo: leaseCard.bottomAnchor, constant: -GalleryMetrics.Spacing.s5),
         ])
-        return card
+        return leaseCard
     }
 
     private func makeProtectionSection() -> UIView {
@@ -849,10 +872,17 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         refreshControl.addTarget(self, action: #selector(handlePullToRefresh), for: .valueChanged)
 
         leaseSlider.onValueChanged = { [weak self] minutes in
-            self?.updateLeaseDisplay(minutes: minutes)
+            self?.updateLeaseDisplay(minutes: minutes, isInfinite: false, isPushingGate: false)
         }
         leaseSlider.onValueCommitted = { [weak self] minutes in
             self?.commitLeaseMinutes(minutes)
+        }
+        leaseSlider.onInfinitePreviewChanged = { [weak self] isInf, isPushing in
+            guard let self else { return }
+            self.updateLeaseDisplay(minutes: self.leaseSlider.minutes, isInfinite: isInf, isPushingGate: isPushing)
+        }
+        leaseSlider.onInfiniteCommitted = { [weak self] enabled in
+            self?.commitInfiniteProtection(enabled)
         }
 
         protectionSegment.onSelectionChanged = { [weak self] index in
@@ -919,23 +949,50 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
         }
     }
 
-    private func updateLeaseDisplay(minutes: Int) {
+    private func updateLeaseDisplay(minutes: Int, isInfinite: Bool = false, isPushingGate: Bool = false) {
         let clampedNonNegative = max(0, minutes)
         let hours = clampedNonNegative / 60
         let mins = clampedNonNegative % 60
         let active = client.directory.activeDevice
         let activeForm = active?.formFactor ?? .macBookPro
-        let guardWord = (activeForm == .macStudio || activeForm == .macMini) ? "熄屏保持运行" : "合盖保持运行"
+        let isDesktop = (activeForm == .macStudio || activeForm == .macMini)
+        let guardWord = isDesktop ? "熄屏保持运行" : "合盖保持运行"
+        let infiniteWord = isDesktop ? "无限防休眠" : "无限防合盖"
+
+        if isInfinite {
+            leaseCard.isEmphasized = true
+            if leaseCaptionLabel.text != infiniteWord {
+                leaseCaptionLabel.text = infiniteWord
+            }
+            leaseCaptionLabel.textColor = GalleryPalette.inkPrimary
+            leaseValueLabel.isHidden = true
+            leaseInfinityGlyph.isHidden = false
+            let badgeText = "持续保持唤醒 · 无时长限制"
+            if leaseMinutesBadge.text != badgeText {
+                leaseMinutesBadge.text = badgeText
+            }
+            leaseMinutesBadge.textColor = GalleryPalette.jadeText
+            return
+        }
+
+        leaseCard.isEmphasized = false
+        if leaseCaptionLabel.text != "唤醒时长" {
+            leaseCaptionLabel.text = "唤醒时长"
+        }
+        leaseCaptionLabel.textColor = GalleryPalette.inkSecondary
+        leaseValueLabel.isHidden = false
+        leaseInfinityGlyph.isHidden = true
+
         let valueText: String
         let badgeText: String
         let badgeColor: UIColor
-        if clampedNonNegative == 0, active?.lidCloseGuardEnabled == true {
-            valueText = "--:--"
-            badgeText = "已开启\(guardWord) · 未定时"
+        if isPushingGate {
+            valueText = String(format: "%02d:%02d", hours, mins)
+            badgeText = "继续向右拉过刻度门，进入 ∞ \(infiniteWord) →"
             badgeColor = GalleryPalette.jadeText
         } else if clampedNonNegative == 0 {
             valueText = String(format: "%02d:%02d", hours, mins)
-            badgeText = "未定时 · 拖动滑块开启\(guardWord)"
+            badgeText = "未定时 · 拖动滑块定时或点 ∞ 开启\(guardWord)"
             badgeColor = GalleryPalette.inkSecondary
         } else if active?.lidCloseGuardEnabled == true {
             let extraHint = clampedNonNegative > 240 ? "（超 4h）" : ""
@@ -1052,13 +1109,21 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 applyRouteBadgeIfNeeded(title: "● 离线", style: .offline)
             }
 
-            // 只有滑块限制在 30 分钟到 4 小时，倒计时始终显示电脑实际剩余时长。
+            // 只有定时区限制在 30 分钟到 4 小时；无限持续保护直接点亮右侧 `∞` 舱。
             if !leaseSlider.isAdjusting {
-                let clampedSliderMinutes = min(max(active.leaseMinutes, leaseSlider.minimumMinutes), leaseSlider.maximumMinutes)
-                if leaseSlider.minutes != clampedSliderMinutes {
-                    leaseSlider.setMinutes(active.leaseMinutes, animated: false)
+                let isContinuous = active.continuousProtection || (active.leaseMinutes == 0 && active.lidCloseGuardEnabled)
+                if leaseSlider.isInfinite != isContinuous {
+                    leaseSlider.setInfinite(isContinuous, animated: hasAppliedInitialSnapshot)
                 }
-                updateLeaseDisplay(minutes: active.leaseMinutes)
+                if !isContinuous {
+                    let clampedSliderMinutes = min(max(active.leaseMinutes, leaseSlider.minimumMinutes), leaseSlider.maximumMinutes)
+                    if active.leaseMinutes > 0, leaseSlider.minutes != clampedSliderMinutes {
+                        leaseSlider.setMinutes(active.leaseMinutes, animated: false)
+                    } else if active.leaseMinutes == 0, leaseSlider.minutes != leaseSlider.minimumMinutes {
+                        leaseSlider.setMinutes(leaseSlider.minimumMinutes, animated: false)
+                    }
+                }
+                updateLeaseDisplay(minutes: active.leaseMinutes, isInfinite: isContinuous, isPushingGate: false)
             }
             // 手动展开的锁屏确认条只在确认成功、切换模式或换设备时收起。
             let effectiveMode: ProtectionVisualMode = showingLockConfirmation ? .systemLock : active.protectionMode
@@ -1085,6 +1150,14 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
                 heroSubtitlePill.text = "轻点此处或右上角 + 扫码连接"
             }
             applyRouteBadgeIfNeeded(title: "未连接", style: .disconnected)
+            leaseCard.isEmphasized = false
+            if leaseCaptionLabel.text != "唤醒时长" {
+                leaseCaptionLabel.text = "唤醒时长"
+            }
+            leaseCaptionLabel.textColor = GalleryPalette.inkSecondary
+            leaseSlider.setInfinite(false, animated: false)
+            leaseValueLabel.isHidden = false
+            leaseInfinityGlyph.isHidden = true
             if leaseValueLabel.text != "--:--" {
                 leaseValueLabel.text = "--:--"
             }
@@ -1238,7 +1311,52 @@ public final class WorkbenchViewController: UIViewController, UIAdaptivePresenta
     }
 
     private func commitLeaseMinutes(_ minutes: Int) {
-        dispatchCommand("work_session_start", params: ["lease_minutes": String(minutes)], domain: "lease")
+        guard let device = client.directory.activeDevice else { return }
+        let prevMinutes = device.leaseMinutes
+        let prevContinuous = device.continuousProtection
+        let prevLidGuard = device.lidCloseGuardEnabled
+        client.directory.update(deviceId: device.deviceId) {
+            $0.continuousProtection = false
+            $0.leaseMinutes = minutes
+        }
+        reloadFromDirectory()
+        dispatchCommand(
+            "work_session_start",
+            params: ["lease_minutes": String(minutes)],
+            domain: "lease",
+            rollback: { [weak self] in
+                self?.client.directory.update(deviceId: device.deviceId) {
+                    $0.leaseMinutes = prevMinutes
+                    $0.continuousProtection = prevContinuous
+                    $0.lidCloseGuardEnabled = prevLidGuard
+                }
+            }
+        )
+    }
+
+    private func commitInfiniteProtection(_ enabled: Bool) {
+        guard let device = client.directory.activeDevice else { return }
+        let prevMinutes = device.leaseMinutes
+        let prevContinuous = device.continuousProtection
+        let prevLidGuard = device.lidCloseGuardEnabled
+        client.directory.update(deviceId: device.deviceId) {
+            $0.continuousProtection = enabled
+            $0.leaseMinutes = 0
+            $0.lidCloseGuardEnabled = enabled
+        }
+        reloadFromDirectory()
+        dispatchCommand(
+            enabled ? "work_session_start" : "work_session_stop",
+            params: enabled ? ["continuous": "true"] : ["disable_privacy_shield": "false"],
+            domain: "lease",
+            rollback: { [weak self] in
+                self?.client.directory.update(deviceId: device.deviceId) {
+                    $0.leaseMinutes = prevMinutes
+                    $0.continuousProtection = prevContinuous
+                    $0.lidCloseGuardEnabled = prevLidGuard
+                }
+            }
+        )
     }
 
     private func handleProtectionModeSelection(_ index: Int) {
@@ -1734,10 +1852,16 @@ private final class FleetDeviceCell: UICollectionViewCell {
             metaText = "离席告警中"
             metaColor = GalleryPalette.crimson
         } else if viewModel.isOnline {
-            metaText = viewModel.sentryArmed
-                ? "\(viewModel.activeRoute.label) · 守护中"
-                : "\(viewModel.activeRoute.label) · \(viewModel.protectionMode.label)"
-            metaColor = GalleryPalette.inkSecondary
+            if viewModel.sentryArmed {
+                metaText = "\(viewModel.activeRoute.label) · 守护中"
+            } else if viewModel.isContinuous && viewModel.protectionMode == .awake {
+                metaText = "\(viewModel.activeRoute.label) · ∞ 常亮"
+            } else {
+                metaText = "\(viewModel.activeRoute.label) · \(viewModel.protectionMode.label)"
+            }
+            metaColor = viewModel.isContinuous && viewModel.protectionMode == .awake
+                ? GalleryPalette.jadeText
+                : GalleryPalette.inkSecondary
         } else {
             metaText = "电脑离线"
             metaColor = GalleryPalette.amber

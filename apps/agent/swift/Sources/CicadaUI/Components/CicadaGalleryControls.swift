@@ -94,6 +94,27 @@ public enum CicadaPalette {
         )
     }
 
+    /// 无限防合盖模式下的深玉青极光渐变（右端保持高对比度，确保纯白 `∞` 矢量图标清晰通透）。
+    public static func jadeInfiniteGradient(isDark: Bool) -> LinearGradient {
+        LinearGradient(
+            colors: isDark
+                ? [
+                    Color(red: 0.035, green: 0.408, blue: 0.290), // #09684A
+                    Color(red: 0.071, green: 0.584, blue: 0.420), // #12956B
+                    Color(red: 0.141, green: 0.722, blue: 0.537), // #24B889
+                    Color(red: 0.063, green: 0.549, blue: 0.482), // #108C7B
+                ]
+                : [
+                    Color(red: 0.031, green: 0.380, blue: 0.267), // #086144
+                    Color(red: 0.055, green: 0.529, blue: 0.376), // #0E8760
+                    Color(red: 0.122, green: 0.678, blue: 0.494), // #1FAD7E
+                    Color(red: 0.051, green: 0.522, blue: 0.451), // #0D8573
+                ],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+
     public static func jadeButtonGradient(isDark: Bool) -> LinearGradient {
         LinearGradient(
             colors: isDark
@@ -235,6 +256,14 @@ public enum CicadaHaptics {
 
     public static func confirm() {
         NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+    }
+
+    /// 突破 4h 门线进入 `∞` 无限模式的重量级双拍落锁触感（明显重于普通定时确认）。
+    public static func infiniteEngage() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.055) {
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        }
     }
 }
 
@@ -948,55 +977,232 @@ public struct CicadaFluidToggle: View {
     }
 }
 
-// MARK: - 3. 一体成型液态玻璃胶囊时间滑块（Monolithic Forest Jade Liquid Capsule Slider）
+// MARK: - 3. 一体成型双区液态玻璃胶囊时间滑块（30m–4h 定时区 + 阻尼越界门 + ∞ 无限舱）
 
-/// 吸收参考 GIF 精髓的一体成型液态玻璃时间滑块：
-/// - 取消传统凸起圆钮；整条是一枚车削瓷白/黑曜石光学玻璃胶囊
-/// - 左侧向右侧充盈的「蝉翼翡翠青」高光流液柱（系统锁屏态自动转为警示红），前沿带微光弯月面与竖向触控拨杆 `|`
-/// - 左侧内置表盘图标，指针随拖动时长实时平滑旋转
-/// - 槽内隐约分布阶段刻度微点（`• • • •`），右侧终点标注 `4h` 在流液经过时像素级平滑反色为纯白
+/// 精密闭合双纽线（Lemniscate）矢量 `∞` 路径，光学比例 `28×14`，与左侧旋转表盘保持一致笔触重量。
+public struct CicadaInfinityShape: Shape {
+    public init() {}
+
+    public func path(in rect: CGRect) -> Path {
+        let scale = min(rect.width / 28.0, rect.height / 14.0)
+        let ox = rect.midX - 14.0 * scale
+        let oy = rect.midY - 7.0 * scale
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * scale, y: oy + y * scale)
+        }
+
+        var path = Path()
+        path.move(to: pt(8.2, 3.2))
+        path.addCurve(to: pt(3.0, 7.0), control1: pt(5.0, 3.2), control2: pt(3.0, 5.0))
+        path.addCurve(to: pt(8.2, 10.8), control1: pt(3.0, 9.0), control2: pt(5.0, 10.8))
+        path.addCurve(to: pt(14.0, 7.0), control1: pt(11.4, 10.8), control2: pt(13.0, 7.8))
+        path.addCurve(to: pt(19.8, 3.2), control1: pt(15.0, 6.2), control2: pt(16.6, 3.2))
+        path.addCurve(to: pt(25.0, 7.0), control1: pt(23.0, 3.2), control2: pt(25.0, 5.0))
+        path.addCurve(to: pt(19.8, 10.8), control1: pt(25.0, 9.0), control2: pt(23.0, 10.8))
+        path.addCurve(to: pt(14.0, 7.0), control1: pt(16.6, 10.8), control2: pt(15.0, 7.8))
+        path.addCurve(to: pt(8.2, 3.2), control1: pt(13.0, 6.2), control2: pt(11.4, 3.2))
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct AnimatedInfinityGlint: View, Animatable {
+    var dashPhase: CGFloat
+    let lineWidth: CGFloat
+
+    var animatableData: CGFloat {
+        get { dashPhase }
+        set { dashPhase = newValue }
+    }
+
+    var body: some View {
+        CicadaInfinityShape()
+            .stroke(
+                Color.white,
+                style: StrokeStyle(
+                    lineWidth: lineWidth + 0.3,
+                    lineCap: .round,
+                    lineJoin: .round,
+                    dash: [14, 58],
+                    dashPhase: dashPhase
+                )
+            )
+            .shadow(color: Color.white.opacity(0.85), radius: 3)
+    }
+}
+
+/// 定制矢量无穷大 `∞` 图标：支持静态高对比显示与无限激活态下的极轻盈巡游微光（后台与减弱动态效果下自动停止，零空闲开销）。
+public struct CicadaInfinityGlyph: View {
+    public var color: Color
+    public var lineWidth: CGFloat
+    public var isAnimated: Bool
+    public var glowColor: Color?
+
+    @State private var dashPhase: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    public init(
+        color: Color,
+        lineWidth: CGFloat = 2.0,
+        isAnimated: Bool = false,
+        glowColor: Color? = nil
+    ) {
+        self.color = color
+        self.lineWidth = lineWidth
+        self.isAnimated = isAnimated
+        self.glowColor = glowColor
+    }
+
+    private var shouldAnimate: Bool {
+        isAnimated && !reduceMotion && scenePhase == .active
+    }
+
+    public var body: some View {
+        ZStack {
+            CicadaInfinityShape()
+                .stroke(
+                    color,
+                    style: StrokeStyle(
+                        lineWidth: lineWidth,
+                        lineCap: .round,
+                        lineJoin: .round
+                    )
+                )
+                .shadow(color: (glowColor ?? .clear).opacity(glowColor == nil ? 0 : 0.45), radius: 4)
+
+            if shouldAnimate {
+                AnimatedInfinityGlint(dashPhase: dashPhase, lineWidth: lineWidth)
+                    .opacity(0.92)
+            }
+        }
+        .onAppear { syncAnimation() }
+        .onDisappear { dashPhase = 0 }
+        .onChange(of: shouldAnimate) { _ in syncAnimation() }
+    }
+
+    private func syncAnimation() {
+        dashPhase = 0
+        guard shouldAnimate else { return }
+        withAnimation(.linear(duration: 2.8).repeatForever(autoreverses: false)) {
+            dashPhase = -72
+        }
+    }
+}
+
+private struct InfiniteAuroraSweepView: View {
+    let width: CGFloat
+    let active: Bool
+
+    @State private var sweepProgress: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var shouldAnimate: Bool {
+        active && !reduceMotion && scenePhase == .active && width > 40
+    }
+
+    var body: some View {
+        Group {
+            if shouldAnimate {
+                LinearGradient(
+                    colors: [
+                        .clear,
+                        Color.white.opacity(0.20),
+                        Color(red: 0.369, green: 0.918, blue: 0.831).opacity(0.24),
+                        .clear,
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .frame(width: max(96, width * 0.38))
+                .offset(x: -width * 0.65 + sweepProgress * (width * 1.9))
+            }
+        }
+        .onAppear { syncAnimation() }
+        .onDisappear { sweepProgress = 0 }
+        .onChange(of: shouldAnimate) { _ in syncAnimation() }
+    }
+
+    private func syncAnimation() {
+        sweepProgress = 0
+        guard shouldAnimate else { return }
+        withAnimation(.easeInOut(duration: 4.2).repeatForever(autoreverses: false)) {
+            sweepProgress = 1
+        }
+    }
+}
+
+/// 一体成型双区液态玻璃时间滑块（方案 A）：
+/// - 左侧 ~82% 为 `30m–4h` 定时区：旋转表盘、3 颗微刻度点、`4h` 微蚀刻分隔门与像素级反色标签（避开前沿白拨杆 `|`）
+/// - 右侧 ~18% 为 `∞` 无限舱：矢量双纽线 `∞` 图标；拖至 `4h` 产生阻尼停顿，继续右拉越过刻度门即满格贯通进入无限防合盖
+/// - 直接轻点右侧 `∞` 舱可一键开启无限防合盖；在无限状态下再次轻点 `∞` 舱可直接关闭防合盖恢复系统休眠
 public struct CicadaLiquidCapsuleSlider: View {
     @Binding public var fraction: Double
+    @Binding public var isInfinite: Bool
     public var isDark: Bool
     public var isDangerMode: Bool
     public var rightLabel: String
     public var height: CGFloat
     public var onEditingChanged: ((Bool) -> Void)?
+    public var onInfiniteGatePushChanged: ((Bool) -> Void)?
     public var onCommit: ((Double) -> Void)?
+    public var onToggleInfinite: ((Bool) -> Void)?
 
     @State private var isDragging = false
     @State private var isHovered = false
     @State private var lastTickStep: Int = -1
+    @State private var didMoveDuringGesture = false
+    @State private var dragStartedInInfinite = false
+    @State private var gatePushProgress: CGFloat = 0
+    @State private var didHitGateDetent = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         fraction: Binding<Double>,
+        isInfinite: Binding<Bool> = .constant(false),
         isDark: Bool,
         isDangerMode: Bool = false,
         rightLabel: String = "4h",
         height: CGFloat = 46,
         onEditingChanged: ((Bool) -> Void)? = nil,
-        onCommit: ((Double) -> Void)? = nil
+        onInfiniteGatePushChanged: ((Bool) -> Void)? = nil,
+        onCommit: ((Double) -> Void)? = nil,
+        onToggleInfinite: ((Bool) -> Void)? = nil
     ) {
         self._fraction = fraction
+        self._isInfinite = isInfinite
         self.isDark = isDark
         self.isDangerMode = isDangerMode
         self.rightLabel = rightLabel
         self.height = height
         self.onEditingChanged = onEditingChanged
+        self.onInfiniteGatePushChanged = onInfiniteGatePushChanged
         self.onCommit = onCommit
+        self.onToggleInfinite = onToggleInfinite
     }
 
     public var body: some View {
         GeometryReader { geo in
             let w = max(1, geo.size.width)
             let h = geo.size.height
+            let chamberW = min(60, max(48, w * 0.185))
+            let gateX = max(h + 24, w - chamberW)
             let minFillW = h + 8
+            let maxTimedFillW = max(minFillW, gateX - 4)
+            let fullInfiniteFillW = max(minFillW, w - 4)
             let clamped = min(max(fraction, 0), 1)
-            let fillW = minFillW + (w - minFillW) * clamped
-            let fillGradient = isDangerMode
-                ? CicadaPalette.crimsonGradient
-                : CicadaPalette.jadeGradient(isDark: isDark)
+            let rubberOvershoot = isInfinite ? 0 : min(16, gatePushProgress * 16)
+            let fillW: CGFloat = isInfinite
+                ? fullInfiniteFillW
+                : minFillW + (maxTimedFillW - minFillW) * clamped + rubberOvershoot
+            let fillGradient: LinearGradient = {
+                if isDangerMode { return CicadaPalette.crimsonGradient }
+                return isInfinite
+                    ? CicadaPalette.jadeInfiniteGradient(isDark: isDark)
+                    : CicadaPalette.jadeGradient(isDark: isDark)
+            }()
+            let showInfiniteLit = isInfinite && !isDangerMode
 
             ZStack(alignment: .leading) {
                 // 1. 外壳一体光学玻璃舱体（内凹陶瓷底槽 + 微妙顶部内影）
@@ -1018,25 +1224,40 @@ public struct CicadaLiquidCapsuleSlider: View {
                             .mask(Capsule())
                     )
 
-                // 2. 轨道内部四个极简阶段微点（1h / 2h / 3h / 3.5h）
+                // 2. 定时区内部 3 颗极简阶段微点（1h / 2h / 3h）
                 HStack(spacing: 0) {
-                    ForEach(0 ..< 4, id: \.self) { idx in
+                    ForEach(0 ..< 3, id: \.self) { idx in
                         Spacer()
                         Circle()
                             .fill(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.14))
                             .frame(width: 4, height: 4)
-                        if idx == 3 { Spacer() }
+                        if idx == 2 { Spacer() }
                     }
                 }
-                .padding(.horizontal, 48)
+                .padding(.leading, 48)
+                .padding(.trailing, chamberW + 46)
                 .allowsHitTesting(false)
 
-                // 3. 内部充盈的液态翡翠青（或警示红）流液柱 + 弯月面反光 + 竖向拨杆 `|`
+                // 3. 4h / ∞ 微蚀刻分隔门线（未越界时清晰划定 4h 终点，贯通无限时柔和退隐）
+                Capsule()
+                    .fill(
+                        isInfinite
+                            ? Color.white.opacity(0.24)
+                            : (isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.13))
+                    )
+                    .frame(width: 1.5, height: max(12, h - 20))
+                    .offset(x: gateX - 0.75)
+                    .allowsHitTesting(false)
+
+                // 4. 内部充盈的液态翡翠青（无限态深玉青极光 / 锁屏态警示红）流液柱 + 前沿拨杆 `|`
                 ZStack(alignment: .trailing) {
                     Capsule()
                         .fill(fillGradient)
                         .overlay(
-                            // 液面顶部丝滑弧形光泽
+                            InfiniteAuroraSweepView(width: fillW, active: showInfiniteLit)
+                                .clipShape(Capsule())
+                        )
+                        .overlay(
                             Capsule()
                                 .fill(
                                     LinearGradient(
@@ -1052,35 +1273,49 @@ public struct CicadaLiquidCapsuleSlider: View {
                                 .strokeBorder(.white.opacity(0.28), lineWidth: 1)
                         )
 
-                    // 前沿微光弯月面 + 竖向触控拨杆 `|`
+                    // 前沿竖向触控拨杆 `|`（定时态清晰可见，进入无限态立即收纳避免遮挡 `∞` 图标）
                     HStack(spacing: 0) {
                         Spacer()
                         Capsule()
-                            .fill(.white.opacity(isDragging ? 0.96 : 0.80))
+                            .fill(.white.opacity(isDragging ? 0.96 : 0.84))
                             .frame(width: 3, height: isDragging ? h * 0.44 : h * 0.36)
                             .shadow(color: .white.opacity(0.65), radius: 4)
-                            .padding(.trailing, 11)
+                            .padding(.trailing, 10)
+                            .opacity(isInfinite ? 0 : 1)
+                            .scaleEffect(y: isInfinite ? 0.55 : 1.0)
                     }
                 }
                 .frame(width: fillW, height: h - 4)
                 .padding(.horizontal, 2)
                 .shadow(
                     color: (isDangerMode ? CicadaPalette.crimsonMid : CicadaPalette.jadeMid)
-                        .opacity(isDragging ? 0.42 : 0.24),
-                    radius: isDragging ? 14 : 9,
+                        .opacity(isDragging ? 0.44 : (isInfinite ? 0.36 : 0.24)),
+                    radius: isDragging ? 14 : (isInfinite ? 14 : 9),
                     y: 3
                 )
+                .animation(
+                    isDragging ? nil : (reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.78)),
+                    value: fillW
+                )
 
-                // 4. 左侧动态旋转表盘图标
-                RotatingClockGlyph(progress: clamped)
-                    .frame(width: 18, height: 18)
-                    .padding(.leading, 15)
-                    .allowsHitTesting(false)
-
-                // 5. 右侧 4h 标签：像素级按液面边界双层裁切反色
+                // 5. 左侧图标：定时态为动态旋转表盘，无限态平滑交叉淡化为恒亮光环点
                 ZStack {
-                    rightEndLabel(color: CicadaPalette.inkSecondary(isDark: isDark))
-                    rightEndLabel(color: .white)
+                    RotatingClockGlyph(progress: isInfinite ? 1.0 : clamped)
+                        .opacity(isInfinite ? 0 : 1)
+                        .scaleEffect(isInfinite ? 0.75 : 1.0)
+                    SteadyInfiniteCoreGlyph()
+                        .opacity(isInfinite ? 1 : 0)
+                        .scaleEffect(isInfinite ? 1.0 : 0.75)
+                }
+                .frame(width: 18, height: 18)
+                .padding(.leading, 15)
+                .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.28, dampingFraction: 0.82), value: isInfinite)
+                .allowsHitTesting(false)
+
+                // 6. 定时终点 `4h` 标签：位于分隔门线与白拨杆 `|` 左侧，杜绝重叠，无限态自动退隐降权
+                ZStack {
+                    timedEndLabel(color: CicadaPalette.inkSecondary(isDark: isDark), trailing: chamberW + 22)
+                    timedEndLabel(color: .white, trailing: chamberW + 22)
                         .mask(
                             HStack(spacing: 0) {
                                 Rectangle().frame(width: fillW + 2)
@@ -1088,9 +1323,31 @@ public struct CicadaLiquidCapsuleSlider: View {
                             }
                         )
                 }
+                .opacity(isInfinite ? 0.26 : 1.0)
+                .animation(.easeOut(duration: 0.20), value: isInfinite)
                 .allowsHitTesting(false)
 
-                // 6. 外壳顶部玻璃折射高光与精致边线
+                // 7. 右侧独立 `∞` 无限舱矢量图标
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    CicadaInfinityGlyph(
+                        color: isInfinite
+                            ? .white
+                            : (gatePushProgress > 0.15
+                                ? CicadaPalette.jadeAccent(isDark: isDark)
+                                : CicadaPalette.inkSecondary(isDark: isDark)),
+                        lineWidth: 2.0,
+                        isAnimated: showInfiniteLit,
+                        glowColor: showInfiniteLit ? .white : nil
+                    )
+                    .frame(width: 24, height: 12)
+                    .scaleEffect(isInfinite ? 1.04 : (gatePushProgress > 0.15 ? 1.0 + gatePushProgress * 0.08 : 1.0))
+                    .frame(width: chamberW, height: h)
+                    .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.28, dampingFraction: 0.70), value: isInfinite)
+                }
+                .allowsHitTesting(false)
+
+                // 8. 外壳顶部玻璃折射高光与精致边线
                 Capsule()
                     .strokeBorder(
                         LinearGradient(
@@ -1111,62 +1368,208 @@ public struct CicadaLiquidCapsuleSlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        if !isDragging {
-                            isDragging = true
-                            onEditingChanged?(true)
+                        if !isDragging && !didMoveDuringGesture {
+                            dragStartedInInfinite = isInfinite
+                            didHitGateDetent = false
                         }
-                        let usable = max(1, w - minFillW)
-                        let raw = (value.location.x - minFillW * 0.5) / usable
-                        let clampedFrac = min(max(raw, 0), 1)
-                        let step = Int((clampedFrac * 14.0).rounded())
-                        let snapped = Double(step) / 14.0
-                        if step != lastTickStep {
-                            lastTickStep = step
-                            CicadaHaptics.tick()
-                        }
-                        if fraction != snapped {
-                            fraction = snapped
+                        if abs(value.translation.width) > 4 {
+                            didMoveDuringGesture = true
+                            if !isDragging {
+                                isDragging = true
+                                onEditingChanged?(true)
+                            }
+                            let x = value.location.x
+                            if x > gateX {
+                                let overshoot = (x - gateX) / max(1, chamberW)
+                                if overshoot >= 0.44 || (isInfinite && overshoot >= 0.12) {
+                                    if !isInfinite {
+                                        isInfinite = true
+                                        CicadaHaptics.infiniteEngage()
+                                    }
+                                    if gatePushProgress != 0 {
+                                        gatePushProgress = 0
+                                        onInfiniteGatePushChanged?(false)
+                                    }
+                                    didHitGateDetent = false
+                                } else {
+                                    if isInfinite {
+                                        isInfinite = false
+                                        CicadaHaptics.tick()
+                                    }
+                                    if fraction != 1.0 {
+                                        fraction = 1.0
+                                        lastTickStep = 14
+                                    }
+                                    if !didHitGateDetent {
+                                        didHitGateDetent = true
+                                        CicadaHaptics.tick()
+                                    }
+                                    let push = min(1, max(0, overshoot / 0.44))
+                                    let wasPushing = gatePushProgress > 0.08
+                                    let nowPushing = push > 0.08
+                                    gatePushProgress = push
+                                    if wasPushing != nowPushing {
+                                        onInfiniteGatePushChanged?(nowPushing)
+                                    }
+                                }
+                            } else {
+                                if isInfinite {
+                                    isInfinite = false
+                                    CicadaHaptics.tick()
+                                }
+                                if gatePushProgress != 0 {
+                                    gatePushProgress = 0
+                                    onInfiniteGatePushChanged?(false)
+                                }
+                                didHitGateDetent = false
+                                let grabberMinX = 2 + minFillW - 11.5
+                                let usable = max(1, maxTimedFillW - minFillW)
+                                let raw = (x - grabberMinX) / usable
+                                let clampedFrac = min(max(raw, 0), 1)
+                                let step = Int((clampedFrac * 14.0).rounded())
+                                let snapped = Double(step) / 14.0
+                                if step != lastTickStep {
+                                    lastTickStep = step
+                                    CicadaHaptics.tick()
+                                }
+                                if fraction != snapped {
+                                    fraction = snapped
+                                }
+                            }
                         }
                     }
-                    .onEnded { _ in
-                        isDragging = false
-                        onEditingChanged?(false)
-                        CicadaHaptics.confirm()
-                        onCommit?(fraction)
+                    .onEnded { value in
+                        let wasDrag = didMoveDuringGesture
+                        let startedInf = dragStartedInInfinite
+                        let finalInfinite = isInfinite
+                        let finalFraction = fraction
+                        didMoveDuringGesture = false
+                        didHitGateDetent = false
+                        if gatePushProgress != 0 {
+                            gatePushProgress = 0
+                            onInfiniteGatePushChanged?(false)
+                        }
+                        if isDragging {
+                            isDragging = false
+                            onEditingChanged?(false)
+                        }
+
+                        if !wasDrag {
+                            // 轻点交互：点右侧 `∞` 舱一键开启/关闭无限模式；点左侧定时区直达目标时长
+                            if value.location.x >= gateX {
+                                let targetInfinite = !finalInfinite
+                                isInfinite = targetInfinite
+                                if targetInfinite {
+                                    CicadaHaptics.infiniteEngage()
+                                } else {
+                                    CicadaHaptics.confirm()
+                                }
+                                onToggleInfinite?(targetInfinite)
+                            } else {
+                                let grabberMinX = 2 + minFillW - 11.5
+                                let usable = max(1, maxTimedFillW - minFillW)
+                                let raw = (value.location.x - grabberMinX) / usable
+                                let clampedFrac = min(max(raw, 0), 1)
+                                let step = Int((clampedFrac * 14.0).rounded())
+                                let snapped = Double(step) / 14.0
+                                isInfinite = false
+                                fraction = snapped
+                                lastTickStep = step
+                                CicadaHaptics.confirm()
+                                onCommit?(snapped)
+                            }
+                            return
+                        }
+
+                        // 拖拽释放提交（使用结束前快照，避免 onEditingChanged(false) 提前清空拖拽态）
+                        if finalInfinite {
+                            if !startedInf {
+                                onToggleInfinite?(true)
+                            }
+                        } else {
+                            CicadaHaptics.confirm()
+                            onCommit?(finalFraction)
+                        }
                     }
             )
         }
         .frame(height: height)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("唤醒时长")
-        .accessibilityValue("\(Int((30.0 + min(max(fraction, 0), 1) * 210.0).rounded())) 分钟")
+        .accessibilityValue(isInfinite ? "无限时长" : "\(Int((30.0 + min(max(fraction, 0), 1) * 210.0).rounded())) 分钟")
         .accessibilityAdjustableAction { direction in
             let step = 1.0 / 14.0
-            let next: Double
             switch direction {
             case .increment:
-                next = min(1.0, fraction + step)
+                if isInfinite { return }
+                if fraction >= 1.0 - 0.001 {
+                    isInfinite = true
+                    CicadaHaptics.infiniteEngage()
+                    onToggleInfinite?(true)
+                    return
+                }
+                let next = min(1.0, fraction + step)
+                let snapped = Double(Int((next * 14.0).rounded())) / 14.0
+                guard snapped != fraction else { return }
+                fraction = snapped
+                CicadaHaptics.tick()
+                onCommit?(snapped)
             case .decrement:
-                next = max(0.0, fraction - step)
+                if isInfinite {
+                    isInfinite = false
+                    fraction = 1.0
+                    CicadaHaptics.tick()
+                    onCommit?(1.0)
+                    return
+                }
+                let next = max(0.0, fraction - step)
+                let snapped = Double(Int((next * 14.0).rounded())) / 14.0
+                guard snapped != fraction else { return }
+                fraction = snapped
+                CicadaHaptics.tick()
+                onCommit?(snapped)
             @unknown default:
                 return
             }
-            let snapped = Double(Int((next * 14.0).rounded())) / 14.0
-            guard snapped != fraction else { return }
-            fraction = snapped
-            CicadaHaptics.tick()
-            onCommit?(snapped)
         }
     }
 
-    private func rightEndLabel(color: Color) -> some View {
+    private func timedEndLabel(color: Color, trailing: CGFloat) -> some View {
         HStack {
             Spacer()
             Text(rightLabel)
                 .font(.system(size: 12, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(color)
-                .padding(.trailing, 16)
+                .padding(.trailing, trailing)
+        }
+    }
+}
+
+private struct SteadyInfiniteCoreGlyph: View {
+    var body: some View {
+        Canvas { context, size in
+            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+            let outerR = min(size.width, size.height) * 0.42
+            let outerRect = CGRect(
+                x: center.x - outerR,
+                y: center.y - outerR,
+                width: outerR * 2,
+                height: outerR * 2
+            )
+            context.stroke(
+                Path(ellipseIn: outerRect),
+                with: .color(Color.white.opacity(0.45)),
+                lineWidth: 1.4
+            )
+            let innerR = min(size.width, size.height) * 0.19
+            let innerRect = CGRect(
+                x: center.x - innerR,
+                y: center.y - innerR,
+                width: innerR * 2,
+                height: innerR * 2
+            )
+            context.fill(Path(ellipseIn: innerRect), with: .color(.white))
         }
     }
 }

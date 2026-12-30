@@ -349,6 +349,7 @@ public final class PairingManager: @unchecked Sendable {
                 protectionMode: existing?.protectionMode ?? .awake,
                 shieldTheme: existing?.shieldTheme ?? .sheerSilk,
                 leaseMinutes: existing?.leaseMinutes ?? 0,
+                continuousProtection: existing?.continuousProtection ?? false,
                 lidCloseGuardEnabled: existing?.lidCloseGuardEnabled ?? false,
                 sentryArmed: existing?.sentryArmed ?? false,
                 lastSeenAt: Date()
