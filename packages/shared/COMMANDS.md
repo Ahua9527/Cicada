@@ -38,7 +38,8 @@ same approval action. Separate CLI and automation grants retain their scopes.
   `/usr/bin/pmset displaysleepnow` so waking requires only one system unlock.
 - `work_session_start` with `continuous=true` replaces the timer with a manual
   hold. Otherwise `lease_minutes` starts a timer and replaces the manual hold.
-  Mac and iPhone sliders use 30–240 minutes. Automation accepts 15–480 minutes.
+  Mac and iPhone sliders use 30–240 minutes plus an infinity (`∞`) chamber for
+  continuous hold. Automation accepts 15–480 minutes.
 - Expiry uses the Mac's current auto-lock setting unless the command explicitly
   set `auto_lock`. Manual stop keeps the curtain unless `disable_privacy_shield=true`.
   Neither action stops independent monitoring.

@@ -914,4 +914,109 @@ final class CicadaClientCoreTests: XCTestCase {
         XCTAssertTrue(hydrated.sentryArmed)
         XCTAssertFalse(hydrated.sentryAlarming)
     }
+
+    func testContinuousProtectionSyncsAcrossStartTimedAndStopAndDecodesLegacyJSON() async throws {
+        // 1. 旧版持久化 JSON 缺少 continuousProtection 字段时应平滑向后兼容为 false
+        let legacyJSON = """
+        {
+          "deviceId": "\(deviceA)",
+          "displayName": "Legacy Mac",
+          "formFactor": "macbook_pro",
+          "publicKeyFingerprint": "\(fpA)",
+          "leaseMinutes": 0,
+          "lidCloseGuardEnabled": false
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(MacDeviceRecord.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(decodedLegacy.continuousProtection)
+
+        // 2. 完整闭环：开启无限 -> 切定时 -> 关闭（含守护仍在运行但 manual 已关闭场景）
+        let lanURL = try XCTUnwrap(URL(string: "http://192.168.1.48:18787"))
+        final class PhaseBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = "start_inf"
+            func get() -> String { lock.withLock { value } }
+            func set(_ next: String) { lock.withLock { value = next } }
+        }
+        let phaseBox = PhaseBox()
+
+        let http = StubHTTPPerformer { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/v1/local/health") {
+                let body = """
+                {"ok":true,"auth_required":true,"device_id":"\(self.deviceA)","public_key_fingerprint":"\(self.fpA)"}
+                """
+                return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            let phase = phaseBox.get()
+            let resp: String
+            switch phase {
+            case "start_inf":
+                resp = """
+                {"ok":true,"command":"work_session_start","message":"已持续开启防合盖","data":{"lid_guard_active":"true","continuous":"true","lease_remaining_sec":"0","sleep_hold_state":"active"}}
+                """
+            case "switch_timed":
+                resp = """
+                {"ok":true,"command":"work_session_start","message":"将保持唤醒 120 分钟","data":{"lid_guard_active":"true","continuous":"false","lease_remaining_sec":"7200","sleep_hold_state":"active"}}
+                """
+            default:
+                resp = """
+                {"ok":true,"command":"work_session_stop","message":"已结束唤醒保护","data":{"lid_guard_active":"true","continuous":"false","lease_remaining_sec":"0","no_sleep_state":"active"}}
+                """
+            }
+            return (Data(resp.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let directory = DeviceDirectory(initialDevices: [
+            MacDeviceRecord(
+                deviceId: deviceA,
+                displayName: "Huxley MacBook Pro",
+                formFactor: .macBookPro,
+                publicKeyFingerprint: fpA,
+                lanEndpoint: lanURL
+            ),
+        ])
+        let store = AuthorizationStore(keychain: InMemoryKeychainStore())
+        try store.save(
+            DeviceAuthorizationGrant(
+                grantId: "g-inf-sync",
+                deviceId: deviceA,
+                publicKeyFingerprint: fpA,
+                bearerToken: "cicada_tk_inf_sync",
+                scopes: ClientScope.allCases,
+                expiresAt: Date().addingTimeInterval(3600)
+            )
+        )
+        let selector = RouteSelector(prober: HTTPHealthRouteProber.makeProber(http: http, requireSignedHealth: false))
+        let client = CicadaControlClient(directory: directory, authorizationStore: store, routeSelector: selector, http: http)
+
+        // Step A: 开启无限防合盖
+        _ = try await client.execute(
+            ControlCommandRequest(deviceId: deviceA, command: "work_session_start", params: ["continuous": "true"])
+        ).get()
+        let afterInf = try XCTUnwrap(directory.device(for: deviceA))
+        XCTAssertTrue(afterInf.continuousProtection)
+        XCTAssertTrue(afterInf.lidCloseGuardEnabled)
+        XCTAssertEqual(afterInf.leaseMinutes, 0)
+
+        // Step B: 拖回 2 小时定时
+        phaseBox.set("switch_timed")
+        _ = try await client.execute(
+            ControlCommandRequest(deviceId: deviceA, command: "work_session_start", params: ["lease_minutes": "120"])
+        ).get()
+        let afterTimed = try XCTUnwrap(directory.device(for: deviceA))
+        XCTAssertFalse(afterTimed.continuousProtection)
+        XCTAssertTrue(afterTimed.lidCloseGuardEnabled)
+        XCTAssertEqual(afterTimed.leaseMinutes, 120)
+
+        // Step C: 关闭防合盖（即便 Sentry 仍持有电源锁，用户开关与无限状态均应回落为 false）
+        phaseBox.set("stop")
+        _ = try await client.execute(
+            ControlCommandRequest(deviceId: deviceA, command: "work_session_stop", params: ["disable_privacy_shield": "false"])
+        ).get()
+        let afterStop = try XCTUnwrap(directory.device(for: deviceA))
+        XCTAssertFalse(afterStop.continuousProtection)
+        XCTAssertFalse(afterStop.lidCloseGuardEnabled)
+        XCTAssertEqual(afterStop.leaseMinutes, 0)
+    }
 }

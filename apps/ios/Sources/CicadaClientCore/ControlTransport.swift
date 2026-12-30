@@ -437,12 +437,21 @@ public final class CicadaControlClient: @unchecked Sendable {
                         if let remSecRaw = data["lease_remaining_sec"], let remSec = Int(remSecRaw) {
                             record.leaseMinutes = remSec > 0 ? Int(ceil(Double(remSec) / 60.0)) : 0
                         }
+                        if let contRaw = data["continuous"] {
+                            record.continuousProtection = (contRaw == "true") && record.leaseMinutes == 0
+                        } else if record.leaseMinutes > 0 || command.command == "work_session_stop" {
+                            record.continuousProtection = false
+                        }
                         if record.formFactor == .macBookPro, data["sleep_hold_state"] == "unavailable" {
                             record.lidCloseGuardEnabled = false
+                            record.continuousProtection = false
                         } else if let lidRaw = data["lid_guard_active"] {
                             // 只有守护在保持唤醒时，用户的独立开关仍应显示为关。
                             record.lidCloseGuardEnabled = lidRaw == "true" &&
                                 (data["continuous"] != "false" || record.leaseMinutes > 0)
+                            if !record.lidCloseGuardEnabled {
+                                record.continuousProtection = false
+                            }
                         }
                     }
                     if (command.command == "status" || command.command == "sleep_displays"), let data = response.data {

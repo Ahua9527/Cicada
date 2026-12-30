@@ -102,6 +102,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
     public var protectionMode: ProtectionVisualMode
     public var shieldTheme: ShieldMaterialTheme
     public var leaseMinutes: Int
+    public var continuousProtection: Bool
     public var lidCloseGuardEnabled: Bool
     public var sentryArmed: Bool
     public var sentryAlarming: Bool
@@ -123,6 +124,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         protectionMode: ProtectionVisualMode = .awake,
         shieldTheme: ShieldMaterialTheme = .sheerSilk,
         leaseMinutes: Int = 0,
+        continuousProtection: Bool = false,
         lidCloseGuardEnabled: Bool = false,
         sentryArmed: Bool = false,
         sentryAlarming: Bool = false,
@@ -143,6 +145,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.protectionMode = protectionMode
         self.shieldTheme = shieldTheme
         self.leaseMinutes = leaseMinutes
+        self.continuousProtection = continuousProtection
         self.lidCloseGuardEnabled = lidCloseGuardEnabled
         self.sentryArmed = sentryArmed
         self.sentryAlarming = sentryAlarming
@@ -153,7 +156,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         case deviceId, displayName, formFactor, publicKeyFingerprint
         case lanEndpoint, vpnEndpoint, relayEndpoint, relayManagedByMac
         case isOnline, authorizationExpired, activeRoute, latencyMs
-        case protectionMode, shieldTheme, leaseMinutes
+        case protectionMode, shieldTheme, leaseMinutes, continuousProtection
         case lidCloseGuardEnabled, sentryArmed, sentryAlarming
         case lastSeenAt
     }
@@ -175,6 +178,7 @@ public struct MacDeviceRecord: Codable, Equatable, Identifiable, Sendable {
         self.protectionMode = try c.decodeIfPresent(ProtectionVisualMode.self, forKey: .protectionMode) ?? .awake
         self.shieldTheme = try c.decodeIfPresent(ShieldMaterialTheme.self, forKey: .shieldTheme) ?? .sheerSilk
         self.leaseMinutes = try c.decodeIfPresent(Int.self, forKey: .leaseMinutes) ?? 0
+        self.continuousProtection = try c.decodeIfPresent(Bool.self, forKey: .continuousProtection) ?? false
         self.lidCloseGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .lidCloseGuardEnabled) ?? false
         self.sentryArmed = try c.decodeIfPresent(Bool.self, forKey: .sentryArmed) ?? false
         self.sentryAlarming = try c.decodeIfPresent(Bool.self, forKey: .sentryAlarming) ?? false

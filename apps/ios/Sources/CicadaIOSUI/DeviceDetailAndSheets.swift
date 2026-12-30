@@ -356,18 +356,21 @@ public final class DeviceDetailViewController: UIViewController {
         statusSync.updatePolling(for: device) { [weak self] in self?.syncLiveStatusSilently() }
         let isDesktop = device.formFactor == .macStudio || device.formFactor == .macMini
         let timed = device.leaseMinutes > 0
+        let continuous = device.continuousProtection || (!timed && device.lidCloseGuardEnabled)
         let timedWakeOnly = timed && !device.lidCloseGuardEnabled
         lidGuardTitle.text = timedWakeOnly ? "定时唤醒" : (isDesktop ? "防休眠" : "防合盖")
         if timed {
             lidGuardSubtitle.text = timedWakeOnly && !isDesktop
                 ? "合盖仍会休眠，关闭可结束计时"
                 : "剩余 \(device.leaseMinutes) 分钟，关闭可结束计时"
+        } else if continuous {
+            lidGuardSubtitle.text = "无限时长运行中，关闭可恢复系统休眠"
         } else {
-            lidGuardSubtitle.text = "手动开启后持续生效，也可在首页定时"
+            lidGuardSubtitle.text = "开启后无限时长生效，也可在首页进度条滑选"
         }
         lidGuardSwitch.accessibilityLabel = lidGuardTitle.text
         lidGuardSwitch.accessibilityHint = lidGuardSubtitle.text
-        lidGuardSwitch.setOn(timed || device.lidCloseGuardEnabled, animated: false)
+        lidGuardSwitch.setOn(timed || continuous, animated: false)
         sentrySwitch.setOn(device.sentryArmed, animated: false)
         unlockAlarmButton.isHidden = !device.sentryAlarming
         if device.sentryAlarming {
@@ -421,10 +424,28 @@ public final class DeviceDetailViewController: UIViewController {
     }
 
     private func lidGuardChanged(on: Bool) {
+        let existing = client.directory.device(for: deviceId)
+        let prevMinutes = existing?.leaseMinutes ?? 0
+        let prevContinuous = existing?.continuousProtection ?? false
+        let prevLidGuard = existing?.lidCloseGuardEnabled ?? false
+        client.directory.update(deviceId: deviceId) {
+            $0.continuousProtection = on
+            $0.leaseMinutes = 0
+            $0.lidCloseGuardEnabled = on
+        }
+        syncState()
         triggerCommand(
             on ? "work_session_start" : "work_session_stop",
             params: on ? ["continuous": "true"] : ["disable_privacy_shield": "false"],
-            domain: "lid"
+            domain: "lid",
+            rollback: { [weak self] in
+                guard let self else { return }
+                self.client.directory.update(deviceId: self.deviceId) {
+                    $0.leaseMinutes = prevMinutes
+                    $0.continuousProtection = prevContinuous
+                    $0.lidCloseGuardEnabled = prevLidGuard
+                }
+            }
         )
     }
 

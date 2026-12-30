@@ -70,6 +70,8 @@ struct GalleryControlCenterView: View {
     @State private var sleepGuardRequest: Bool?
     @State private var isDraggingLeaseSlider = false
     @State private var dragLeaseFraction: Double?
+    @State private var dragLeaseInfinite: Bool?
+    @State private var isPushingInfiniteGate = false
     @State private var copiedPairCode = false
     @State private var copiedDaemonCmd = false
 
@@ -106,9 +108,19 @@ struct GalleryControlCenterView: View {
         return privacyShield.isEngaged ? .privacyShield : .awake
     }
 
+    private var displayedIsInfinite: Bool {
+        if let dragLeaseInfinite {
+            return dragLeaseInfinite
+        }
+        if let sleepGuardRequest {
+            return sleepGuardRequest
+        }
+        return localInstrument.isContinuousProtectionActive
+    }
+
     private var leaseSliderFractionBinding: Binding<Double> {
         Binding(
-            get: { dragLeaseFraction ?? localInstrument.leaseFraction },
+            get: { dragLeaseFraction ?? localInstrument.displayLeaseFraction },
             set: { next in
                 if isDraggingLeaseSlider {
                     if dragLeaseFraction != next {
@@ -116,6 +128,19 @@ struct GalleryControlCenterView: View {
                     }
                 } else if localInstrument.leaseFraction != next {
                     localInstrument.leaseFraction = next
+                }
+            }
+        )
+    }
+
+    private var leaseSliderInfiniteBinding: Binding<Bool> {
+        Binding(
+            get: { displayedIsInfinite },
+            set: { next in
+                if isDraggingLeaseSlider {
+                    if dragLeaseInfinite != next {
+                        dragLeaseInfinite = next
+                    }
                 }
             }
         )
@@ -428,40 +453,82 @@ struct GalleryControlCenterView: View {
                             }
                             Text(heroSubtitle(awayMode: awayMode))
                                 .font(CicadaTypography.body)
-                                .foregroundStyle(inkSecondary)
+                                .foregroundStyle(
+                                    isPushingInfiniteGate || (awayMode == .awake && displayedIsInfinite)
+                                        ? CicadaPalette.jadeAccent(isDark: isDark)
+                                        : inkSecondary
+                                )
                         }
                         Spacer()
-                        Text(
-                            awayMode == .systemLock
-                                ? "LOCK"
-                                : (isDraggingLeaseSlider
-                                    ? Self.formatLeaseDuration(fraction: dragLeaseFraction ?? localInstrument.leaseFraction)
-                                    : localInstrument.formattedDisplayLeaseDuration)
-                        )
-                            .font(CicadaTypography.displayMetric)
-                            .monospacedDigit()
-                            .tracking(-1.2)
-                            .foregroundStyle(awayMode == .systemLock ? CicadaPalette.crimsonAccent(isDark: isDark) : inkPrimary)
+                        Group {
+                            if awayMode == .systemLock {
+                                Text("LOCK")
+                                    .font(CicadaTypography.displayMetric)
+                                    .monospacedDigit()
+                                    .tracking(-1.2)
+                                    .foregroundStyle(CicadaPalette.crimsonAccent(isDark: isDark))
+                            } else if displayedIsInfinite {
+                                CicadaInfinityGlyph(
+                                    color: CicadaPalette.jadeAccent(isDark: isDark),
+                                    lineWidth: 2.8,
+                                    isAnimated: false
+                                )
+                                .frame(width: 38, height: 20)
+                                .accessibilityLabel("无限时长")
+                            } else {
+                                Text(
+                                    isDraggingLeaseSlider
+                                        ? Self.formatLeaseDuration(fraction: dragLeaseFraction ?? localInstrument.displayLeaseFraction)
+                                        : localInstrument.formattedDisplayLeaseDuration
+                                )
+                                    .font(CicadaTypography.displayMetric)
+                                    .monospacedDigit()
+                                    .tracking(-1.2)
+                                    .foregroundStyle(inkPrimary)
+                            }
+                        }
+                        .frame(minHeight: 41, alignment: .trailing)
                     }
 
                     CicadaLiquidCapsuleSlider(
                         fraction: leaseSliderFractionBinding,
+                        isInfinite: leaseSliderInfiniteBinding,
                         isDark: isDark,
                         isDangerMode: awayMode == .systemLock,
                         rightLabel: "4h",
                         height: 46,
                         onEditingChanged: { dragging in
-                            if dragging {
-                                dragLeaseFraction = localInstrument.leaseFraction
-                            }
                             isDraggingLeaseSlider = dragging
+                            if dragging {
+                                dragLeaseFraction = localInstrument.displayLeaseFraction
+                                dragLeaseInfinite = displayedIsInfinite
+                            } else {
+                                dragLeaseFraction = nil
+                                dragLeaseInfinite = nil
+                                isPushingInfiniteGate = false
+                            }
+                        },
+                        onInfiniteGatePushChanged: { pushing in
+                            if isPushingInfiniteGate != pushing {
+                                isPushingInfiniteGate = pushing
+                            }
                         },
                         onCommit: { committed in
+                            sleepGuardRequest = nil
+                            dragLeaseFraction = nil
+                            dragLeaseInfinite = nil
+                            isPushingInfiniteGate = false
                             if localInstrument.leaseFraction != committed {
                                 localInstrument.leaseFraction = committed
                             }
-                            dragLeaseFraction = nil
                             localInstrument.commitWorkSessionLease()
+                        },
+                        onToggleInfinite: { enabled in
+                            dragLeaseFraction = nil
+                            dragLeaseInfinite = nil
+                            isPushingInfiniteGate = false
+                            guard sleepGuardRequest == nil && !localInstrument.isTogglingLidSleepPrevention else { return }
+                            sleepGuardRequest = enabled
                         }
                     )
                     .disabled(awayMode == .systemLock)
@@ -490,7 +557,14 @@ struct GalleryControlCenterView: View {
                         }
                         .task(id: sleepGuardRequest) {
                             guard let enabled = sleepGuardRequest else { return }
-                            await setSleepGuard?(appModel, enabled)
+                            if let setSleepGuard {
+                                await setSleepGuard(appModel, enabled)
+                            } else {
+                                _ = await localInstrument.toggleLidSleepPreventionAsync(
+                                    enabled: enabled,
+                                    requireSleepHold: !hardware.isDesktop
+                                )
+                            }
                             if !Task.isCancelled { sleepGuardRequest = nil }
                         }
                         .onDisappear { sleepGuardRequest = nil }
@@ -529,7 +603,9 @@ struct GalleryControlCenterView: View {
 
                         MicroBentoTile(
                             title: "到期自动锁屏",
-                            value: localInstrument.autoLockOnLeaseExpiry ? "计时结束后锁屏" : "仅结束计时",
+                            value: displayedIsInfinite
+                                ? "无限模式不触发"
+                                : (localInstrument.autoLockOnLeaseExpiry ? "计时结束后锁屏" : "仅结束计时"),
                             systemImage: "lock.rotation",
                             activeSystemImage: "lock.fill",
                             isOn: localInstrument.autoLockOnLeaseExpiry,
@@ -2014,6 +2090,9 @@ struct GalleryControlCenterView: View {
     private func heroTitle(awayMode: AwayProtectionMode) -> String {
         switch awayMode {
         case .awake:
+            if displayedIsInfinite {
+                return hardware.isDesktop ? "无限防休眠" : "无限防合盖"
+            }
             return (isSleepGuardActive || localInstrument.activeLeaseRemainingSeconds > 0) ? "保持常亮" : "待命就绪"
         case .privacyShield: return privacyShield.activeTheme.displayName
         case .systemLock: return sentinels.state == .warning ? "异常告警中" : "已经锁屏"
@@ -2022,15 +2101,21 @@ struct GalleryControlCenterView: View {
 
     private func heroSubtitle(awayMode: AwayProtectionMode) -> String {
         let hostName = localHostName ?? hardware.displayName
+        if isPushingInfiniteGate {
+            return "继续向右拉过刻度门，进入 ∞ 无限\(hardware.isDesktop ? "防休眠" : "防合盖") →"
+        }
         switch awayMode {
         case .awake:
+            if displayedIsInfinite {
+                return "\(hostName) · 持续保持唤醒 · 无时长限制"
+            }
             if localInstrument.activeLeaseRemainingSeconds > 0 {
                 return "\(hostName) · 定时保持唤醒"
             }
             if isSleepGuardActive {
                 return "\(hostName) · \(hardware.sleepTileActiveSubtitle)"
             }
-            return "\(hostName) · 拖动下方滑块可开启定时唤醒"
+            return "\(hostName) · 拖动滑块定时，或点 ∞ 开启无限唤醒"
         case .privacyShield: return "\(hostName) · \(privacyShield.inputMode.statusText)"
         case .systemLock:
             switch sentinels.state {

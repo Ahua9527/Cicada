@@ -339,6 +339,86 @@ final class InProcessSnapshotBridgeTests: XCTestCase {
         XCTAssertEqual(appModel.localInstrument.activeLeaseRemainingSeconds, 300)
     }
 
+    @MainActor
+    func testLocalInstrumentModelInfiniteAndTimedDisplaySyncPreservesLocalPolicy() async {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        final class SessionBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: DaemonWorkSessionSnapshot
+            init(_ initial: DaemonWorkSessionSnapshot) { self.value = initial }
+            func get() -> DaemonWorkSessionSnapshot { lock.withLock { value } }
+            func set(_ next: DaemonWorkSessionSnapshot) { lock.withLock { value = next } }
+        }
+        let sessionBox = SessionBox(
+            DaemonWorkSessionSnapshot(
+                remainingSeconds: 0,
+                sessionId: nil,
+                leaseMinutes: nil,
+                noSleepActive: true,
+                sleepHoldActive: true,
+                continuous: true
+            )
+        )
+
+        let model = LocalInstrumentModel(
+            inProcessSnapshotProvider: {
+                DaemonUISnapshotPayload(
+                    localPolicy: LocalPolicy(bonjourEnabled: true, defaultLeaseMinutes: 180, autoLockOnLeaseExpiry: false),
+                    localControlPort: 18787,
+                    activeGrants: [],
+                    pendingRequests: [],
+                    pairingCode: nil,
+                    workSession: sessionBox.get(),
+                    runtimeState: DaemonRuntimeSnapshot(
+                        mode: "connected",
+                        connectionState: "connected",
+                        updatedAt: nowMs,
+                        lastRttMs: 12
+                    )
+                )
+            }
+        )
+
+        // 1. 无限模式（continuous=true, remainingSeconds=0）：展示 `∞` 且不破坏预设 180m 策略
+        await model.refreshFromHostAsync()
+        XCTAssertTrue(model.isContinuousProtectionActive)
+        XCTAssertEqual(model.formattedDisplayLeaseDuration, "∞")
+        XCTAssertEqual(model.leaseMinutes, 180)
+
+        // 2. 手机端远程改为 60 分钟定时：滑块展示位置同步到 60m（fraction = 30/210），策略仍保持 180m
+        sessionBox.set(
+            DaemonWorkSessionSnapshot(
+                remainingSeconds: 3600,
+                sessionId: "ws_ios60",
+                leaseMinutes: 60,
+                noSleepActive: true,
+                sleepHoldActive: true,
+                continuous: false
+            )
+        )
+        await model.refreshFromHostAsync()
+        XCTAssertFalse(model.isContinuousProtectionActive)
+        XCTAssertEqual(model.formattedDisplayLeaseDuration, "01:00")
+        XCTAssertEqual(model.displayLeaseFraction, 30.0 / 210.0, accuracy: 0.001)
+        XCTAssertEqual(model.leaseMinutes, 180)
+
+        // 3. 停止保护回到待命：滑块回显本地默认偏好 180m
+        sessionBox.set(
+            DaemonWorkSessionSnapshot(
+                remainingSeconds: 0,
+                sessionId: nil,
+                leaseMinutes: nil,
+                noSleepActive: false,
+                sleepHoldActive: false,
+                continuous: false
+            )
+        )
+        await model.refreshFromHostAsync()
+        XCTAssertFalse(model.isContinuousProtectionActive)
+        XCTAssertEqual(model.formattedDisplayLeaseDuration, "03:00")
+        XCTAssertEqual(model.displayLeaseFraction, Double(180 - 30) / 210.0, accuracy: 0.001)
+    }
+
     private func makeSocketPath(_ tag: String) -> String {
         "/tmp/cicada-br-\(tag)-\(UUID().uuidString.prefix(8)).sock"
     }

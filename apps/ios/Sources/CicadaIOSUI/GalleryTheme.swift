@@ -146,6 +146,31 @@ public enum GalleryPalette {
             : UIColor(red: 0.043, green: 0.478, blue: 0.333, alpha: 1) // #0B7A55
     }
 
+    // 无限模式深玉青极光色（高对比承托纯白 `∞` 矢量图标）
+    public static let jadeInfDeep = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.035, green: 0.408, blue: 0.290, alpha: 1) // #09684A
+            : UIColor(red: 0.031, green: 0.380, blue: 0.267, alpha: 1) // #086144
+    }
+
+    public static let jadeInfMid = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.071, green: 0.584, blue: 0.420, alpha: 1) // #12956B
+            : UIColor(red: 0.055, green: 0.529, blue: 0.376, alpha: 1) // #0E8760
+    }
+
+    public static let jadeInfBright = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.141, green: 0.722, blue: 0.537, alpha: 1) // #24B889
+            : UIColor(red: 0.122, green: 0.678, blue: 0.494, alpha: 1) // #1FAD7E
+    }
+
+    public static let jadeInfTeal = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.063, green: 0.549, blue: 0.482, alpha: 1) // #108C7B
+            : UIColor(red: 0.051, green: 0.522, blue: 0.451, alpha: 1) // #0D8573
+    }
+
     // MARK: - 哨兵熔岩琥珀（Sentry Amber-Ember）
 
     public static let emberDeep = UIColor(red: 0.722, green: 0.231, blue: 0.043, alpha: 1)   // #B83B0B
@@ -834,39 +859,178 @@ public final class GallerySegmentedControl: UIControl, UIGestureRecognizerDelega
     }
 }
 
-// MARK: - 2. 一体成型蝉翼翡翠青液态玻璃胶囊租约滑块（Monolithic Liquid Capsule Slider）
+// MARK: - 2. 一体成型双区液态玻璃胶囊租约滑块（30m–4h 定时区 + 阻尼越界门 + ∞ 无限舱）
 
-/// 一体成型液态玻璃胶囊租约滑块（30m ~ 240m，15 分钟步进触感反馈）：
-/// - 取消传统凸起圆钮，整条为一体车削瓷白/黑曜石液态玻璃舱体
-/// - 左侧向右侧充盈的「蝉翼翡翠青」高光流液柱 + 前沿竖向触控拨杆 `|`
-/// - 左侧动态旋转表盘指针 + 轨道微刻度点 + 右侧 `4h` 像素级双层裁切反色
+/// 精密闭合双纽线（Lemniscate）矢量 `∞` 视图，与 macOS `CicadaInfinityGlyph` 几何参数 1:1 同源。
+public final class GalleryInfinityGlyphView: UIView {
+    public var strokeColor: UIColor = GalleryPalette.inkSecondary {
+        didSet { applyColors() }
+    }
+
+    public var lineWidth: CGFloat = 2.0 {
+        didSet {
+            baseLayer.lineWidth = lineWidth
+            glintLayer.lineWidth = lineWidth + 0.3
+        }
+    }
+
+    public var isLit: Bool = false {
+        didSet {
+            guard oldValue != isLit else { return }
+            applyColors()
+            updateGlintAnimation()
+        }
+    }
+
+    private var ambientAnimationsEnabled = true
+    private let baseLayer = CAShapeLayer()
+    private let glintLayer = CAShapeLayer()
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+
+        for layer in [baseLayer, glintLayer] {
+            layer.fillColor = UIColor.clear.cgColor
+            layer.lineCap = .round
+            layer.lineJoin = .round
+            self.layer.addSublayer(layer)
+        }
+        baseLayer.lineWidth = lineWidth
+        glintLayer.lineWidth = lineWidth + 0.3
+        glintLayer.strokeColor = UIColor.white.cgColor
+        glintLayer.lineDashPattern = [14, 58]
+        glintLayer.shadowColor = UIColor.white.cgColor
+        glintLayer.shadowOpacity = 0.85
+        glintLayer.shadowRadius = 3
+        glintLayer.shadowOffset = .zero
+        glintLayer.opacity = 0
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: GalleryInfinityGlyphView, _) in
+            self.applyColors()
+        }
+        applyColors()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public func setAmbientAnimationsActive(_ active: Bool) {
+        ambientAnimationsEnabled = active
+        updateGlintAnimation()
+    }
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateGlintAnimation()
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        let path = Self.makeInfinityPath(in: bounds)
+        baseLayer.frame = bounds
+        baseLayer.path = path
+        glintLayer.frame = bounds
+        glintLayer.path = path
+    }
+
+    private func applyColors() {
+        let resolved = strokeColor.resolvedColor(with: traitCollection)
+        baseLayer.strokeColor = resolved.cgColor
+        baseLayer.shadowColor = isLit ? UIColor.white.cgColor : nil
+        baseLayer.shadowOpacity = isLit ? 0.45 : 0
+        baseLayer.shadowRadius = isLit ? 4 : 0
+        baseLayer.shadowOffset = .zero
+    }
+
+    private func updateGlintAnimation() {
+        let shouldAnimate = isLit && ambientAnimationsEnabled && !UIAccessibility.isReduceMotionEnabled && window != nil
+        glintLayer.opacity = shouldAnimate ? 0.92 : 0
+        if shouldAnimate {
+            if glintLayer.animation(forKey: "infGlint") == nil {
+                let anim = CABasicAnimation(keyPath: "lineDashPhase")
+                anim.fromValue = 0
+                anim.toValue = -72
+                anim.duration = 2.8
+                anim.repeatCount = .infinity
+                anim.isRemovedOnCompletion = false
+                glintLayer.add(anim, forKey: "infGlint")
+            }
+        } else {
+            glintLayer.removeAnimation(forKey: "infGlint")
+        }
+    }
+
+    public static func makeInfinityPath(in rect: CGRect) -> CGPath {
+        let scale = min(rect.width / 28.0, rect.height / 14.0)
+        let ox = rect.midX - 14.0 * scale
+        let oy = rect.midY - 7.0 * scale
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * scale, y: oy + y * scale)
+        }
+
+        let path = UIBezierPath()
+        path.move(to: pt(8.2, 3.2))
+        path.addCurve(to: pt(3.0, 7.0), controlPoint1: pt(5.0, 3.2), controlPoint2: pt(3.0, 5.0))
+        path.addCurve(to: pt(8.2, 10.8), controlPoint1: pt(3.0, 9.0), controlPoint2: pt(5.0, 10.8))
+        path.addCurve(to: pt(14.0, 7.0), controlPoint1: pt(11.4, 10.8), controlPoint2: pt(13.0, 7.8))
+        path.addCurve(to: pt(19.8, 3.2), controlPoint1: pt(15.0, 6.2), controlPoint2: pt(16.6, 3.2))
+        path.addCurve(to: pt(25.0, 7.0), controlPoint1: pt(23.0, 3.2), controlPoint2: pt(25.0, 5.0))
+        path.addCurve(to: pt(19.8, 10.8), controlPoint1: pt(25.0, 9.0), controlPoint2: pt(23.0, 10.8))
+        path.addCurve(to: pt(14.0, 7.0), controlPoint1: pt(16.6, 10.8), controlPoint2: pt(15.0, 7.8))
+        path.addCurve(to: pt(8.2, 3.2), controlPoint1: pt(13.0, 6.2), controlPoint2: pt(11.4, 3.2))
+        path.close()
+        return path.cgPath
+    }
+}
+
+/// 一体成型双区液态玻璃胶囊租约滑块（方案 A）：
+/// - 左 ~82% 为 `30m–4h` 定时区：旋转表盘、3 颗微刻度点、`4h` 分隔门线与像素级反色标签（避开白拨杆 `|`）
+/// - 右 ~18% 为 `∞` 无限舱：定制矢量双纽线 `∞`；拖至 `4h` 触发阻尼停顿，继续右拉越界吸附进入无限防合盖
+/// - 轻点右侧 `∞` 舱可一键开启无限防合盖；无限态下再次轻点 `∞` 舱可直接关闭防合盖恢复系统休眠
 public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
     public var minimumMinutes: Int = 30
     public var maximumMinutes: Int = 240
     public var stepMinutes: Int = 15
     public private(set) var minutes: Int = 120
+    public private(set) var isInfinite: Bool = false
 
     public var onValueChanged: ((Int) -> Void)?
     public var onValueCommitted: ((Int) -> Void)?
+    /// 拖拽预览回调：`(isInfinite, isPushingGate)`。
+    public var onInfinitePreviewChanged: ((Bool, Bool) -> Void)?
+    /// 确认切换无限模式回调：`true` 开启无限，`false` 再次点按关闭防合盖。
+    public var onInfiniteCommitted: ((Bool) -> Void)?
 
     private let trackView = UIView()
     private let trackGradientLayer = CAGradientLayer()
     private var dotViews: [UIView] = []
+    private let gateDividerView = UIView()
     private let fillContainer = UIView()
     private let fillGradientLayer = CAGradientLayer()
+    private let auroraSweepLayer = CAGradientLayer()
     private let fillSheenLayer = CAGradientLayer()
     private let grabberBar = UIView()
     private let clockContainer = UIView()
     private let clockRingLayer = CAShapeLayer()
     private let clockHourLayer = CAShapeLayer()
     private let clockMinuteLayer = CAShapeLayer()
+    private let steadyCoreContainer = UIView()
+    private let steadyOuterRingLayer = CAShapeLayer()
+    private let steadyInnerDotLayer = CAShapeLayer()
     private let rightDarkLabel = UILabel()
     private let rightWhiteLabel = UILabel()
     private let rightWhiteMaskLayer = CALayer()
+    private let infinityGlyphView = GalleryInfinityGlyphView()
     private let capsuleRimView = UIView()
 
     private let haptic = UISelectionFeedbackGenerator()
+    private let gateHaptic = UIImpactFeedbackGenerator(style: .rigid)
     private let commitHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private let infiniteHeavyHaptic = UIImpactFeedbackGenerator(style: .heavy)
     private lazy var panGesture: UIPanGestureRecognizer = {
         let g = UIPanGestureRecognizer(target: self, action: #selector(handleSliderPan(_:)))
         g.cancelsTouchesInView = true
@@ -879,6 +1043,10 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
     }()
 
     private let capsuleHeight: CGFloat = 46
+    private var gatePushProgress: CGFloat = 0
+    private var didHitGateDetent = false
+    private var lastReportedGatePush = false
+    private var ambientAnimationsEnabled = true
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -890,6 +1058,17 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    public func setAmbientAnimationsActive(_ active: Bool) {
+        ambientAnimationsEnabled = active
+        infinityGlyphView.setAmbientAnimationsActive(active)
+        updateAuroraAnimation()
+    }
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateAuroraAnimation()
     }
 
     private func configure() {
@@ -907,13 +1086,18 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         trackGradientLayer.endPoint = CGPoint(x: 0.5, y: 1)
         trackView.layer.addSublayer(trackGradientLayer)
 
-        for _ in 0 ..< 4 {
+        for _ in 0 ..< 3 {
             let dot = UIView()
             dot.layer.cornerRadius = 2
             dot.isUserInteractionEnabled = false
             trackView.addSubview(dot)
             dotViews.append(dot)
         }
+
+        // 4h / ∞ 微蚀刻分隔门线
+        gateDividerView.isUserInteractionEnabled = false
+        gateDividerView.layer.cornerRadius = 0.75
+        addSubview(gateDividerView)
 
         // 翡翠青充盈流液柱
         fillContainer.isUserInteractionEnabled = false
@@ -924,6 +1108,17 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         fillGradientLayer.startPoint = CGPoint(x: 0, y: 0.5)
         fillGradientLayer.endPoint = CGPoint(x: 1, y: 0.5)
         fillContainer.layer.addSublayer(fillGradientLayer)
+
+        auroraSweepLayer.startPoint = CGPoint(x: 0, y: 0.2)
+        auroraSweepLayer.endPoint = CGPoint(x: 1, y: 0.8)
+        auroraSweepLayer.colors = [
+            UIColor.clear.cgColor,
+            UIColor.white.withAlphaComponent(0.20).cgColor,
+            UIColor(red: 0.369, green: 0.918, blue: 0.831, alpha: 0.24).cgColor,
+            UIColor.clear.cgColor,
+        ]
+        auroraSweepLayer.opacity = 0
+        fillContainer.layer.addSublayer(auroraSweepLayer)
 
         fillSheenLayer.startPoint = CGPoint(x: 0.5, y: 0)
         fillSheenLayer.endPoint = CGPoint(x: 0.5, y: 0.72)
@@ -952,7 +1147,18 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         clockHourLayer.lineWidth = 1.6
         clockMinuteLayer.lineWidth = 1.35
 
-        // 右侧 4h 像素级反色标签对
+        // 无限态左侧恒亮光环核心点
+        steadyCoreContainer.isUserInteractionEnabled = false
+        steadyCoreContainer.alpha = 0
+        addSubview(steadyCoreContainer)
+        steadyOuterRingLayer.fillColor = UIColor.clear.cgColor
+        steadyOuterRingLayer.strokeColor = UIColor.white.withAlphaComponent(0.45).cgColor
+        steadyOuterRingLayer.lineWidth = 1.4
+        steadyInnerDotLayer.fillColor = UIColor.white.cgColor
+        steadyCoreContainer.layer.addSublayer(steadyOuterRingLayer)
+        steadyCoreContainer.layer.addSublayer(steadyInnerDotLayer)
+
+        // 定时终点 `4h` 像素级反色标签对
         for label in [rightDarkLabel, rightWhiteLabel] {
             label.text = "4h"
             label.font = GalleryTypography.tabularCaption
@@ -963,6 +1169,10 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         rightWhiteLabel.textColor = .white
         rightWhiteMaskLayer.backgroundColor = UIColor.black.cgColor
         rightWhiteLabel.layer.mask = rightWhiteMaskLayer
+
+        // 右侧 `∞` 无限舱矢量图标
+        infinityGlyphView.lineWidth = 2.0
+        addSubview(infinityGlyphView)
 
         // 外壳玻璃精雕细边
         capsuleRimView.isUserInteractionEnabled = false
@@ -982,6 +1192,10 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         applyThemeColors()
     }
 
+    private func chamberWidth(for totalWidth: CGFloat) -> CGFloat {
+        min(60, max(48, totalWidth * 0.185))
+    }
+
     private func applyThemeColors() {
         let isDark = traitCollection.userInterfaceStyle == .dark
         trackGradientLayer.colors = isDark
@@ -991,38 +1205,104 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         let dotColor = isDark ? UIColor.white.withAlphaComponent(0.18) : UIColor.black.withAlphaComponent(0.14)
         dotViews.forEach { $0.backgroundColor = dotColor }
 
-        fillGradientLayer.colors = [
-            GalleryPalette.jadeDeep.resolvedColor(with: traitCollection).cgColor,
-            GalleryPalette.jadeMid.resolvedColor(with: traitCollection).cgColor,
-            GalleryPalette.jadeBright.resolvedColor(with: traitCollection).cgColor,
-        ]
+        gateDividerView.backgroundColor = isInfinite
+            ? UIColor.white.withAlphaComponent(0.24)
+            : (isDark ? UIColor.white.withAlphaComponent(0.16) : UIColor.black.withAlphaComponent(0.13))
+
+        if isInfinite {
+            fillGradientLayer.colors = [
+                GalleryPalette.jadeInfDeep.resolvedColor(with: traitCollection).cgColor,
+                GalleryPalette.jadeInfMid.resolvedColor(with: traitCollection).cgColor,
+                GalleryPalette.jadeInfBright.resolvedColor(with: traitCollection).cgColor,
+                GalleryPalette.jadeInfTeal.resolvedColor(with: traitCollection).cgColor,
+            ]
+        } else {
+            fillGradientLayer.colors = [
+                GalleryPalette.jadeDeep.resolvedColor(with: traitCollection).cgColor,
+                GalleryPalette.jadeMid.resolvedColor(with: traitCollection).cgColor,
+                GalleryPalette.jadeBright.resolvedColor(with: traitCollection).cgColor,
+            ]
+        }
+
         fillSheenLayer.colors = [
             UIColor.white.withAlphaComponent(0.32).cgColor,
             UIColor.white.withAlphaComponent(0.0).cgColor,
         ]
         rightDarkLabel.textColor = GalleryPalette.inkSecondary.resolvedColor(with: traitCollection)
         capsuleRimView.layer.borderColor = GalleryPalette.hairline.resolvedColor(with: traitCollection).cgColor
+
+        if isInfinite {
+            infinityGlyphView.strokeColor = .white
+        } else if gatePushProgress > 0.15 {
+            infinityGlyphView.strokeColor = GalleryPalette.jadeText
+        } else {
+            infinityGlyphView.strokeColor = GalleryPalette.inkSecondary
+        }
+        infinityGlyphView.isLit = isInfinite
+    }
+
+    private func updateAuroraAnimation() {
+        let shouldAnimate = isInfinite && ambientAnimationsEnabled && !UIAccessibility.isReduceMotionEnabled && window != nil && bounds.width > 80
+        auroraSweepLayer.opacity = shouldAnimate ? 1 : 0
+        if shouldAnimate {
+            let sweepW = max(96, bounds.width * 0.38)
+            auroraSweepLayer.frame = CGRect(x: -sweepW, y: 0, width: sweepW, height: max(1, bounds.height - 4))
+            if auroraSweepLayer.animation(forKey: "auroraSweep") == nil {
+                let anim = CABasicAnimation(keyPath: "position.x")
+                anim.fromValue = -sweepW * 0.6
+                anim.toValue = bounds.width + sweepW * 0.8
+                anim.duration = 4.2
+                anim.repeatCount = .infinity
+                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                anim.isRemovedOnCompletion = false
+                auroraSweepLayer.add(anim, forKey: "auroraSweep")
+            }
+        } else {
+            auroraSweepLayer.removeAnimation(forKey: "auroraSweep")
+        }
     }
 
     public func setMinutes(_ newMinutes: Int, animated: Bool = false) {
         let clamped = min(max(newMinutes, minimumMinutes), maximumMinutes)
         minutes = clamped
-        accessibilityValue = "\(clamped) 分钟"
+        updateAccessibilityValue()
         layoutCapsule(animated: animated)
+    }
+
+    public func setInfinite(_ infinite: Bool, animated: Bool = false) {
+        guard isInfinite != infinite else { return }
+        isInfinite = infinite
+        gatePushProgress = 0
+        updateAccessibilityValue()
+        applyThemeColors()
+        layoutCapsule(animated: animated)
+        updateAuroraAnimation()
+    }
+
+    private func updateAccessibilityValue() {
+        accessibilityValue = isInfinite ? "无限时长" : "\(minutes) 分钟"
     }
 
     public override func layoutSubviews() {
         super.layoutSubviews()
         layoutCapsule(animated: false)
+        updateAuroraAnimation()
     }
 
     private func layoutCapsule(animated: Bool) {
-        guard bounds.width > capsuleHeight else { return }
+        guard bounds.width > capsuleHeight + 48 else { return }
         let h = bounds.height
         let inset: CGFloat = 2
+        let chamberW = chamberWidth(for: bounds.width)
+        let gateX = max(h + 24, bounds.width - chamberW)
         let minFillW = h + 6
+        let maxTimedFillW = max(minFillW, gateX - inset * 2)
+        let fullInfFillW = max(minFillW, bounds.width - inset * 2)
         let frac = CGFloat(minutes - minimumMinutes) / CGFloat(max(1, maximumMinutes - minimumMinutes))
-        let fillW = minFillW + (bounds.width - inset * 2 - minFillW) * frac
+        let rubberOvershoot: CGFloat = isInfinite ? 0 : min(16, gatePushProgress * 16)
+        let fillW = isInfinite
+            ? fullInfFillW
+            : minFillW + (maxTimedFillW - minFillW) * frac + rubberOvershoot
 
         let apply = {
             self.trackView.frame = self.bounds
@@ -1031,33 +1311,64 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
             self.capsuleRimView.frame = self.bounds
             self.capsuleRimView.layer.cornerRadius = h / 2
 
-            let dotSpan = max(1, self.bounds.width - 104)
+            let dotLeft: CGFloat = 48
+            let dotRight: CGFloat = gateX - 44
+            let dotSpan = max(1, dotRight - dotLeft)
             for (i, dot) in self.dotViews.enumerated() {
                 let u = CGFloat(i + 1) / CGFloat(self.dotViews.count + 1)
-                dot.frame = CGRect(x: 52 + dotSpan * u - 2, y: (h - 4) / 2, width: 4, height: 4)
+                dot.frame = CGRect(x: dotLeft + dotSpan * u - 2, y: (h - 4) / 2, width: 4, height: 4)
             }
+
+            let gateH = max(12, h - 20)
+            self.gateDividerView.frame = CGRect(x: gateX - 0.75, y: (h - gateH) / 2, width: 1.5, height: gateH)
 
             let fillRect = CGRect(x: inset, y: inset, width: fillW, height: h - inset * 2)
             self.fillContainer.frame = fillRect
             self.fillContainer.layer.cornerRadius = fillRect.height / 2
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.trackGradientLayer.frame = self.trackView.bounds
             self.fillGradientLayer.frame = self.fillContainer.bounds
             self.fillSheenLayer.frame = self.fillContainer.bounds
+            self.rightWhiteMaskLayer.frame = CGRect(x: 0, y: 0, width: fillRect.maxX, height: h)
+            CATransaction.commit()
 
             let barH = fillRect.height * 0.40
-            self.grabberBar.frame = CGRect(x: fillRect.width - 13, y: (fillRect.height - barH) / 2, width: 3, height: barH)
+            self.grabberBar.frame = CGRect(x: fillRect.width - 12, y: (fillRect.height - barH) / 2, width: 3, height: barH)
             self.grabberBar.layer.shadowPath = UIBezierPath(roundedRect: self.grabberBar.bounds, cornerRadius: 1.5).cgPath
+            self.grabberBar.alpha = self.isInfinite ? 0 : 1
 
-            self.clockContainer.frame = CGRect(x: 15, y: (h - 18) / 2, width: 18, height: 18)
-            self.updateClockHands(progress: frac)
+            let leftFrame = CGRect(x: 15, y: (h - 18) / 2, width: 18, height: 18)
+            self.clockContainer.frame = leftFrame
+            self.steadyCoreContainer.frame = leftFrame
+            self.updateClockHands(progress: self.isInfinite ? 1 : frac)
+            self.updateSteadyCorePaths()
+            self.clockContainer.alpha = self.isInfinite ? 0 : 1
+            self.clockContainer.transform = self.isInfinite ? CGAffineTransform(scaleX: 0.75, y: 0.75) : .identity
+            self.steadyCoreContainer.alpha = self.isInfinite ? 1 : 0
+            self.steadyCoreContainer.transform = self.isInfinite ? .identity : CGAffineTransform(scaleX: 0.75, y: 0.75)
 
-            let labelRect = CGRect(x: 0, y: 0, width: self.bounds.width - 16, height: h)
+            // `4h` 位于分隔门与白拨杆 `|` 左侧，杜绝重叠，无限态退隐降权
+            let labelWidth = max(1, gateX - 22)
+            let labelRect = CGRect(x: 0, y: 0, width: labelWidth, height: h)
             self.rightDarkLabel.frame = labelRect
             self.rightWhiteLabel.frame = labelRect
-            self.rightWhiteMaskLayer.frame = CGRect(x: 0, y: 0, width: fillRect.maxX, height: h)
+            let labelAlpha: CGFloat = self.isInfinite ? 0.26 : 1.0
+            self.rightDarkLabel.alpha = labelAlpha
+            self.rightWhiteLabel.alpha = labelAlpha
+
+            let infW: CGFloat = 24
+            let infH: CGFloat = 12
+            let infCenterX = gateX + chamberW * 0.5
+            self.infinityGlyphView.bounds = CGRect(x: 0, y: 0, width: infW, height: infH)
+            self.infinityGlyphView.center = CGPoint(x: infCenterX, y: h * 0.5)
+            let infScale: CGFloat = self.isInfinite ? 1.04 : (self.gatePushProgress > 0.15 ? 1.0 + self.gatePushProgress * 0.08 : 1.0)
+            self.infinityGlyphView.transform = CGAffineTransform(scaleX: infScale, y: infScale)
         }
 
         if animated {
-            UIView.animate(withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.78, initialSpringVelocity: 0.4) {
+            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.76, initialSpringVelocity: 0.45) {
                 apply()
             }
         } else {
@@ -1086,6 +1397,18 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         clockMinuteLayer.path = minPath.cgPath
     }
 
+    private func updateSteadyCorePaths() {
+        let c = CGPoint(x: 9, y: 9)
+        let outerR: CGFloat = 7.2
+        steadyOuterRingLayer.path = UIBezierPath(
+            ovalIn: CGRect(x: c.x - outerR, y: c.y - outerR, width: outerR * 2, height: outerR * 2)
+        ).cgPath
+        let innerR: CGFloat = 3.4
+        steadyInnerDotLayer.path = UIBezierPath(
+            ovalIn: CGRect(x: c.x - innerR, y: c.y - innerR, width: innerR * 2, height: innerR * 2)
+        ).cgPath
+    }
+
     public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === panGesture {
             let v = panGesture.velocity(in: self)
@@ -1102,9 +1425,25 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
     }
 
     private var preDragMinutes: Int?
+    private var preDragInfinite: Bool?
     var isAdjusting: Bool { preDragMinutes != nil }
 
+    private func triggerInfiniteEngageHaptic() {
+        infiniteHeavyHaptic.impactOccurred(intensity: 1.0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) { [weak self] in
+            self?.gateHaptic.impactOccurred(intensity: 0.75)
+        }
+    }
+
     public override func accessibilityIncrement() {
+        if isInfinite { return }
+        if minutes >= maximumMinutes {
+            setInfinite(true, animated: true)
+            triggerInfiniteEngageHaptic()
+            onInfinitePreviewChanged?(true, false)
+            onInfiniteCommitted?(true)
+            return
+        }
         let next = min(maximumMinutes, minutes + stepMinutes)
         guard next != minutes else { return }
         setMinutes(next, animated: true)
@@ -1113,6 +1452,15 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
     }
 
     public override func accessibilityDecrement() {
+        if isInfinite {
+            setInfinite(false, animated: true)
+            setMinutes(maximumMinutes, animated: true)
+            haptic.selectionChanged()
+            onInfinitePreviewChanged?(false, false)
+            onValueChanged?(maximumMinutes)
+            onValueCommitted?(maximumMinutes)
+            return
+        }
         let next = max(minimumMinutes, minutes - stepMinutes)
         guard next != minutes else { return }
         setMinutes(next, animated: true)
@@ -1121,8 +1469,39 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleSliderTap(_ gesture: UITapGestureRecognizer) {
-        updateForLocationX(gesture.location(in: self).x)
+        let x = gesture.location(in: self).x
+        let chamberW = chamberWidth(for: bounds.width)
+        let gateX = max(bounds.height + 24, bounds.width - chamberW)
+
+        if x >= gateX {
+            let targetInfinite = !isInfinite
+            setInfinite(targetInfinite, animated: true)
+            if targetInfinite {
+                triggerInfiniteEngageHaptic()
+            } else {
+                commitHaptic.impactOccurred()
+            }
+            onInfinitePreviewChanged?(targetInfinite, false)
+            onInfiniteCommitted?(targetInfinite)
+            return
+        }
+
+        let wasInfinite = isInfinite
+        if wasInfinite {
+            isInfinite = false
+            applyThemeColors()
+            updateAuroraAnimation()
+        }
+        let changed = updateTimedMinutes(forLocationX: x)
+        updateAccessibilityValue()
+        layoutCapsule(animated: true)
         commitHaptic.impactOccurred()
+        if wasInfinite {
+            onInfinitePreviewChanged?(false, false)
+        }
+        if changed || wasInfinite {
+            onValueChanged?(minutes)
+        }
         onValueCommitted?(minutes)
     }
 
@@ -1130,50 +1509,157 @@ public final class GalleryLeaseSlider: UIControl, UIGestureRecognizerDelegate {
         switch gesture.state {
         case .began:
             preDragMinutes = minutes
+            preDragInfinite = isInfinite
+            didHitGateDetent = false
+            lastReportedGatePush = false
             haptic.prepare()
+            gateHaptic.prepare()
+            commitHaptic.prepare()
+            infiniteHeavyHaptic.prepare()
             UIView.animate(withDuration: 0.16, delay: 0, usingSpringWithDamping: 0.74, initialSpringVelocity: 0.4) {
                 self.transform = CGAffineTransform(scaleX: 1.008, y: 0.972)
             }
-            updateForLocationX(gesture.location(in: self).x)
+            updateForPanLocationX(gesture.location(in: self).x)
         case .changed:
-            updateForLocationX(gesture.location(in: self).x)
+            updateForPanLocationX(gesture.location(in: self).x)
         case .ended, .cancelled, .failed:
+            let startedInfinite = preDragInfinite ?? false
+            let originalMinutes = preDragMinutes ?? minutes
             if gesture.state == .ended {
-                updateForLocationX(gesture.location(in: self).x)
-            } else if let original = preDragMinutes, original != minutes {
-                setMinutes(original, animated: true)
-                onValueChanged?(original)
+                updateForPanLocationX(gesture.location(in: self).x)
+            } else {
+                isInfinite = startedInfinite
+                minutes = originalMinutes
+                applyThemeColors()
+                updateAuroraAnimation()
+                onInfinitePreviewChanged?(startedInfinite, false)
+                onValueChanged?(originalMinutes)
             }
             preDragMinutes = nil
+            preDragInfinite = nil
+            gatePushProgress = 0
+            didHitGateDetent = false
+            if lastReportedGatePush {
+                lastReportedGatePush = false
+                onInfinitePreviewChanged?(isInfinite, false)
+            }
+            updateAccessibilityValue()
+            applyThemeColors()
+            layoutCapsule(animated: true)
             UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.68, initialSpringVelocity: 0.5) {
                 self.transform = .identity
             }
             if gesture.state == .ended {
-                commitHaptic.impactOccurred()
-                onValueCommitted?(minutes)
+                if isInfinite {
+                    if !startedInfinite {
+                        onInfiniteCommitted?(true)
+                    }
+                } else {
+                    commitHaptic.impactOccurred()
+                    onValueCommitted?(minutes)
+                }
             }
         default:
             break
         }
     }
 
-    private func updateForLocationX(_ locationX: CGFloat) {
+    private func updateForPanLocationX(_ locationX: CGFloat) {
+        let chamberW = chamberWidth(for: bounds.width)
+        let gateX = max(bounds.height + 24, bounds.width - chamberW)
+
+        if locationX > gateX {
+            let overshoot = (locationX - gateX) / max(1, chamberW)
+            if overshoot >= 0.44 || (isInfinite && overshoot >= 0.12) {
+                let entered = !isInfinite
+                if entered {
+                    isInfinite = true
+                    triggerInfiniteEngageHaptic()
+                    applyThemeColors()
+                    updateAuroraAnimation()
+                }
+                gatePushProgress = 0
+                didHitGateDetent = false
+                if entered || lastReportedGatePush {
+                    lastReportedGatePush = false
+                    onInfinitePreviewChanged?(true, false)
+                }
+                updateAccessibilityValue()
+                layoutCapsule(animated: entered)
+            } else {
+                let exited = isInfinite
+                if exited {
+                    isInfinite = false
+                    haptic.selectionChanged()
+                    applyThemeColors()
+                    updateAuroraAnimation()
+                }
+                let minsChanged = (minutes != maximumMinutes)
+                minutes = maximumMinutes
+                if !didHitGateDetent {
+                    didHitGateDetent = true
+                    gateHaptic.impactOccurred(intensity: 0.65)
+                }
+                gatePushProgress = min(1, max(0, overshoot / 0.44))
+                let isPushing = gatePushProgress > 0.08
+                if minsChanged || exited {
+                    onValueChanged?(minutes)
+                }
+                if exited || isPushing != lastReportedGatePush || (isPushing && minsChanged) {
+                    lastReportedGatePush = isPushing
+                    onInfinitePreviewChanged?(false, isPushing)
+                }
+                updateAccessibilityValue()
+                applyThemeColors()
+                layoutCapsule(animated: false)
+            }
+            return
+        }
+
+        let exitedInfinite = isInfinite
+        if exitedInfinite {
+            isInfinite = false
+            haptic.selectionChanged()
+            applyThemeColors()
+            updateAuroraAnimation()
+        }
+        if gatePushProgress != 0 {
+            gatePushProgress = 0
+            applyThemeColors()
+        }
+        didHitGateDetent = false
+        if exitedInfinite || lastReportedGatePush {
+            lastReportedGatePush = false
+            onInfinitePreviewChanged?(false, false)
+        }
+        let changed = updateTimedMinutes(forLocationX: locationX)
+        if changed || exitedInfinite {
+            updateAccessibilityValue()
+            if changed {
+                haptic.selectionChanged()
+            }
+            layoutCapsule(animated: false)
+            onValueChanged?(minutes)
+        }
+    }
+
+    @discardableResult
+    private func updateTimedMinutes(forLocationX locationX: CGFloat) -> Bool {
         let inset: CGFloat = 2
+        let chamberW = chamberWidth(for: bounds.width)
+        let gateX = max(bounds.height + 24, bounds.width - chamberW)
         let minFillW = bounds.height + 6
-        let usableWidth = max(1, bounds.width - inset * 2 - minFillW)
-        // 对齐视觉上的竖向触控拨杆 `grabberBar` 中心（fillRect.maxX - 11.5），消除拖拽偏移感。
-        let grabberMinX = inset + minFillW - 11.5
+        let maxTimedFillW = max(minFillW, gateX - inset * 2)
+        let usableWidth = max(1, maxTimedFillW - minFillW)
+        // 对齐视觉上的竖向触控拨杆 `grabberBar` 中心（fillRect.maxX - 10.5），消除拖拽偏移感。
+        let grabberMinX = inset + minFillW - 10.5
         let frac = min(max((locationX - grabberMinX) / usableWidth, 0), 1)
         let raw = Double(minimumMinutes) + Double(frac) * Double(maximumMinutes - minimumMinutes)
         let snapped = Int((raw / Double(stepMinutes)).rounded()) * stepMinutes
         let clamped = min(max(snapped, minimumMinutes), maximumMinutes)
-        if clamped != minutes {
-            minutes = clamped
-            accessibilityValue = "\(clamped) 分钟"
-            haptic.selectionChanged()
-            layoutCapsule(animated: false)
-            onValueChanged?(clamped)
-        }
+        guard clamped != minutes else { return false }
+        minutes = clamped
+        return true
     }
 }
 

@@ -139,7 +139,7 @@ public final class LocalInstrumentModel: ObservableObject {
     /// 本机原生防空闲休眠断言是否活跃（台式机防休眠无需合盖守护即可独立生效）。
     @Published public private(set) var nativePowerAssertionActive: Bool = false
     /// 手动开关与离席守护各自持有唤醒请求，守护不能把手动开关重新点亮。
-    @Published private(set) var continuousProtection: Bool?
+    @Published public private(set) var continuousProtection: Bool?
 
     private let policyStore: LocalPolicyStore?
     private let grantStore: ClientGrantStore?
@@ -997,13 +997,27 @@ public final class LocalInstrumentModel: ObservableObject {
         return String(format: "%02d:%02d", totalMinutes / 60, totalMinutes % 60)
     }
 
-    /// 定时显示剩余时间，持续开启时与 iPhone 一样不显示预设倒计时。
+    /// 是否处于无限时长防合盖/防休眠保护（已手动持续开启且非定时倒计时）。
+    public var isContinuousProtectionActive: Bool {
+        continuousProtection == true && activeLeaseRemainingSeconds == 0
+    }
+
+    /// 滑块在静息态应展示的定时区进度：若本机或手机端启动了定时工作会话，则实时反映剩余时长；否则回显本地默认偏好。
+    public var displayLeaseFraction: Double {
+        if activeLeaseRemainingSeconds > 0 {
+            let remainingMinutes = min(max(Int(ceil(Double(activeLeaseRemainingSeconds) / 60.0)), 30), 240)
+            return Double(remainingMinutes - 30) / 210.0
+        }
+        return leaseFraction
+    }
+
+    /// 定时显示剩余时间，无限持续保护显示 `∞`，待命态回显预设定时。
     public var formattedDisplayLeaseDuration: String {
         if activeLeaseRemainingSeconds > 0 {
             let totalMinutes = max(1, Int(ceil(Double(activeLeaseRemainingSeconds) / 60.0)))
             return String(format: "%02d:%02d", totalMinutes / 60, totalMinutes % 60)
         }
-        return continuousProtection == true ? "--:--" : formattedLeaseDuration
+        return continuousProtection == true ? "∞" : formattedLeaseDuration
     }
 
     /// 持久化默认租约并异步驱动 daemon 启动/刷新带到期释放计时器的工作会话。
@@ -1014,6 +1028,10 @@ public final class LocalInstrumentModel: ObservableObject {
         guard let daemonClient else {
             toastMessage = "已保存默认唤醒时长 \(formatted)"
             return
+        }
+        let previousContinuous = continuousProtection
+        if continuousProtection == true {
+            continuousProtection = false
         }
         Task { [weak self] in
             let resp = await Task.detached(priority: .userInitiated) {
@@ -1034,6 +1052,9 @@ public final class LocalInstrumentModel: ObservableObject {
                     self.toastMessage = "将保持唤醒 \(formatted)"
                 }
             } else {
+                if self.continuousProtection != previousContinuous {
+                    self.continuousProtection = previousContinuous
+                }
                 self.toastMessage = "后台服务未响应，未能开启定时唤醒（请先开启服务）"
             }
         }
