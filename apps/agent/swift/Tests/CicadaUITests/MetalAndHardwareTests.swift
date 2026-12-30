@@ -168,14 +168,14 @@ final class MetalAndHardwareTests: XCTestCase {
     }
 
     func testTargetDrawableSizeAdaptsPerThemeAndCapsSoftThemes() {
-        // MBP 14" 2x (1512x982)
+        // MBP 14" 2x (1512x982) -> 原生 Retina 3024x1964（在 3840x2160 上限内，保留清晰度）
         XCTAssertEqual(
             MetalPrivacyShieldRenderer.targetDrawableSize(
                 forBoundsSize: CGSize(width: 1512, height: 982),
                 backingScaleFactor: 2,
                 theme: .sheerSilk
             ),
-            CGSize(width: 1512, height: 982)
+            CGSize(width: 3024, height: 1964)
         )
         XCTAssertEqual(
             MetalPrivacyShieldRenderer.targetDrawableSize(
@@ -183,7 +183,7 @@ final class MetalAndHardwareTests: XCTestCase {
                 backingScaleFactor: 2,
                 theme: .rainFog
             ),
-            CGSize(width: 1512, height: 982)
+            CGSize(width: 3024, height: 1964)
         )
         XCTAssertEqual(
             MetalPrivacyShieldRenderer.targetDrawableSize(
@@ -194,14 +194,14 @@ final class MetalAndHardwareTests: XCTestCase {
             CGSize(width: 3024, height: 1964)
         )
 
-        // 5K Studio Display 2x (2560x1440)
+        // 5K Studio Display 2x (2560x1440 -> 5120x2880) -> soft themes capped to 4K 3840x2160, flutedGlass stays native
         XCTAssertEqual(
             MetalPrivacyShieldRenderer.targetDrawableSize(
                 forBoundsSize: CGSize(width: 2560, height: 1440),
                 backingScaleFactor: 2,
                 theme: .sheerSilk
             ),
-            CGSize(width: 2560, height: 1440)
+            CGSize(width: 3840, height: 2160)
         )
         XCTAssertEqual(
             MetalPrivacyShieldRenderer.targetDrawableSize(
@@ -212,14 +212,14 @@ final class MetalAndHardwareTests: XCTestCase {
             CGSize(width: 5120, height: 2880)
         )
 
-        // 6K Pro Display XDR 2x (3008x1692) -> capped to 2560x1440 for soft themes, native 6016x3384 for flutedGlass
+        // 6K Pro Display XDR 2x (3008x1692 -> 6016x3384) -> capped to 3840x2160 for soft themes, native 6016x3384 for flutedGlass
         XCTAssertEqual(
             MetalPrivacyShieldRenderer.targetDrawableSize(
                 forBoundsSize: CGSize(width: 3008, height: 1692),
                 backingScaleFactor: 2,
                 theme: .sheerSilk
             ),
-            CGSize(width: 2560, height: 1440)
+            CGSize(width: 3840, height: 2160)
         )
         XCTAssertEqual(
             MetalPrivacyShieldRenderer.targetDrawableSize(
@@ -229,6 +229,59 @@ final class MetalAndHardwareTests: XCTestCase {
             ),
             CGSize(width: 6016, height: 3384)
         )
+    }
+
+    func testSheerSilkHighResolutionHasSmoothDerivativesWithoutFP16BlockNoise() {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let renderer = MetalPrivacyShieldRenderer(device: device, pixelFormat: .bgra8Unorm)
+        else {
+            return
+        }
+        // 在 >1024px 宽度下（曾触发 half(clothUV.x) ULP 塌缩与 dfdx 块状噪点），校验相邻像素梯度平滑无棋盘格抖动。
+        let w = 1512
+        let h = 982
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            XCTFail("Failed to allocate high-res validation texture")
+            return
+        }
+
+        renderer.solarSlot = .noon
+        renderer.activeTheme = .sheerSilk
+        XCTAssertTrue(renderer.renderOffscreen(into: tex, dt: 0.5))
+
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        tex.getBytes(&bytes, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+
+        func lum(_ x: Int, _ y: Int) -> Double {
+            let idx = (y * w + x) * 4
+            return (0.2126 * Double(bytes[idx + 2]) + 0.7152 * Double(bytes[idx + 1]) + 0.0722 * Double(bytes[idx])) / 255.0
+        }
+
+        // 统计右半屏 [0.55..0.95] 中段（clothUV.x ∈ [0.5, 1.0] 是 FP16 最粗糙区间）二阶差分抖动幅度
+        var secondDiffSum = 0.0
+        var spikeCount = 0
+        var sampleCount = 0
+        for y in stride(from: h / 4, to: (h * 3) / 4, by: 4) {
+            for x in (w * 55 / 100) ..< (w * 95 / 100) {
+                let d2 = abs(lum(x - 1, y) - 2.0 * lum(x, y) + lum(x + 1, y))
+                secondDiffSum += d2
+                if d2 > 0.04 { spikeCount += 1 }
+                sampleCount += 1
+            }
+        }
+        let meanSecondDiff = secondDiffSum / Double(max(1, sampleCount))
+        let spikeRatio = Double(spikeCount) / Double(max(1, sampleCount))
+
+        XCTAssertLessThan(meanSecondDiff, 0.008, "High-res sheerSilk must not exhibit FP16 quad stair-stepping (mean |d2|=\(meanSecondDiff))")
+        XCTAssertLessThan(spikeRatio, 0.005, "High-res sheerSilk must not have derivative spike artifacts (spikeRatio=\(spikeRatio))")
     }
 
     func testMetalRendererLazyFogTexturesIdleComputeSkipAndOpenSlitEarlyOut() {

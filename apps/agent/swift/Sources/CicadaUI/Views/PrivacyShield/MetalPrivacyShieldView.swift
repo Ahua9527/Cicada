@@ -453,7 +453,7 @@ kernel void fogStepKernel(
     fogOut.write(float4(history, 0, 1), gid);
 }
 
-// MARK: - 日照白纱（预烘焙可平铺织纹 LUT + FP16 高效片元）
+// MARK: - 日照白纱（1024×1024 奈奎斯特安全织纹 LUT + FP32 几何/法线片元）
 
 static float periodicNoise2D(float2 p, float2 period) {
     float2 i = floor(p);
@@ -468,13 +468,14 @@ static float periodicNoise2D(float2 p, float2 period) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-static float periodicFbmX(float2 uv, float basePeriodX, float scaleY) {
+static float periodicFbmX3(float2 uv, float basePeriodX, float scaleY) {
     float sum = 0.0;
+    float weightSum = 0.0;
     float amp = 0.5;
     float px = basePeriodX;
     float sy = scaleY;
     float oy = 0.0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         float2 p = float2(uv.x * px, uv.y * sy + oy);
         float2 iCell = floor(p);
         float2 f = fract(p);
@@ -488,190 +489,174 @@ static float periodicFbmX(float2 uv, float basePeriodX, float scaleY) {
         float c = hash21(float2(ix0, iy1));
         float d = hash21(float2(ix1, iy1));
         sum += amp * mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        weightSum += amp;
         px *= 2.0;
         sy *= 2.03;
         oy += 7.3;
         amp *= 0.5;
     }
-    return sum;
+    return sum / weightSum;
 }
 
-// 每个 MTLDevice 启动时一次性烘焙 512×512 可横向无缝平铺的白纱织纹与挂钩褶皱 LUT，替代每像素 28× noise2D。
+// 每个 MTLDevice 启动时一次性烘焙 1024×1024 可横向无缝平铺的白纱经纬织纹 LUT（r16Unorm 2MB）。
+// 最高频率严格低于 512 奈奎斯特上限避免走样，且仅用于表面微纹理调制、不参与高度场 dfdx/dfdy 求导。
 kernel void bakeSilkFabricLUT(
-    texture2d<half, access::write> outTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     uint2 size = uint2(outTex.get_width(), outTex.get_height());
     if (any(gid >= size)) return;
     float2 uv = (float2(gid) + 0.5) / float2(size);
     float warpHi = periodicNoise2D(float2(uv.x * 230.0, uv.y * 9.5), float2(230.0, 4096.0));
-    float warp = periodicFbmX(uv, 115.0, 5.2) * 0.68 + warpHi * 0.32;
-    float weft = periodicFbmX(uv, 8.0, 82.0);
+    float warp = periodicFbmX3(uv, 115.0, 5.2) * 0.68 + warpHi * 0.32;
+    float weft = periodicFbmX3(uv, 8.0, 82.0);
     float silkFiber = warp * 0.68 + weft * 0.32;
-    float hook = periodicFbmX(uv, 2.0, 0.32);
-    float cluster = periodicNoise2D(float2(uv.x * 3.0, uv.y * 0.34), float2(3.0, 4096.0));
-    outTex.write(half4(half(silkFiber), half(hook), half(cluster), 1.0h), gid);
+    outTex.write(float4(silkFiber, 0.0, 0.0, 1.0), gid);
 }
 
-static inline half wrapPhase(float t, float freq) {
-    return half(fract(t * (freq * 0.159154943f)) * 6.2831853f);
-}
-
-// 2D 流体微风场：顶部滑轨锚定垂直，中下段随窗外吹入的微风优雅向侧方大弧度飘扬、鼓荡浮动
-static half2 curtainBreezeOffset(half2 uv, float tm, half motionScale, half2 cursorPos, half layerPhase, half pull) {
-    half y = clamp(uv.y, 0.0h, 1.0h);
+// 2D 流体微风场：顶部滑轨锚定垂直，中下段随窗外吹入的微风优雅向侧方大弧度飘扬、鼓荡浮动（全程 FP32 避免 dfdx/dfdy 量化噪点）
+static float2 curtainBreezeOffset(float2 uv, float tm, float motionScale, float2 cursorPos, float layerPhase, float pull) {
+    float y = clamp(uv.y, 0.0, 1.0);
     // 顶部 (y=0) 严格锚定，y > 0.12 后如柔软轻纱般顺风弯出优美大弧线
-    half hang = pow(y, 1.35h);
-
-    half p48 = wrapPhase(tm, 0.48f);
-    half p82 = wrapPhase(tm, 0.82f);
-    half p112 = wrapPhase(tm, 1.12f);
-    half p42 = wrapPhase(tm, 0.42f);
-    half p88 = wrapPhase(tm, 0.88f);
-    half p146 = wrapPhase(tm, 1.46f);
-    half p90 = wrapPhase(tm, 0.90f);
+    float hang = pow(y, 1.35);
 
     // 阵风呼吸节奏（微风一阵阵吹入室内，既有整体向一侧飘扬的主风向，又有柔和回落与涟漪）
-    half breezeBreath = 0.62h + 0.38h * sin(p48 - uv.x * 1.15h + layerPhase * 0.5h);
-    half gustFront = 0.64h
-        + 0.36h * sin(uv.x * 2.20h + y * 1.35h - p82 + layerPhase)
-        + 0.22h * cos(uv.x * 3.70h - y * 1.70h + p112 + layerPhase * 0.7h);
+    float breezeBreath = 0.62 + 0.38 * sin(tm * 0.48 - uv.x * 1.15 + layerPhase * 0.5);
+    float gustFront = 0.64
+        + 0.36 * sin(uv.x * 2.20 + y * 1.35 - tm * 0.82 + layerPhase)
+        + 0.22 * cos(uv.x * 3.70 - y * 1.70 + tm * 1.12 + layerPhase * 0.7);
 
     // 核心“随风飘扬”弧线：主风力将纱帘中下部吹出柔和舒展的斜向大弯弧 (~0.18..0.26 屏幕宽度)，叠加灵动 S 形风波
-    half mainWindArc = (0.145h + 0.065h * sin(p42 - uv.x * 1.1h + layerPhase)) * breezeBreath;
-    half flowingSCurve = sin(y * 2.15h - p88 - uv.x * 1.75h + layerPhase) * 0.105h
-        + sin(y * 4.10h - p146 + uv.x * 2.90h - layerPhase * 0.8h) * 0.036h;
-    half swayX = (mainWindArc + flowingSCurve * gustFront) * hang;
+    float mainWindArc = (0.145 + 0.065 * sin(tm * 0.42 - uv.x * 1.1 + layerPhase)) * breezeBreath;
+    float flowingSCurve = sin(y * 2.15 - tm * 0.88 - uv.x * 1.75 + layerPhase) * 0.105
+        + sin(y * 4.10 - tm * 1.46 + uv.x * 2.90 - layerPhase * 0.8) * 0.036;
+    float swayX = (mainWindArc + flowingSCurve * gustFront) * hang;
 
     // 微风从背后充盈托起白纱的轻盈上浮感
-    half liftY = (0.5h + 0.5h * sin(uv.x * 2.60h - p90 + y * 2.20h + layerPhase))
-        * 0.054h * pow(y, 1.42h) * gustFront;
+    float liftY = (0.5 + 0.5 * sin(uv.x * 2.60 - tm * 0.90 + y * 2.20 + layerPhase))
+        * 0.054 * pow(y, 1.42) * gustFront;
 
     // 鼠标轻拂白纱的连续丝柔推波
-    half2 dc = uv - cursorPos;
-    half cursorWave = dc.x * 13.0h * exp(-dot(dc, dc) * 14.5h) * 0.032h * hang;
-    half contact = cursorWave * smoothstep(0.0h, 0.12h, pull);
-    return half2(swayX * motionScale + contact, liftY * abs(motionScale));
+    float2 dc = uv - cursorPos;
+    float cursorWave = dc.x * 13.0 * exp(-dot(dc, dc) * 14.5) * 0.032 * hang;
+    float contact = cursorWave * smoothstep(0.0, 0.12, pull);
+    return float2(swayX * motionScale + contact, liftY * abs(motionScale));
 }
 
 // 3D 落地轻纱曲面：顶部挂钩自然捏褶 + 顺风斜飘扇形散开 + S 折回叠切边 + 斜向风帆涟漪
-static half3 evaluateCurtainCloth(
-    half2 clothUV,
+static float3 evaluateCurtainCloth(
+    float2 clothUV,
     float tm,
-    half2 disp,
-    half freqScale,
-    half layerPhase,
-    texture2d<half> lut
+    float2 disp,
+    float freqScale,
+    float layerPhase
 ) {
-    half2 p = half2(clothUV.x - disp.x, clamp(clothUV.y - disp.y, 0.0h, 1.0h));
-    half y = p.y;
-    half hang = smoothstep(0.0h, 0.14h, y) * (0.18h + 0.82h * pow(y, 1.04h));
+    float2 p = float2(clothUV.x - disp.x, clamp(clothUV.y - disp.y, 0.0, 1.0));
+    float y = p.y;
+    float hang = smoothstep(0.0, 0.14, y) * (0.18 + 0.82 * pow(y, 1.04));
 
     // 随风扬起时纱裙向下方自然扇形舒展散开
-    half fanSpread = 1.0h / (1.0h + 0.22h * pow(y, 1.30h));
-    half fannedX = (p.x - 0.46h) * fanSpread + 0.46h;
+    float fanSpread = 1.0 / (1.0 + 0.22 * pow(y, 1.30));
+    float fannedX = (p.x - 0.46) * fanSpread + 0.46;
 
-    half4 sv = lut.sample(silkLutSampler, float2(float(fannedX) + float(layerPhase) * 0.13f, float(y)));
-    half hookWarp = (sv.g - 0.5h) * 0.16h;
-    half clusterEnv = 0.62h + 0.52h * sv.b;
-    half xCoord = fannedX + hookWarp;
+    // 挂钩与褶皱包络必须保持 C1 连续的 FP32 程序噪声，避免从低分辨率双线性 LUT 采样后被 dfdx/dfdy 放大出纹素块痕。
+    float hookWarp = (fbm(float2(fannedX * 2.30 + layerPhase, y * 0.32)) - 0.5) * 0.16;
+    float clusterEnv = 0.62 + 0.52 * noise2D(float2(fannedX * 3.0 + layerPhase * 0.7, y * 0.34));
+    float xCoord = fannedX + hookWarp;
 
     // 1. 顶部挂钩精致收褶（仅在 y < 0.48 有贡献，下方跳过高频三角计算）
-    half topPinchEnv = exp(-y * 12.5h);
-    half pinch1 = 0.0h;
-    half headerPinchZ = 0.0h;
-    if (topPinchEnv > 0.002h) {
-        float xF = float(xCoord);
-        float fS = float(freqScale);
-        pinch1 = half(sin(xF * (102.0f * fS) + sin(xF * 24.0f) * 0.65f));
-        half pinch2 = half(sin(xF * (158.0f * fS) + 1.2f)) * 0.48h;
-        headerPinchZ = (pinch1 + pinch2) * 0.20h * topPinchEnv;
+    float topPinchEnv = exp(-y * 12.5);
+    float pinch1 = 0.0;
+    float headerPinchZ = 0.0;
+    if (topPinchEnv > 0.002) {
+        pinch1 = sin(xCoord * (102.0 * freqScale) + sin(xCoord * 24.0) * 0.65);
+        float pinch2 = sin(xCoord * (158.0 * freqScale) + 1.2) * 0.48;
+        headerPinchZ = (pinch1 + pinch2) * 0.20 * topPinchEnv;
     }
 
     // 2. 随风弯曲的主垂褶 S 形回折
-    half swayPhase = sin(y * 2.40h - wrapPhase(tm, 0.96f) + p.x * 2.25h + layerPhase) * 1.55h * hang;
-    half th1 = xCoord * (35.0h * freqScale) + swayPhase;
-    half th2 = xCoord * (59.0h * freqScale) + swayPhase * 1.18h + 1.40h;
+    float swayPhase = sin(y * 2.40 - tm * 0.96 + p.x * 2.25 + layerPhase) * 1.55 * hang;
+    float th1 = xCoord * (35.0 * freqScale) + swayPhase;
+    float th2 = xCoord * (59.0 * freqScale) + swayPhase * 1.18 + 1.40;
 
-    half sFold1 = sin(th1 - 0.58h * sin(th1));
-    half sFold2 = sin(th2 - 0.40h * sin(th2)) * 0.46h;
-    half mainDrapeZ = (sFold1 + sFold2) * (0.34h + 0.46h * smoothstep(0.02h, 0.24h, y)) * clusterEnv;
+    float sFold1 = sin(th1 - 0.58 * sin(th1));
+    float sFold2 = sin(th2 - 0.40 * sin(th2)) * 0.46;
+    float mainDrapeZ = (sFold1 + sFold2) * (0.34 + 0.46 * smoothstep(0.02, 0.24, y)) * clusterEnv;
 
-    half foldTurn1 = smoothstep(0.36h, 0.93h, sFold1);
-    half foldTurn2 = smoothstep(0.32h, 0.88h, sFold2 * 2.0h) * 0.52h;
-    half overlapLayers = clamp((foldTurn1 * 0.80h + foldTurn2 + topPinchEnv * smoothstep(0.25h, 0.9h, pinch1) * 0.40h) * clusterEnv, 0.0h, 1.0h);
+    float foldTurn1 = smoothstep(0.36, 0.93, sFold1);
+    float foldTurn2 = smoothstep(0.32, 0.88, sFold2 * 2.0) * 0.52;
+    float overlapLayers = clamp((foldTurn1 * 0.80 + foldTurn2 + topPinchEnv * smoothstep(0.25, 0.9, pinch1) * 0.40) * clusterEnv, 0.0, 1.0);
 
     // 3. 饱满风帆鼓荡 + 斜向悬链风纹
-    half windSail = sin(p.x * 4.6h + y * 2.1h - wrapPhase(tm, 1.08f) + layerPhase) * 0.96h * hang
-        + cos(p.x * 8.2h - y * 3.4h - wrapPhase(tm, 1.52f) - layerPhase) * 0.42h * hang;
-    half catenaryRipple = sin(xCoord * (22.0h * freqScale) - y * 7.6h + wrapPhase(tm, 2.05f) + layerPhase) * 0.28h * hang
-        + sin(xCoord * (50.0h * freqScale) + y * 4.6h - wrapPhase(tm, 1.58f)) * 0.12h * hang;
-    half skirtBillow = sin(xCoord * (13.5h * freqScale) - wrapPhase(tm, 1.80f) + y * 4.6h + layerPhase) * 0.38h * pow(y, 1.55h);
+    float windSail = sin(p.x * 4.6 + y * 2.1 - tm * 1.08 + layerPhase) * 0.96 * hang
+        + cos(p.x * 8.2 - y * 3.4 - tm * 1.52 - layerPhase) * 0.42 * hang;
+    float catenaryRipple = sin(xCoord * (22.0 * freqScale) - y * 7.6 + tm * 2.05 + layerPhase) * 0.28 * hang
+        + sin(xCoord * (50.0 * freqScale) + y * 4.6 - tm * 1.58) * 0.12 * hang;
+    float skirtBillow = sin(xCoord * (13.5 * freqScale) - tm * 1.80 + y * 4.6 + layerPhase) * 0.38 * pow(y, 1.55);
 
-    half totalZ = headerPinchZ + mainDrapeZ + windSail + catenaryRipple + skirtBillow;
-    half billow = clamp((windSail + skirtBillow) * 0.42h + 0.50h, 0.0h, 1.0h);
-    return half3(totalZ, overlapLayers, billow);
+    float totalZ = headerPinchZ + mainDrapeZ + windSail + catenaryRipple + skirtBillow;
+    float billow = clamp((windSail + skirtBillow) * 0.42 + 0.50, 0.0, 1.0);
+    return float3(totalZ, overlapLayers, billow);
 }
 
 // 双层纱分别计算折面、经纬纹理和背光。
-static half4 shadeSheerLayer(
-    half2 clothUV,
+static float4 shadeSheerLayer(
+    float2 clothUV,
     constant ShieldUniforms& u,
-    half motionScale,
-    half freqScale,
-    half layerPhase,
-    half singlePlyAlpha,
-    half foldedPlyAlpha,
-    half3 L,
-    half3 H,
-    half3 sCol,
-    half3 mCol,
-    half3 lCol,
-    half3 rimTint,
-    texture2d<half> lut
+    float motionScale,
+    float freqScale,
+    float layerPhase,
+    float singlePlyAlpha,
+    float foldedPlyAlpha,
+    float3 L,
+    float3 H,
+    float3 sCol,
+    float3 mCol,
+    float3 lCol,
+    float3 rimTint,
+    texture2d<float> lut
 ) {
-    half2 disp = curtainBreezeOffset(clothUV, u.clothTime, motionScale, half2(u.cursorPos), layerPhase, half(u.peekFraction));
-    half3 cC = evaluateCurtainCloth(clothUV, u.clothTime, disp, freqScale, layerPhase, lut);
-    float dHdx = dfdx(float(cC.x)) / max(0.00001f, abs(dfdx(float(clothUV.x))));
-    float dHdy = dfdy(float(cC.x)) * u.resolution.y;
-    half3 N = normalize(half3(half(-dHdx * 0.038f), half(-dHdy * 0.030f), 1.0h));
+    float2 disp = curtainBreezeOffset(clothUV, u.clothTime, motionScale, u.cursorPos, layerPhase, u.peekFraction);
+    float3 cC = evaluateCurtainCloth(clothUV, u.clothTime, disp, freqScale, layerPhase);
+    float dHdx = dfdx(cC.x) / max(0.00001f, abs(dfdx(clothUV.x)));
+    float dHdy = dfdy(cC.x) * u.resolution.y;
+    float3 N = normalize(float3(-dHdx * 0.038f, -dHdy * 0.030f, 1.0f));
 
-    half ndl = dot(N, L);
-    half smoothLight = clamp(ndl * 0.5h + 0.5h, 0.0h, 1.0h);
-    half grazing = clamp(1.0h - N.z, 0.0h, 1.0h);
-    half grazingTurnback = smoothstep(0.08h, 0.56h, grazing);
+    float ndl = dot(N, L);
+    float smoothLight = clamp(ndl * 0.5f + 0.5f, 0.0f, 1.0f);
+    float grazing = clamp(1.0f - N.z, 0.0f, 1.0f);
+    float grazingTurnback = smoothstep(0.08f, 0.56f, grazing);
 
-    half silkFiberTex = lut.sample(silkLutSampler, float2(float(clothUV.x - disp.x), float(clothUV.y - disp.y))).r;
+    float silkFiberTex = lut.sample(silkLutSampler, float2(clothUV.x - disp.x, clothUV.y - disp.y)).r;
 
     // 折叠处有更多层纱，降低透射并加深折槽的自遮挡。
-    half shadowTuck = clamp((1.0h - smoothLight) * (0.50h + 0.50h * grazingTurnback), 0.0h, 1.0h);
-    half shade = saturate(smoothLight * 0.62h + cC.z * 0.14h + 0.04h - shadowTuck * 0.46h - 0.11h * cC.y);
-    half3 col = mix(sCol, mCol, smoothstep(0.10h, 0.56h, shade));
-    col = mix(col, lCol, smoothstep(0.50h, 0.90h, shade));
+    float shadowTuck = clamp((1.0f - smoothLight) * (0.50f + 0.50f * grazingTurnback), 0.0f, 1.0f);
+    float shade = saturate(smoothLight * 0.62f + cC.z * 0.14f + 0.04f - shadowTuck * 0.46f - 0.11f * cC.y);
+    float3 col = mix(sCol, mCol, smoothstep(0.10f, 0.56f, shade));
+    col = mix(col, lCol, smoothstep(0.50f, 0.90f, shade));
 
     // 高光跟随直射光。厚云和雾中只保留微弱的漫反射。
-    half anisoSpec = pow(max(0.0h, 1.0h - abs(dot(normalize(half3(N.x, N.y * 0.22h, N.z)), L))), 4.0h) * 0.12h;
-    half silkSpec = pow(max(0.0h, dot(N, H)), 16.0h) * 0.15h + anisoSpec;
-    half directH = half(u.direct);
-    half litRim = grazingTurnback * smoothstep(0.28h, 0.88h, smoothLight) * (0.28h + 0.26h * directH);
+    float anisoSpec = pow(max(0.0f, 1.0f - abs(dot(normalize(float3(N.x, N.y * 0.22f, N.z)), L))), 4.0f) * 0.12f;
+    float silkSpec = pow(max(0.0f, dot(N, H)), 16.0f) * 0.15f + anisoSpec;
+    float litRim = grazingTurnback * smoothstep(0.28f, 0.88f, smoothLight) * (0.28f + 0.26f * u.direct);
     col = mix(col, rimTint, litRim);
-    col += half3(u.sunColor.rgb) * silkSpec * (0.16h + 0.40h * directH);
+    col += u.sunColor.rgb * silkSpec * (0.16f + 0.40f * u.direct);
 
-    col *= mix(0.955h, 1.045h, silkFiberTex);
+    col *= mix(0.955f, 1.045f, silkFiberTex);
 
     // 这里的 alpha 只用于两层纱与天光的混合，桌面仅从两片纱之间露出。
-    half clothPly = clamp(cC.y * 0.54h + grazingTurnback * 0.72h + shadowTuck * 0.24h + (silkFiberTex - 0.5h) * 0.05h, 0.0h, 1.0h);
-    half layerAlpha = mix(singlePlyAlpha, foldedPlyAlpha, clothPly);
-    layerAlpha = mix(layerAlpha, min(0.82h, layerAlpha + 0.12h * cC.y), 1.0h - smoothstep(0.0h, 0.07h, clothUV.y));
+    float clothPly = clamp(cC.y * 0.54f + grazingTurnback * 0.72f + shadowTuck * 0.24f + (silkFiberTex - 0.5f) * 0.05f, 0.0f, 1.0f);
+    float layerAlpha = mix(singlePlyAlpha, foldedPlyAlpha, clothPly);
+    layerAlpha = mix(layerAlpha, min(0.82f, layerAlpha + 0.12f * cC.y), 1.0f - smoothstep(0.0f, 0.07f, clothUV.y));
 
-    return half4(col, clamp(layerAlpha, 0.0h, 0.85h));
+    return float4(col, clamp(layerAlpha, 0.0f, 0.85f));
 }
 
-fragment half4 sheerSilkFragment(
+fragment float4 sheerSilkFragment(
     VertexOut in [[stage_in]],
     constant ShieldUniforms& u [[buffer(0)]],
-    texture2d<half> sky [[texture(1)]],
-    texture2d<half> lut [[texture(2)]]
+    texture2d<float> sky [[texture(1)]],
+    texture2d<float> lut [[texture(2)]]
 ) {
     float2 uv = in.uv;
 
@@ -681,50 +666,50 @@ fragment half4 sheerSilkFragment(
     float centerDist = abs(uv.x - 0.5f);
     // 幕帘中央已完全拉开的透视缝直接早退，避免双层布料计算。
     if (halfGap > 0.016f && centerDist < halfGap - 0.015f) {
-        half3 light = sky.sample(windowSamplerH, uv).rgb;
-        return half4(light * 0.03h, 0.03h);
+        float3 light = sky.sample(windowSampler, uv).rgb;
+        return float4(light * 0.03f, 0.03f);
     }
 
-    half motionScale = half(0.86f * u.crosswind + 0.11f * u.wind * sin(float(wrapPhase(u.clothTime, 0.54f))));
+    float motionScale = 0.86f * u.crosswind + 0.11f * u.wind * sin(u.clothTime * 0.54f);
     float wing = max(0.0f, centerDist - halfGap) / (1.0f - 2.0f * halfGap);
-    half2 clothUV = half2(0.5h + half(sign(uv.x - 0.5f) * wing), half(uv.y));
+    float2 clothUV = float2(0.5f + sign(uv.x - 0.5f) * wing, uv.y);
 
-    half3 L = normalize(half3(half((u.lightPos.x - 0.5f) * 2.5f), half(u.lightPos.y - 0.6f), 0.61h));
-    half3 H = normalize(L + half3(0.0h, 0.0h, 1.0h));
-    half gold = half(u.goldenFactor);
-    half day = half(u.dayFactor);
-    half3 sCol = mix(half3(0.09h, 0.14h, 0.23h), mix(half3(0.36h, 0.39h, 0.46h), half3(0.50h, 0.36h, 0.30h), gold * 0.82h), day);
-    half3 mCol = mix(half3(0.28h, 0.38h, 0.53h), mix(half3(0.74h, 0.74h, 0.75h), half3(0.80h, 0.68h, 0.59h), gold * 0.78h), day);
-    half3 lCol = mix(half3(0.68h, 0.79h, 0.94h), mix(half3(0.92h, 0.90h, 0.87h), half3(0.94h, 0.86h, 0.76h), gold * 0.76h), day);
-    half3 rimTint = mix(half3(0.78h, 0.88h, 0.99h), mix(half3(1.0h, 0.997h, 0.993h), half3(u.sunColor.rgb), gold * 0.50h), day);
+    float3 L = normalize(float3((u.lightPos.x - 0.5f) * 2.5f, u.lightPos.y - 0.6f, 0.61f));
+    float3 H = normalize(L + float3(0.0f, 0.0f, 1.0f));
+    float gold = u.goldenFactor;
+    float day = u.dayFactor;
+    float3 sCol = mix(float3(0.09f, 0.14f, 0.23f), mix(float3(0.36f, 0.39f, 0.46f), float3(0.50f, 0.36f, 0.30f), gold * 0.82f), day);
+    float3 mCol = mix(float3(0.28f, 0.38f, 0.53f), mix(float3(0.74f, 0.74f, 0.75f), float3(0.80f, 0.68f, 0.59f), gold * 0.78f), day);
+    float3 lCol = mix(float3(0.68f, 0.79f, 0.94f), mix(float3(0.92f, 0.90f, 0.87f), float3(0.94f, 0.86f, 0.76f), gold * 0.76f), day);
+    float3 rimTint = mix(float3(0.78f, 0.88f, 0.99f), mix(float3(1.0f, 0.997f, 0.993f), u.sunColor.rgb, gold * 0.50f), day);
 
     // 经纬纹理随纱帘收拢，纱后天光保持在原来的屏幕坐标。
-    half4 backLayer = shadeSheerLayer(clothUV, u, motionScale, 0.72h, 2.40h, 0.22h, 0.52h, L, H, sCol, mCol, lCol, rimTint, lut);
-    half4 frontLayer = shadeSheerLayer(clothUV, u, motionScale, 1.0h, 0.0h, 0.30h, 0.72h, L, H, sCol, mCol, lCol, rimTint, lut);
+    float4 backLayer = shadeSheerLayer(clothUV, u, motionScale, 0.72f, 2.40f, 0.22f, 0.52f, L, H, sCol, mCol, lCol, rimTint, lut);
+    float4 frontLayer = shadeSheerLayer(clothUV, u, motionScale, 1.0f, 0.0f, 0.30f, 0.72f, L, H, sCol, mCol, lCol, rimTint, lut);
 
-    half outAlpha = frontLayer.a + backLayer.a * (1.0h - frontLayer.a);
-    half3 outRGB = (frontLayer.rgb * frontLayer.a + backLayer.rgb * backLayer.a * (1.0h - frontLayer.a)) / max(0.001h, outAlpha);
+    float outAlpha = frontLayer.a + backLayer.a * (1.0f - frontLayer.a);
+    float3 outRGB = (frontLayer.rgb * frontLayer.a + backLayer.rgb * backLayer.a * (1.0f - frontLayer.a)) / max(0.001f, outAlpha);
     // 云量增厚时白纱漫射柔和微凉
-    half3 overcastTint = mix(half3(0.14h, 0.19h, 0.28h), half3(0.59h, 0.65h, 0.72h), day);
-    outRGB = mix(outRGB, overcastTint, smoothstep(0.45h, 1.0h, half(u.clouds)) * 0.18h);
+    float3 overcastTint = mix(float3(0.14f, 0.19f, 0.28f), float3(0.59f, 0.65f, 0.72f), day);
+    outRGB = mix(outRGB, overcastTint, smoothstep(0.45f, 1.0f, u.clouds) * 0.18f);
     // 顶部暗装窗帘槽柔和微影
-    outRGB *= mix(0.76h, 1.0h, smoothstep(0.0h, 0.06h, half(uv.y)));
-    half3 light = sky.sample(windowSamplerH, uv).rgb;
-    half3 silk = mix(light, outRGB, 0.32h + outAlpha * 0.54h);
-    silk *= 0.91h + day * (0.055h - 0.055h * half(u.direct)) - 0.10h * outAlpha * outAlpha;
+    outRGB *= mix(0.76f, 1.0f, smoothstep(0.0f, 0.06f, uv.y));
+    float3 light = sky.sample(windowSampler, uv).rgb;
+    float3 silk = mix(light, outRGB, 0.32f + outAlpha * 0.54f);
+    silk *= 0.91f + day * (0.055f - 0.055f * u.direct) - 0.10f * outAlpha * outAlpha;
     // 直射光固定在窗外，拉动白纱只改变经过的织物厚度。
     float2 toSun = (uv - u.lightPos) * float2(u.resolution.x / u.resolution.y, 1.0f);
-    half diffuseSun = half(exp(-dot(toSun, toSun) * 4.5f)) * half(u.direct) * (1.0h - outAlpha);
-    silk += half3(1.0h, 0.77h, 0.46h) * half3(u.sunColor.rgb) * diffuseSun * 0.28h;
-    half opening = half(1.0f - smoothstep(halfGap - 0.007f, halfGap, centerDist));
-    half hem = half(exp(-abs(centerDist - halfGap) * 235.0f) * smoothstep(0.001f, 0.02f, halfGap));
-    silk = silk * (1.0h - hem * 0.17h) + half3(u.sunColor.rgb) * hem * 0.074h;
+    float diffuseSun = exp(-dot(toSun, toSun) * 4.5f) * u.direct * (1.0f - outAlpha);
+    silk += float3(1.0f, 0.77f, 0.46f) * u.sunColor.rgb * diffuseSun * 0.28f;
+    float opening = 1.0f - smoothstep(halfGap - 0.007f, halfGap, centerDist);
+    float hem = exp(-abs(centerDist - halfGap) * 235.0f) * smoothstep(0.001f, 0.02f, halfGap);
+    silk = silk * (1.0f - hem * 0.17f) + u.sunColor.rgb * hem * 0.074f;
     // 按亮度压缩高光，避免正午透射光把受光面的织纹抹平。
-    half peak = max(silk.r, max(silk.g, silk.b));
-    half shoulder = max(0.0h, peak - 0.66h);
-    silk *= (peak - shoulder + 0.22h * (1.0h - exp(-shoulder / 0.22h))) / max(0.001h, peak);
-    half a = 1.0h - 0.97h * opening;
-    return half4(saturate(silk) * a, a);
+    float peak = max(silk.r, max(silk.g, silk.b));
+    float shoulder = max(0.0f, peak - 0.66f);
+    silk *= (peak - shoulder + 0.22f * (1.0f - exp(-shoulder / 0.22f))) / max(0.001f, peak);
+    float a = 1.0f - 0.97f * opening;
+    return float4(saturate(silk) * a, a);
 }
 
 // 每片长虹玻璃绕竖直中轴旋转。正面投影为 cos θ，侧壁投影随 sin θ 显露。
@@ -825,8 +810,8 @@ private struct SkyRenderSnapshot {
 }
 
 private final class SharedSkyState: @unchecked Sendable {
-    static let width = 720
-    static let height = 450
+    static let width = 1440
+    static let height = 900
 
     let texture: MTLTexture
     private let lock = NSLock()
@@ -898,9 +883,9 @@ private final class MetalDeviceBaseResources: @unchecked Sendable {
         let bakeRainPipe = try device.makeComputePipelineState(function: bakeRainFn)
 
         let lutDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Float,
-            width: 512,
-            height: 512,
+            pixelFormat: .r16Unorm,
+            width: 1024,
+            height: 1024,
             mipmapped: false
         )
         lutDesc.storageMode = .private
@@ -914,7 +899,7 @@ private final class MetalDeviceBaseResources: @unchecked Sendable {
         enc.setComputePipelineState(bakeSilkPipe)
         enc.setTexture(lut, index: 0)
         enc.dispatchThreadgroups(
-            MTLSize(width: 512 / 16, height: 512 / 16, depth: 1),
+            MTLSize(width: 1024 / 16, height: 1024 / 16, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
         )
         enc.endEncoding()
@@ -1111,7 +1096,7 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         MetalShaderLibraryCache.shared.isWarmedUp(for: device, pixelFormat: pixelFormat)
     }
 
-    /// 按材质光学特性选择自适应渲染分辨率：长虹玻璃保持原生 Retina 锐利竖纹；柔光白纱与雾面雨窗使用逻辑 1x（上限 2560×1440）。
+    /// 按材质光学特性选择自适应渲染分辨率：长虹玻璃保持原生 Retina 锐利竖纹；柔光白纱与雾面雨窗保持原生 Retina 并上限至 4K（3840×2160），避免 1x 降采样导致的颗粒感，同时防止 5K/6K 屏幕过度绘制。
     public static func targetDrawableSize(
         forBoundsSize boundsSize: CGSize,
         backingScaleFactor: CGFloat,
@@ -1120,19 +1105,21 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
         let safeW = max(1, boundsSize.width)
         let safeH = max(1, boundsSize.height)
         let scale = max(1, backingScaleFactor)
+        let nativeW = safeW * scale
+        let nativeH = safeH * scale
         switch theme {
         case .flutedGlass:
             return CGSize(
-                width: max(1, (safeW * scale).rounded()),
-                height: max(1, (safeH * scale).rounded())
+                width: max(1, nativeW.rounded()),
+                height: max(1, nativeH.rounded())
             )
         case .sheerSilk, .rainFog:
-            let maxWidth: CGFloat = 2560
-            let maxHeight: CGFloat = 1440
-            let fit = min(1, min(maxWidth / safeW, maxHeight / safeH))
+            let maxWidth: CGFloat = 3840
+            let maxHeight: CGFloat = 2160
+            let fit = min(1, min(maxWidth / nativeW, maxHeight / nativeH))
             return CGSize(
-                width: max(1, (safeW * fit).rounded()),
-                height: max(1, (safeH * fit).rounded())
+                width: max(1, (nativeW * fit).rounded()),
+                height: max(1, (nativeH * fit).rounded())
             )
         }
     }
@@ -1437,7 +1424,7 @@ public final class MetalPrivacyShieldRenderer: NSObject, MTKViewDelegate {
             || abs(rainStaticAspect - aspect) > 0.01
         if needsBake {
             let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm,
+                pixelFormat: .rgba16Float,
                 width: staticW,
                 height: staticH,
                 mipmapped: false
